@@ -71,6 +71,26 @@ let localPlaylists = []; // "My playlists" — this device only, never synced
 const libraryState = { query: '', keys: [], keysOpen: false, status: '', limit: 200 };
 const songView = { key: '', transpose: 0, viewMenuOpen: false };
 
+// Scroll restoration for list -> song -> back: tapping a song card saves
+// where the list was scrolled to (plus how many library rows were rendered,
+// so the position is reachable again); returning from that song — in-app
+// back link or browser/device back — restores it instead of jumping to the
+// top. Fresh entry (sidebar/logo, search/filter change) clears the saved
+// positions so it starts at the top as before. We manage this ourselves,
+// so the browser must not also try to restore scroll on history moves.
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+const listScrollPositions = new Map(); // 'library' | 'playlist:<id>' -> { y, limit? }
+let scrollRestoreToken = 0;
+function saveListScroll(key) {
+  listScrollPositions.set(key, {
+    y: window.scrollY,
+    limit: key === 'library' ? libraryState.limit : undefined,
+  });
+}
+function clearListScroll() {
+  listScrollPositions.clear();
+}
+
 const localPreview = () => !configReady(config);
 const isAdmin = () => (localPreview() ? isLocalAdmin() : !!getPat());
 // Vocalist mode: Show Chords off hides chords AND every key surface.
@@ -271,6 +291,11 @@ const ctx = {
     location.hash = hash;
   },
   openSong: (id, { edit = false } = {}) => {
+    // Opening a song from a list (e.g. just-added song from the library):
+    // remember the list position so back returns to it.
+    const { parts } = currentRoute();
+    if (!parts.length) saveListScroll('library');
+    else if (parts[0] === 'playlist' && parts[1]) saveListScroll(`playlist:${parts[1]}`);
     editingSongId = edit ? id : null;
     resetEditorSelection();
     const target = `#/song/${encodeURIComponent(id)}`;
@@ -570,7 +595,16 @@ function renderHeader() {
       {
         href,
         class: `sidebar-link${active ? ' active' : ''}`,
-        onclick: () => closeSidebar(),
+        onclick: () => {
+          // Sidebar navigation is a fresh entry: forget any saved list
+          // position, and if we're already on that page (hash won't
+          // change, so no re-render) scroll back to the top.
+          clearListScroll();
+          closeSidebar();
+          if (location.hash === href || (href === '#/' && !location.hash)) {
+            window.scrollTo(0, 0);
+          }
+        },
       },
       label,
     );
@@ -596,7 +630,17 @@ function renderHeader() {
       ),
       h(
         'a',
-        { class: 'brand', href: '#/', onclick: () => closeSidebar(), 'aria-label': 'Tarneema home' },
+        {
+          class: 'brand',
+          href: '#/',
+          'aria-label': 'Tarneema home',
+          onclick: () => {
+            // Logo = fresh entry to the library, same as the sidebar.
+            clearListScroll();
+            closeSidebar();
+            if (location.hash === '#/' || !location.hash) window.scrollTo(0, 0);
+          },
+        },
         h('img', { class: 'brand-logo', src: 'icons/icon.svg', alt: '', 'aria-hidden': 'true', width: '38', height: '38' }),
         h('span', { class: 'brand-ar', lang: 'ar' }, 'ترنيمة'),
         h('span', { class: 'brand-en' }, 'Tarneema'),
@@ -835,6 +879,7 @@ function libraryView() {
                     ? libraryState.keys.filter((x) => x !== k)
                     : [...libraryState.keys, k];
                   libraryState.limit = 200;
+                  clearListScroll(); // filter change: no stale position
                   const fresh = libraryView();
                   wrap.replaceWith(fresh);
                   // Keep the panel open and focus on the same chip.
@@ -856,6 +901,7 @@ function libraryView() {
                 onclick: () => {
                   libraryState.keys = [];
                   libraryState.limit = 200;
+                  clearListScroll();
                   wrap.replaceWith(libraryView());
                 },
               },
@@ -879,6 +925,7 @@ function libraryView() {
     statusSelect.addEventListener('change', () => {
       libraryState.status = statusSelect.value;
       libraryState.limit = 200;
+      clearListScroll();
       renderList();
     });
   } else {
@@ -920,6 +967,7 @@ function libraryView() {
           {
             class: 'song-card-main song-card-link tap-strip',
             href: `#/song/${encodeURIComponent(song.id)}`,
+            onclick: () => saveListScroll('library'),
             dir: rtl ? 'rtl' : 'ltr',
             'aria-label': `Open ${song.title || 'song'}`,
           },
@@ -993,6 +1041,7 @@ function libraryView() {
   searchInput.addEventListener('input', () => {
     libraryState.query = searchInput.value;
     libraryState.limit = 200;
+    clearListScroll(); // search change: no stale position to restore
     renderList();
   });
   renderList();
@@ -1453,6 +1502,7 @@ function playlistView(id) {
         {
           class: 'song-card-main playlist-item-link tap-strip',
           href: `#/song/${encodeURIComponent(song.id)}?pl=${encodeURIComponent(playlist.id)}&i=${i}`,
+          onclick: () => saveListScroll(`playlist:${playlist.id}`),
           dir,
           'aria-label': `Open ${song.title || 'song'}`,
         },
@@ -1477,6 +1527,31 @@ function render() {
   document.documentElement.dataset.theme = prefs.theme;
   renderHeader();
   const { parts, params } = currentRoute();
+  const routeKey = parts.join('/');
+  const routeChanged = routeKey !== lastRouteKey;
+  // Returning from a song to the list it was opened from (in-app back link
+  // or browser/device back — both arrive here via hashchange) restores the
+  // saved scroll position. Any other arrival at a list is a fresh entry
+  // and starts at the top. The saved position is kept, not consumed, so
+  // back/forward cycles restore each time; sidebar/logo/search/filter
+  // clear it (see clearListScroll call sites).
+  let restoreY = null;
+  if (routeChanged && lastRouteKey.startsWith('song/')) {
+    const listKey =
+      parts[0] === 'playlist' && parts[1]
+        ? `playlist:${parts[1]}`
+        : !parts.length
+          ? 'library'
+          : null;
+    const saved = listKey ? listScrollPositions.get(listKey) : null;
+    if (saved) {
+      restoreY = saved.y;
+      // Make sure enough library rows render to reach the position.
+      if (listKey === 'library' && saved.limit) {
+        libraryState.limit = Math.max(libraryState.limit, saved.limit);
+      }
+    }
+  }
   const main = document.getElementById('app');
   let view;
   if (parts[0] === 'song' && parts[1]) view = songViewEl(parts[1], params);
@@ -1484,10 +1559,20 @@ function render() {
   else if (parts[0] === 'playlist' && parts[1]) view = playlistView(parts[1]);
   else view = libraryView();
   main.replaceChildren(view);
-  const routeKey = parts.join('/');
-  if (routeKey !== lastRouteKey) {
+  if (routeChanged) {
     lastRouteKey = routeKey;
-    window.scrollTo(0, 0);
+    // Instant (no smooth scrolling), synchronously after the new view is
+    // in the DOM so there's no flash of the top, then once more next
+    // frame in case layout height settled after the first apply.
+    window.scrollTo(0, restoreY ?? 0);
+    if (restoreY) {
+      const token = ++scrollRestoreToken;
+      requestAnimationFrame(() => {
+        if (token === scrollRestoreToken && lastRouteKey === routeKey) {
+          window.scrollTo(0, restoreY);
+        }
+      });
+    }
   }
 }
 
