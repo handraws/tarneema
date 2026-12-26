@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Tarneema">
+  <rect width="512" height="512" fill="#121018"/>
+  <circle cx="256" cy="256" r="236" fill="none" stroke="#6b5518" stroke-width="2"/>
+  <circle cx="256" cy="256" r="196" fill="none" stroke="#6b5518" stroke-width="2"/>
+  <!-- Amber teh: bowl with tall right stem -->
+  <path fill="#f5b041" d="M100 215 H170 V295 Q170 340 220 340 H335 V160 H405 V390 H215 Q100 390 100 285 Z"/>
+  <circle cx="188" cy="158" r="39" fill="#f5b041"/>
+  <circle cx="282" cy="158" r="39" fill="#f5b041"/>
+  <!-- Red musical note tucked against the stem -->
+  <g fill="#e63946">
+    <rect x="405" y="288" width="15" height="108"/>
+    <path d="M420 288 L462 304 V346 L420 330 Z"/>
+    <ellipse cx="392" cy="402" rx="30" ry="19" transform="rotate(-14 392 402)"/>
+  </g>
+</svg>

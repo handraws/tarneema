@@ -1,0 +1,1036 @@
+// Admin editing UI. Only rendered when admin is unlocked (see app.js);
+// viewers never see these controls.
+//
+// ctx supplied by app.js: { library, dirty, localPreview, markDirty(),
+//   rerender(), navigate(hash), openSong(id, {edit}), setEditing(on), save() }
+
+import { h, uid, openModal, promptText, confirmDialog, field, textInput, selectInput } from './ui.js';
+import { renderLine, songDirection } from './render.js';
+import {
+  ALL_KEYS,
+  transposeChord,
+  transposeKey,
+  semitonesBetween,
+  isFlatKey,
+  normalizeKey,
+} from './music.js';
+import { searchSongs } from './search.js';
+
+export const SECTION_PRESETS = ['مقطع 1', 'مقطع 2', 'مقطع 3', 'مقطع 4', 'قرار', 'جسر', 'مقدمة', 'خاتمة'];
+
+// Currently selected chord { s, l, seg, c } — tap a chord, then tap a word.
+let selected = null;
+let suppressChordClickUntil = 0;
+export function resetEditorSelection() {
+  selected = null;
+}
+
+function ensureSongShape(song) {
+  song.sections = song.sections || [];
+  song.reviewReasons = song.reviewReasons || [];
+  for (const section of song.sections) {
+    section.lines = section.lines || [];
+    for (const line of section.lines) {
+      for (const seg of line) seg.chords = seg.chords || [];
+    }
+  }
+}
+
+function lineFromText(text) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [{ text: '', chords: [] }];
+  return words.map((word) => ({ text: word, chords: [] }));
+}
+
+function linesFromPaste(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map(lineFromText);
+}
+
+async function chordDialog(title, initial = '') {
+  const input = textInput({ value: initial, placeholder: 'e.g. Am, G/B, D/F#, N.C.', dir: 'ltr' });
+  const body = h(
+    'div',
+    {},
+    field('Chord', input),
+    h('p', { class: 'hint' }, 'Written in the original key. Slash chords like G/B work too.'),
+  );
+  return openModal({
+    title,
+    body,
+    actions: [
+      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+      {
+        label: 'Save chord',
+        kind: 'primary',
+        onClick: (close) => {
+          const value = input.value.trim();
+          if (!value) return false;
+          close(value);
+        },
+      },
+    ],
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Song editor
+// ---------------------------------------------------------------------------
+
+export function renderSongEditor(song, ctx) {
+  ensureSongShape(song);
+  const wrap = h('div', { class: 'editor' });
+  const changed = () => {
+    ctx.markDirty();
+    ctx.rerender();
+  };
+  const segAt = (s, l, seg) => song.sections[s]?.lines[l]?.[seg];
+  if (selected && !segAt(selected.s, selected.l, selected.seg)?.chords[selected.c]) {
+    selected = null;
+  }
+
+  // --- Toolbar -------------------------------------------------------------
+  wrap.append(
+    h(
+      'div',
+      { class: 'editor-toolbar' },
+      h('span', { class: 'badge badge-editing' }, ctx.localPreview ? 'Editing · local preview' : 'Editing'),
+      h('span', { class: 'editor-toolbar-spacer' }),
+      h(
+        'button',
+        { type: 'button', class: 'btn btn-primary', disabled: !ctx.dirty, onclick: () => ctx.save() },
+        ctx.dirty ? 'Save changes' : 'Saved',
+      ),
+      h('button', { type: 'button', class: 'btn', onclick: () => ctx.setEditing(false) }, 'Done'),
+    ),
+  );
+  if (ctx.localPreview) {
+    wrap.append(
+      h(
+        'p',
+        { class: 'local-preview-note' },
+        'Local preview: config.json has no owner/repo yet, so edits are saved only on this device.',
+      ),
+    );
+  }
+
+  // --- Song fields ---------------------------------------------------------
+  const titleInput = textInput({ value: song.title || '' });
+  titleInput.addEventListener('change', () => {
+    song.title = titleInput.value.trim();
+    ctx.markDirty();
+    ctx.rerenderHeader();
+  });
+  const artistInput = textInput({ value: song.artist || '' });
+  artistInput.addEventListener('change', () => {
+    song.artist = artistInput.value.trim();
+    ctx.markDirty();
+  });
+  const langOptions = [
+    { value: 'ar', label: 'Arabic (RTL)' },
+    { value: 'en', label: 'English (LTR)' },
+  ];
+  if (song.language && !['ar', 'en'].includes(song.language)) {
+    langOptions.push({ value: song.language, label: song.language });
+  }
+  const langSelect = selectInput(langOptions, song.language || 'ar');
+  langSelect.addEventListener('change', () => {
+    song.language = langSelect.value;
+    changed();
+  });
+
+  const keySelect = selectInput(ALL_KEYS, normalizeKey(song.originalKey || 'C'));
+  keySelect.addEventListener('change', async () => {
+    const oldKey = normalizeKey(song.originalKey || 'C');
+    const newKey = keySelect.value;
+    if (newKey === oldKey) return;
+    const delta = semitonesBetween(oldKey, newKey);
+    const ok = await confirmDialog({
+      title: `Change key ${oldKey} → ${newKey}?`,
+      message: `Every chord in the song will be transposed by ${delta > 0 ? '+' : ''}${delta} semitones.`,
+      confirmLabel: 'Transpose all chords',
+    });
+    if (!ok) {
+      keySelect.value = oldKey;
+      return;
+    }
+    const preferFlats = isFlatKey(newKey);
+    for (const section of song.sections) {
+      for (const line of section.lines) {
+        for (const seg of line) {
+          seg.chords = seg.chords.map((c) => transposeChord(c, delta, preferFlats));
+        }
+      }
+    }
+    song.originalKey = newKey;
+    changed();
+  });
+
+  const statusOptions = [
+    { value: 'ready', label: 'Ready' },
+    { value: 'needs-review', label: 'Needs review' },
+  ];
+  if (song.status && !statusOptions.some((o) => o.value === song.status)) {
+    statusOptions.push({ value: song.status, label: song.status });
+  }
+  const statusSelect = selectInput(statusOptions, song.status || 'ready');
+  statusSelect.addEventListener('change', () => {
+    song.status = statusSelect.value;
+    changed();
+  });
+
+  wrap.append(
+    h(
+      'div',
+      { class: 'editor-fields' },
+      field('Title', titleInput),
+      field('Artist', artistInput),
+      field('Language', langSelect),
+      field('Original key (transposes all chords)', keySelect),
+      field('Status', statusSelect),
+    ),
+  );
+
+  // --- Review reasons ------------------------------------------------------
+  const reviewBox = h('div', { class: 'editor-box' }, h('h3', {}, 'Review reasons'));
+  if (!song.reviewReasons.length) {
+    reviewBox.append(h('p', { class: 'hint' }, 'No outstanding reasons.'));
+  }
+  song.reviewReasons.forEach((reason, i) => {
+    const tick = h('input', { type: 'checkbox', 'aria-label': `Mark resolved: ${reason}` });
+    tick.addEventListener('change', () => {
+      // Ticking a reason marks it resolved and removes it.
+      song.reviewReasons.splice(i, 1);
+      if (!song.reviewReasons.length && song.status === 'needs-review') song.status = 'ready';
+      changed();
+    });
+    reviewBox.append(
+      h(
+        'div',
+        { class: 'review-reason-row' },
+        tick,
+        h('span', { class: 'review-reason-text', dir: 'auto' }, reason),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small btn-ghost',
+            onclick: async () => {
+              const next = await promptText({ title: 'Edit review reason', label: 'Reason', value: reason });
+              if (next !== null && next.trim()) {
+                song.reviewReasons[i] = next.trim();
+                changed();
+              }
+            },
+          },
+          'Edit',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small btn-ghost',
+            'aria-label': 'Delete reason',
+            onclick: () => {
+              song.reviewReasons.splice(i, 1);
+              changed();
+            },
+          },
+          '✕',
+        ),
+      ),
+    );
+  });
+  const newReason = textInput({ placeholder: 'Add a review reason…' });
+  reviewBox.append(
+    h(
+      'div',
+      { class: 'inline-form' },
+      newReason,
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-small',
+          onclick: () => {
+            const value = newReason.value.trim();
+            if (!value) return;
+            song.reviewReasons.push(value);
+            if (song.status === 'ready') song.status = 'needs-review';
+            changed();
+          },
+        },
+        'Add reason',
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-small btn-primary',
+          onclick: () => {
+            song.reviewReasons = [];
+            song.status = 'ready';
+            changed();
+          },
+        },
+        'Mark ready',
+      ),
+    ),
+  );
+  wrap.append(reviewBox);
+
+  // --- Chord editing hint + selected-chord toolbar -------------------------
+  wrap.append(
+    h(
+      'p',
+      { class: 'hint' },
+      'Tap a chord to select it, then tap a word to move it there (or drag it). ' +
+        'Tap a word to edit the lyric. Use + above a word to add a chord. ' +
+        'Editing is in the original key.',
+    ),
+  );
+  if (selected) {
+    const chord = segAt(selected.s, selected.l, selected.seg).chords[selected.c];
+    wrap.append(
+      h(
+        'div',
+        { class: 'selected-chord-bar' },
+        h('span', {}, 'Selected ', h('strong', { dir: 'ltr' }, chord), ' — tap a word to move it'),
+        h('span', { class: 'editor-toolbar-spacer' }),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small',
+            onclick: async () => {
+              const next = await chordDialog('Edit chord', chord);
+              if (next) {
+                segAt(selected.s, selected.l, selected.seg).chords[selected.c] = next;
+                changed();
+              }
+            },
+          },
+          'Edit chord',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small btn-danger',
+            onclick: () => {
+              segAt(selected.s, selected.l, selected.seg).chords.splice(selected.c, 1);
+              selected = null;
+              changed();
+            },
+          },
+          'Delete chord',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small btn-ghost',
+            onclick: () => {
+              selected = null;
+              ctx.rerender();
+            },
+          },
+          'Deselect',
+        ),
+      ),
+    );
+  }
+
+  // --- Editable sections ---------------------------------------------------
+  const sectionsWrap = h('div', {
+    class: 'song-sections editor-sections',
+    dir: songDirection(song),
+    lang: songDirection(song) === 'rtl' ? 'ar' : 'en',
+  });
+
+  const moveSelectedTo = (s, l, seg) => {
+    if (!selected) return false;
+    if (selected.s === s && selected.l === l && selected.seg === seg) {
+      selected = null;
+      ctx.rerender();
+      return true;
+    }
+    const from = segAt(selected.s, selected.l, selected.seg);
+    const to = segAt(s, l, seg);
+    if (!from || !to) return false;
+    const [chord] = from.chords.splice(selected.c, 1);
+    to.chords.push(chord);
+    selected = null;
+    changed();
+    return true;
+  };
+
+  const onChordTap = (s, l, seg, c) => {
+    if (Date.now() < suppressChordClickUntil) return;
+    if (selected && selected.s === s && selected.l === l && selected.seg === seg && selected.c === c) {
+      selected = null;
+    } else {
+      selected = { s, l, seg, c };
+    }
+    ctx.rerender();
+  };
+
+  const onSegmentTap = async (s, l, seg) => {
+    if (selected) {
+      moveSelectedTo(s, l, seg);
+      return;
+    }
+    const segment = segAt(s, l, seg);
+    const input = textInput({ value: segment.text || '' });
+    const body = h('div', {}, field('Word / lyric segment', input));
+    await openModal({
+      title: 'Edit lyric',
+      body,
+      actions: [
+        { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+        {
+          label: 'Delete word',
+          kind: 'danger',
+          onClick: (close) => {
+            song.sections[s].lines[l].splice(seg, 1);
+            close('deleted');
+            changed();
+          },
+        },
+        {
+          label: 'Add word after',
+          onClick: (close) => {
+            segment.text = input.value;
+            song.sections[s].lines[l].splice(seg + 1, 0, { text: '', chords: [] });
+            close('added');
+            changed();
+          },
+        },
+        {
+          label: 'Save',
+          kind: 'primary',
+          onClick: (close) => {
+            segment.text = input.value;
+            close('saved');
+            changed();
+          },
+        },
+      ],
+    });
+  };
+
+  const onAddChord = async (s, l, seg) => {
+    const chord = await chordDialog('Add chord');
+    if (chord) {
+      segAt(s, l, seg).chords.push(chord);
+      changed();
+    }
+  };
+
+  song.sections.forEach((section, s) => {
+    const sec = h('section', { class: 'song-section editor-section' });
+    sec.append(
+      h(
+        'div',
+        { class: 'editor-section-header', dir: 'ltr' },
+        h('h3', { class: 'section-label', dir: 'auto' }, section.label || '(no label)'),
+        h('span', { class: 'editor-toolbar-spacer' }),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small btn-ghost',
+            'aria-label': 'Move section up',
+            disabled: s === 0,
+            onclick: () => {
+              [song.sections[s - 1], song.sections[s]] = [song.sections[s], song.sections[s - 1]];
+              selected = null;
+              changed();
+            },
+          },
+          '↑',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small btn-ghost',
+            'aria-label': 'Move section down',
+            disabled: s === song.sections.length - 1,
+            onclick: () => {
+              [song.sections[s + 1], song.sections[s]] = [song.sections[s], song.sections[s + 1]];
+              selected = null;
+              changed();
+            },
+          },
+          '↓',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small btn-ghost',
+            onclick: async () => {
+              const next = await promptText({
+                title: 'Rename section',
+                label: 'Section label',
+                value: section.label || '',
+              });
+              if (next !== null) {
+                section.label = next.trim();
+                changed();
+              }
+            },
+          },
+          'Rename',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small btn-ghost btn-danger-text',
+            onclick: async () => {
+              const ok = await confirmDialog({
+                title: 'Delete section?',
+                message: `Delete “${section.label || 'this section'}” and all its lines?`,
+                confirmLabel: 'Delete section',
+                danger: true,
+              });
+              if (ok) {
+                song.sections.splice(s, 1);
+                selected = null;
+                changed();
+              }
+            },
+          },
+          'Delete',
+        ),
+      ),
+    );
+
+    section.lines.forEach((line, l) => {
+      const lineWrap = h('div', { class: 'editor-line' });
+      lineWrap.append(
+        renderLine(line, {
+          transpose: 0,
+          editing: true,
+          selected,
+          sectionIndex: s,
+          lineIndex: l,
+          onChordTap,
+          onSegmentTap,
+          onAddChord,
+        }),
+      );
+      lineWrap.append(
+        h(
+          'div',
+          { class: 'editor-line-controls', dir: 'ltr' },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small btn-ghost',
+              title: 'Add a word at the end of this line',
+              onclick: () => {
+                line.push({ text: '', chords: [] });
+                changed();
+              },
+            },
+            '+ word',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small btn-ghost',
+              title: 'Insert a line below',
+              onclick: async () => {
+                const text = await promptText({
+                  title: 'Add line',
+                  label: 'Lyric line (words are split automatically)',
+                  placeholder: 'Type or paste the line…',
+                });
+                if (text !== null) {
+                  section.lines.splice(l + 1, 0, lineFromText(text));
+                  selected = null;
+                  changed();
+                }
+              },
+            },
+            '+ line',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-small btn-ghost btn-danger-text',
+              title: 'Delete this line',
+              'aria-label': 'Delete line',
+              onclick: async () => {
+                const ok = await confirmDialog({
+                  title: 'Delete line?',
+                  message: 'Delete this line and its chords?',
+                  confirmLabel: 'Delete line',
+                  danger: true,
+                });
+                if (ok) {
+                  section.lines.splice(l, 1);
+                  selected = null;
+                  changed();
+                }
+              },
+            },
+            '✕ line',
+          ),
+        ),
+      );
+      sec.append(lineWrap);
+    });
+
+    sec.append(
+      h(
+        'div',
+        { class: 'editor-section-footer', dir: 'ltr' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small',
+            onclick: async () => {
+              const text = await promptText({
+                title: 'Add line',
+                label: 'Lyric line (words are split automatically)',
+                placeholder: 'Type or paste the line…',
+              });
+              if (text !== null) {
+                section.lines.push(lineFromText(text));
+                changed();
+              }
+            },
+          },
+          '+ Add line',
+        ),
+      ),
+    );
+    sectionsWrap.append(sec);
+  });
+  wrap.append(sectionsWrap);
+
+  // Drag a chord onto another word (pointer-based; tap-select still works
+  // for plain taps because a drag needs >12px of movement).
+  attachChordDrag(sectionsWrap, (from, to) => {
+    selected = from;
+    moveSelectedTo(to.s, to.l, to.seg);
+  });
+
+  // --- Add section ---------------------------------------------------------
+  const addSection = async (presetLabel) => {
+    const labelInput = textInput({ value: presetLabel || '', placeholder: 'Section label' });
+    const paste = h('textarea', {
+      class: 'field-input',
+      rows: 6,
+      dir: 'auto',
+      placeholder: 'Paste lyric lines here (optional), one line per row…',
+    });
+    const body = h('div', {}, field('Label', labelInput), field('Lyrics', paste));
+    const result = await openModal({
+      title: 'Add section',
+      body,
+      actions: [
+        { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+        {
+          label: 'Add section',
+          kind: 'primary',
+          onClick: (close) => close({ label: labelInput.value.trim(), text: paste.value }),
+        },
+      ],
+    });
+    if (result) {
+      const lines = linesFromPaste(result.text);
+      song.sections.push({ label: result.label, lines: lines.length ? lines : [lineFromText('')] });
+      changed();
+    }
+  };
+  const presetRow = h('div', { class: 'preset-row' }, h('span', { class: 'hint' }, 'Add section:'));
+  for (const preset of SECTION_PRESETS) {
+    presetRow.append(
+      h('button', { type: 'button', class: 'btn btn-small', onclick: () => addSection(preset) }, preset),
+    );
+  }
+  presetRow.append(
+    h('button', { type: 'button', class: 'btn btn-small', onclick: () => addSection('') }, 'Custom…'),
+  );
+  wrap.append(presetRow);
+
+  // --- Delete song ---------------------------------------------------------
+  wrap.append(
+    h(
+      'div',
+      { class: 'editor-danger' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-danger',
+          onclick: async () => {
+            const ok = await confirmDialog({
+              title: 'Delete song?',
+              message: `Delete “${song.title || 'this song'}” from the library? Playlists referencing it will skip it.`,
+              confirmLabel: 'Delete song',
+              danger: true,
+            });
+            if (ok) {
+              ctx.library.songs = ctx.library.songs.filter((x) => x.id !== song.id);
+              ctx.markDirty();
+              ctx.navigate('#/');
+            }
+          },
+        },
+        'Delete song',
+      ),
+    ),
+  );
+
+  return wrap;
+}
+
+function attachChordDrag(container, onDrop) {
+  let drag = null;
+  container.addEventListener('pointerdown', (e) => {
+    const chip = e.target.closest('.chord-editable');
+    if (!chip) return;
+    drag = {
+      from: {
+        s: Number(chip.dataset.s),
+        l: Number(chip.dataset.l),
+        seg: Number(chip.dataset.seg),
+        c: Number(chip.dataset.c),
+      },
+      startX: e.clientX,
+      startY: e.clientY,
+      ghost: null,
+      label: chip.textContent,
+    };
+  });
+  container.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    if (!drag.ghost) {
+      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 12) return;
+      drag.ghost = h('div', { class: 'chord-drag-ghost', dir: 'ltr' }, drag.label);
+      document.body.append(drag.ghost);
+    }
+    drag.ghost.style.left = `${e.clientX}px`;
+    drag.ghost.style.top = `${e.clientY}px`;
+    const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('.segment');
+    container.querySelectorAll('.segment-drop-target').forEach((n) => n.classList.remove('segment-drop-target'));
+    if (target) target.classList.add('segment-drop-target');
+  });
+  const finish = (e, commit) => {
+    if (!drag) return;
+    const wasDragging = !!drag.ghost;
+    if (drag.ghost) drag.ghost.remove();
+    container.querySelectorAll('.segment-drop-target').forEach((n) => n.classList.remove('segment-drop-target'));
+    if (wasDragging) {
+      suppressChordClickUntil = Date.now() + 350;
+      if (commit) {
+        const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('.segment');
+        if (target) {
+          onDrop(drag.from, {
+            s: Number(target.dataset.s),
+            l: Number(target.dataset.l),
+            seg: Number(target.dataset.seg),
+          });
+        }
+      }
+    }
+    drag = null;
+  };
+  container.addEventListener('pointerup', (e) => finish(e, true));
+  container.addEventListener('pointercancel', (e) => finish(e, false));
+}
+
+// ---------------------------------------------------------------------------
+// Add song
+// ---------------------------------------------------------------------------
+
+export async function addSongDialog(ctx) {
+  const title = textInput({ placeholder: 'Song title' });
+  const artist = textInput({ placeholder: 'Artist (optional)' });
+  const key = selectInput(ALL_KEYS, 'Am');
+  const lang = selectInput(
+    [
+      { value: 'ar', label: 'Arabic (RTL)' },
+      { value: 'en', label: 'English (LTR)' },
+    ],
+    'ar',
+  );
+  const paste = h('textarea', {
+    class: 'field-input',
+    rows: 6,
+    dir: 'auto',
+    placeholder: 'Paste lyric lines (optional)…',
+  });
+  const body = h(
+    'div',
+    {},
+    field('Title', title),
+    field('Artist', artist),
+    h('div', { class: 'editor-fields' }, field('Original key', key), field('Language', lang)),
+    field('Lyrics (first section)', paste),
+  );
+  const result = await openModal({
+    title: 'Add song',
+    body,
+    actions: [
+      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+      {
+        label: 'Add song',
+        kind: 'primary',
+        onClick: (close) => {
+          if (!title.value.trim()) {
+            title.focus();
+            return false;
+          }
+          close(true);
+        },
+      },
+    ],
+  });
+  if (!result) return;
+  const lines = linesFromPaste(paste.value);
+  const song = {
+    id: uid('song'),
+    title: title.value.trim(),
+    artist: artist.value.trim(),
+    originalKey: key.value,
+    language: lang.value,
+    status: 'ready',
+    reviewReasons: [],
+    sections: [{ label: lang.value === 'ar' ? 'مقطع 1' : 'Verse 1', lines: lines.length ? lines : [lineFromText('')] }],
+  };
+  ctx.library.songs.push(song);
+  ctx.markDirty();
+  ctx.openSong(song.id, { edit: true });
+}
+
+// ---------------------------------------------------------------------------
+// Playlists
+// ---------------------------------------------------------------------------
+
+export async function newPlaylistDialog(ctx) {
+  const name = await promptText({ title: 'New playlist', label: 'Playlist name', placeholder: 'e.g. Sunday morning' });
+  if (!name || !name.trim()) return;
+  const playlist = { id: uid('playlist'), name: name.trim(), items: [] };
+  ctx.library.playlists.push(playlist);
+  ctx.markDirty();
+  ctx.navigate(`#/playlist/${encodeURIComponent(playlist.id)}`);
+}
+
+export function playlistAdminBar(playlist, ctx) {
+  const changed = () => {
+    ctx.markDirty();
+    ctx.rerender();
+  };
+  return h(
+    'div',
+    { class: 'editor-toolbar' },
+    h('span', { class: 'badge badge-editing' }, ctx.localPreview ? 'Editing · local preview' : 'Editing'),
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small',
+        onclick: async () => {
+          const name = await promptText({ title: 'Rename playlist', label: 'Playlist name', value: playlist.name });
+          if (name && name.trim()) {
+            playlist.name = name.trim();
+            changed();
+          }
+        },
+      },
+      'Rename',
+    ),
+    h(
+      'button',
+      { type: 'button', class: 'btn btn-small btn-primary', onclick: () => addSongToPlaylistDialog(playlist, ctx) },
+      '+ Add song',
+    ),
+    h('span', { class: 'editor-toolbar-spacer' }),
+    h(
+      'button',
+      { type: 'button', class: 'btn btn-small', disabled: !ctx.dirty, onclick: () => ctx.save() },
+      ctx.dirty ? 'Save changes' : 'Saved',
+    ),
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small btn-danger',
+        onclick: async () => {
+          const ok = await confirmDialog({
+            title: 'Delete playlist?',
+            message: `Delete “${playlist.name}”? The songs themselves stay in the library.`,
+            confirmLabel: 'Delete playlist',
+            danger: true,
+          });
+          if (ok) {
+            ctx.library.playlists = ctx.library.playlists.filter((p) => p.id !== playlist.id);
+            ctx.markDirty();
+            ctx.navigate('#/playlists');
+          }
+        },
+      },
+      'Delete playlist',
+    ),
+  );
+}
+
+/** Per-item controls: playing-key picker, reorder, remove. */
+export function playlistItemControls(playlist, index, song, ctx) {
+  const item = playlist.items[index];
+  const changed = () => {
+    ctx.markDirty();
+    ctx.rerender();
+  };
+  const playingKey = transposeKey(song.originalKey || 'C', item.transpose || 0);
+  const keySelect = selectInput(ALL_KEYS, normalizeKey(playingKey), {
+    'aria-label': 'Playing key',
+    class: 'field-input key-select-small',
+  });
+  keySelect.addEventListener('change', () => {
+    item.transpose = semitonesBetween(song.originalKey || 'C', keySelect.value);
+    changed();
+  });
+  return h(
+    'span',
+    { class: 'playlist-item-controls' },
+    h('label', { class: 'playing-key-label' }, 'Key ', keySelect),
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small btn-ghost',
+        'aria-label': 'Move up',
+        disabled: index === 0,
+        onclick: () => {
+          [playlist.items[index - 1], playlist.items[index]] = [playlist.items[index], playlist.items[index - 1]];
+          changed();
+        },
+      },
+      '↑',
+    ),
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small btn-ghost',
+        'aria-label': 'Move down',
+        disabled: index === playlist.items.length - 1,
+        onclick: () => {
+          [playlist.items[index + 1], playlist.items[index]] = [playlist.items[index], playlist.items[index + 1]];
+          changed();
+        },
+      },
+      '↓',
+    ),
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small btn-ghost btn-danger-text',
+        'aria-label': 'Remove from playlist',
+        onclick: () => {
+          playlist.items.splice(index, 1);
+          changed();
+        },
+      },
+      '✕',
+    ),
+  );
+}
+
+export async function addSongToPlaylistDialog(playlist, ctx) {
+  const search = textInput({ placeholder: 'Search title…' });
+  const list = h('div', { class: 'picker-list' });
+  let closeModal = () => {};
+  const renderList = () => {
+    const results = searchSongs(ctx.library.songs, search.value).slice(0, 30);
+    list.replaceChildren(
+      ...results.map(({ song }) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'picker-item',
+            onclick: () => {
+              playlist.items.push({ songId: song.id, transpose: 0 });
+              ctx.markDirty();
+              closeModal(null);
+              ctx.rerender();
+            },
+          },
+          h('span', { dir: 'auto' }, song.title || '(untitled)'),
+          h('span', { class: 'key-chip' }, song.originalKey || ''),
+        ),
+      ),
+    );
+    if (!results.length) list.append(h('p', { class: 'hint' }, 'No songs match.'));
+  };
+  search.addEventListener('input', renderList);
+  renderList();
+  await openModal({
+    title: `Add song to “${playlist.name}”`,
+    body: h('div', {}, field('Search', search), list),
+    actions: [{ label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) }],
+    onOpen: (close) => {
+      closeModal = close;
+    },
+  });
+}
+
+/** "Add to playlist" from a song view (admin). */
+export async function addToPlaylistDialog(song, ctx) {
+  if (!ctx.library.playlists.length) {
+    const ok = await confirmDialog({
+      title: 'No playlists yet',
+      message: 'Create a playlist first?',
+      confirmLabel: 'New playlist',
+    });
+    if (ok) await newPlaylistDialog(ctx);
+    return;
+  }
+  let closeModal = () => {};
+  const list = h(
+    'div',
+    { class: 'picker-list' },
+    ...ctx.library.playlists.map((playlist) =>
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'picker-item',
+          onclick: () => {
+            playlist.items.push({ songId: song.id, transpose: 0 });
+            ctx.markDirty();
+            closeModal(null);
+            ctx.rerender();
+          },
+        },
+        h('span', { dir: 'auto' }, playlist.name),
+        h('span', { class: 'hint' }, `${playlist.items.length} songs`),
+      ),
+    ),
+  );
+  await openModal({
+    title: 'Add to playlist',
+    body: h('div', {}, h('p', { class: 'hint' }, `Add “${song.title}” to:`), list),
+    actions: [{ label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) }],
+    onOpen: (close) => {
+      closeModal = close;
+    },
+  });
+}

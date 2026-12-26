@@ -1,0 +1,1137 @@
+// Tarneema — worship song chords & lyrics, offline-first.
+// Routing is hash-based so it works on GitHub Pages with no rewrites:
+//   #/                      library
+//   #/song/:id?t=2&pl=:pid&i=0
+//   #/playlists
+//   #/playlist/:id
+
+import { h, openModal, confirmDialog, field } from './ui.js';
+import { renderSections, transposePill, songDirection, currentKeyOf } from './render.js';
+import { searchSongs } from './search.js';
+import { ALL_KEYS, normalizeKey, transposeKey } from './music.js';
+import {
+  loadPrefs,
+  savePrefs,
+  getPat,
+  setPat,
+  isLocalAdmin,
+  setLocalAdmin,
+  loadOverlay,
+  saveOverlay,
+  clearOverlay,
+  loadQueue,
+  saveQueue,
+  clearQueue,
+  idbGetLibrary,
+  idbSetLibrary,
+} from './store.js';
+import { configReady, validatePat, saveLibraryToGitHub } from './github.js';
+import {
+  renderSongEditor,
+  addSongDialog,
+  newPlaylistDialog,
+  playlistAdminBar,
+  playlistItemControls,
+  addToPlaylistDialog,
+  resetEditorSelection,
+} from './editor.js';
+import { openStage } from './stage.js';
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+let config = { owner: '', repo: '', branch: 'main', path: 'data/library.json' };
+let library = { version: 1, updatedAt: null, songs: [], playlists: [] };
+let prefs = loadPrefs();
+let dirty = false; // unsaved admin edits (GitHub mode)
+let saving = false;
+let saveStatus = ''; // inline status text in the header — no toasts, ever
+let loadError = '';
+let overlayApplied = false;
+let editingSongId = null;
+let closeStage = null;
+let stageReopen = false;
+let autoSaveTimer = null;
+let lastRouteKey = '';
+
+const libraryState = { query: '', key: '', status: '', limit: 200 };
+const songView = { key: '', transpose: 0, viewMenuOpen: false };
+
+const localPreview = () => !configReady(config);
+const isAdmin = () => (localPreview() ? isLocalAdmin() : !!getPat());
+// IDs may be numbers or strings depending on the export; compare loosely.
+const sameId = (a, b) => String(a) === String(b);
+const songById = (id) => library.songs.find((s) => sameId(s.id, id));
+const playlistById = (id) => library.playlists.find((p) => sameId(p.id, id));
+
+function normalizeLibrary(data) {
+  const lib = data && typeof data === 'object' ? data : {};
+  const playlists = Array.isArray(lib.playlists) ? lib.playlists : [];
+  for (const playlist of playlists) {
+    // Accept both playlist shapes: { items: [{ songId, transpose }] } and the
+    // export shape { entries|songs: [{ songId, position, transposeOffset }] }.
+    if (!Array.isArray(playlist.items)) {
+      const raw = playlist.entries || playlist.songs || [];
+      playlist.items = [...raw]
+        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+        .map((entry) => ({
+          songId: entry.songId,
+          transpose: entry.transpose ?? entry.transposeOffset ?? 0,
+        }));
+    }
+  }
+  // Spread first so unknown fields from the export survive a save round-trip.
+  return {
+    ...lib,
+    version: lib.version ?? 1,
+    updatedAt: lib.updatedAt ?? null,
+    songs: Array.isArray(lib.songs) ? lib.songs : [],
+    playlists,
+  };
+}
+
+/**
+ * If a playlist arrived with `entries`/`songs` mirrors (export shape), keep
+ * them in sync with `items` so a save stays readable by both shapes.
+ */
+function syncPlaylistMirrors() {
+  for (const playlist of library.playlists) {
+    const mirror = (playlist.items || []).map((item, i) => ({
+      songId: item.songId,
+      position: i,
+      transposeOffset: item.transpose || 0,
+    }));
+    if (Array.isArray(playlist.entries)) playlist.entries = mirror;
+    if (Array.isArray(playlist.songs)) playlist.songs = mirror.map((m) => ({ ...m }));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Preferences / theme
+// ---------------------------------------------------------------------------
+
+function updatePrefs(partial) {
+  prefs = { ...prefs, ...partial };
+  savePrefs(prefs);
+  if (partial.theme) document.documentElement.dataset.theme = prefs.theme;
+}
+
+function applyViewPrefs(node) {
+  node.style.setProperty('--lyric-size', `${prefs.lyricSize}px`);
+  node.style.setProperty('--chord-size', `${prefs.chordSize}px`);
+  if (prefs.chordColor) node.style.setProperty('--chord-color', prefs.chordColor);
+  else node.style.removeProperty('--chord-color');
+}
+
+// ---------------------------------------------------------------------------
+// Editing context handed to editor.js
+// ---------------------------------------------------------------------------
+
+function markDirty() {
+  syncPlaylistMirrors();
+  if (localPreview()) {
+    // Local preview autosaves to the on-device overlay.
+    saveOverlay(library).then((ok) => {
+      if (!ok) {
+        saveStatus = 'Warning: could not save local preview edits on this device';
+        renderHeader();
+      }
+    });
+    overlayApplied = true;
+    dirty = false;
+    saveStatus = 'Saved on this device (local preview)';
+  } else {
+    dirty = true;
+    if (!navigator.onLine) {
+      // Offline edits queue and commit automatically on reconnect.
+      saveStatus = 'Offline — edits queued, will sync to your other devices when online';
+      saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
+    } else {
+      saveStatus = 'Unsaved changes — saving shortly…';
+      // Draft snapshot so edits survive a reload before the auto-save fires.
+      saveQueue({ library, syncPending: false, queuedAt: new Date().toISOString() });
+      scheduleAutoSave();
+    }
+  }
+  renderHeader();
+}
+
+/**
+ * Debounced auto-commit (GitHub mode, admin unlocked): a burst of edits
+ * becomes one commit a few seconds after editing pauses, so changes made
+ * on one device show up on the others. The Save button still saves now.
+ */
+function scheduleAutoSave() {
+  if (localPreview() || !isAdmin()) return;
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(() => {
+    if (dirty && navigator.onLine && isAdmin()) saveChanges();
+  }, 6000);
+}
+
+const ctx = {
+  get library() {
+    return library;
+  },
+  get dirty() {
+    return dirty;
+  },
+  get localPreview() {
+    return localPreview();
+  },
+  markDirty,
+  rerender: () => render(),
+  rerenderHeader: () => renderHeader(),
+  navigate: (hash) => {
+    location.hash = hash;
+  },
+  openSong: (id, { edit = false } = {}) => {
+    editingSongId = edit ? id : null;
+    resetEditorSelection();
+    const target = `#/song/${encodeURIComponent(id)}`;
+    if (location.hash === target) render();
+    else location.hash = target;
+  },
+  setEditing: (on) => {
+    editingSongId = on ? currentSongId() : null;
+    resetEditorSelection();
+    render();
+  },
+  save: () => saveChanges(),
+};
+
+// ---------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------
+
+async function fetchJSON(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  return res.json();
+}
+
+async function loadAll() {
+  try {
+    config = { ...config, ...(await fetchJSON('config.json')) };
+  } catch {
+    /* keep placeholder config -> local preview mode */
+  }
+
+  let fetched = null;
+  try {
+    fetched = normalizeLibrary(await fetchJSON('data/library.json'));
+    idbSetLibrary(fetched);
+  } catch {
+    fetched = await idbGetLibrary();
+    if (fetched) fetched = normalizeLibrary(fetched);
+  }
+
+  const overlay = localPreview() ? await loadOverlay() : null;
+  const queue = !localPreview() ? await loadQueue() : null;
+
+  if (overlay) {
+    library = normalizeLibrary(overlay);
+    overlayApplied = true;
+    saveStatus = 'Local preview edits loaded';
+  } else if (queue && queue.library) {
+    library = normalizeLibrary(queue.library);
+    dirty = true;
+    saveStatus = queue.syncPending
+      ? 'Offline edits waiting to sync'
+      : 'Unsaved changes restored';
+  } else if (fetched) {
+    library = fetched;
+  } else {
+    library = normalizeLibrary(null);
+    loadError =
+      'Could not load data/library.json. If this is a fresh deploy, add the library file; ' +
+      'if you are offline, open the app once while online so it can cache the library.';
+  }
+  render();
+  if (queue && queue.syncPending && navigator.onLine && isAdmin()) syncQueued();
+  else if (queue && dirty && navigator.onLine && isAdmin()) scheduleAutoSave();
+}
+
+async function reloadLibraryFromSource() {
+  try {
+    const fetched = normalizeLibrary(await fetchJSON('data/library.json'));
+    library = fetched;
+    idbSetLibrary(fetched);
+    overlayApplied = false;
+    dirty = false;
+    loadError = '';
+  } catch {
+    loadError = 'Could not reload data/library.json.';
+  }
+  render();
+}
+
+// ---------------------------------------------------------------------------
+// Saving (GitHub Contents API / offline queue / local overlay)
+// ---------------------------------------------------------------------------
+
+async function saveChanges() {
+  if (saving) return;
+  clearTimeout(autoSaveTimer);
+  syncPlaylistMirrors();
+  if (localPreview()) {
+    await saveOverlay(library);
+    overlayApplied = true;
+    dirty = false;
+    saveStatus = 'Saved on this device (local preview)';
+    render();
+    return;
+  }
+  if (!isAdmin()) return;
+  library.updatedAt = new Date().toISOString();
+  if (!navigator.onLine) {
+    await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
+    saveStatus = 'Offline — will sync when the connection returns';
+    renderHeader();
+    return;
+  }
+  saving = true;
+  saveStatus = 'Saving to GitHub…';
+  renderHeader();
+  try {
+    await saveLibraryToGitHub(config, getPat(), library);
+    await clearQueue();
+    dirty = false;
+    idbSetLibrary(library);
+    saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+  } catch (err) {
+    if (err instanceof TypeError || !navigator.onLine) {
+      // Network failure: queue for automatic sync on reconnect.
+      await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
+      saveStatus = 'Could not reach GitHub — queued, will sync when online';
+    } else {
+      saveStatus = `Save failed: ${err.message}`;
+    }
+  } finally {
+    saving = false;
+    render();
+  }
+}
+
+async function syncQueued() {
+  const queue = await loadQueue();
+  if (!queue || !queue.syncPending || saving || localPreview() || !isAdmin()) return;
+  // The in-memory library is at least as new as the queued snapshot (it was
+  // loaded from it, or edited since), so commit it rather than rewinding.
+  dirty = true;
+  await saveChanges();
+}
+
+// ---------------------------------------------------------------------------
+// Admin unlock / lock
+// ---------------------------------------------------------------------------
+
+async function adminDialog() {
+  if (isAdmin()) {
+    if (dirty) {
+      const ok = await confirmDialog({
+        title: 'Lock admin?',
+        message: 'You have unsaved changes. They stay saved as a draft on this device, but editing will lock.',
+        confirmLabel: 'Lock anyway',
+      });
+      if (!ok) return;
+    }
+    clearTimeout(autoSaveTimer);
+    setPat('');
+    setLocalAdmin(false);
+    editingSongId = null;
+    saveStatus = '';
+    render();
+    return;
+  }
+
+  if (localPreview()) {
+    const body = h(
+      'div',
+      {},
+      h(
+        'p',
+        { class: 'modal-message' },
+        'config.json has no GitHub owner/repo yet, so this is local preview mode: ' +
+          'edits are saved only on this device and are not published.',
+      ),
+      overlayApplied
+        ? h('p', { class: 'hint' }, 'This device currently has local preview edits applied over the published library.')
+        : null,
+    );
+    const actions = [
+      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+    ];
+    if (overlayApplied) {
+      actions.push({
+        label: 'Discard local edits',
+        kind: 'danger',
+        onClick: async (close) => {
+          await clearOverlay();
+          close('discarded');
+          await reloadLibraryFromSource();
+        },
+      });
+    }
+    actions.push({
+      label: 'Unlock local preview',
+      kind: 'primary',
+      onClick: (close) => {
+        setLocalAdmin(true);
+        close('unlocked');
+        render();
+      },
+    });
+    await openModal({ title: 'Admin — local preview', body, actions });
+    return;
+  }
+
+  const patInput = h('input', {
+    class: 'field-input',
+    type: 'password',
+    autocomplete: 'off',
+    placeholder: 'github_pat_…',
+    dir: 'ltr',
+  });
+  const errorEl = h('p', { class: 'form-error', role: 'alert' });
+  const body = h(
+    'div',
+    {},
+    h(
+      'p',
+      { class: 'modal-message' },
+      `Paste a GitHub fine-grained personal access token for ${config.owner}/${config.repo} ` +
+        'with Contents: Read and write. It is stored only in this device’s localStorage ' +
+        'and sent only to api.github.com.',
+    ),
+    field('GitHub token', patInput),
+    errorEl,
+  );
+  await openModal({
+    title: 'Admin unlock',
+    body,
+    actions: [
+      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+      {
+        label: 'Unlock',
+        kind: 'primary',
+        onClick: async (close) => {
+          const pat = patInput.value.trim();
+          if (!pat) {
+            errorEl.textContent = 'Paste a token first.';
+            return false;
+          }
+          errorEl.textContent = 'Checking token…';
+          try {
+            await validatePat(config, pat);
+          } catch (err) {
+            if (err instanceof TypeError) {
+              // Offline: accept now, GitHub will verify on first save.
+              setPat(pat);
+              saveStatus = 'Admin unlocked (token not verified — offline)';
+              close('unlocked');
+              render();
+              return;
+            }
+            errorEl.textContent = `Token check failed: ${err.message}`;
+            return false;
+          }
+          setPat(pat);
+          saveStatus = 'Admin unlocked';
+          close('unlocked');
+          render();
+          if (navigator.onLine) {
+            syncQueued();
+            if (dirty) scheduleAutoSave();
+          }
+        },
+      },
+    ],
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Header
+// ---------------------------------------------------------------------------
+
+function currentRoute() {
+  const hash = location.hash.replace(/^#/, '') || '/';
+  const [path, queryString] = hash.split('?');
+  const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+  return { parts, params: new URLSearchParams(queryString || '') };
+}
+
+function currentSongId() {
+  const { parts } = currentRoute();
+  return parts[0] === 'song' ? parts[1] : null;
+}
+
+function renderHeader() {
+  const header = document.getElementById('app-header');
+  const { parts } = currentRoute();
+  const section = parts[0] === 'playlists' || parts[0] === 'playlist' ? 'playlists' : 'library';
+  const admin = isAdmin();
+  header.replaceChildren(
+    h(
+      'a',
+      { class: 'brand', href: '#/' },
+      h('span', { class: 'brand-ar', lang: 'ar' }, 'ترنيمة'),
+      h('span', { class: 'brand-en' }, 'Tarneema'),
+    ),
+    h(
+      'nav',
+      { class: 'main-nav', 'aria-label': 'Main' },
+      h('a', { href: '#/', class: section === 'library' ? 'nav-link active' : 'nav-link' }, 'Library'),
+      h(
+        'a',
+        { href: '#/playlists', class: section === 'playlists' ? 'nav-link active' : 'nav-link' },
+        'Playlists',
+      ),
+    ),
+    h('span', { class: 'header-spacer' }),
+    !navigator.onLine
+      ? h('span', { class: 'offline-indicator', title: 'You are offline. The library is available from cache.' },
+          h('span', { class: 'offline-dot' }), 'Offline')
+      : null,
+    admin && localPreview() ? h('span', { class: 'badge badge-local' }, 'Local preview') : null,
+    saveStatus ? h('span', { class: 'save-status', 'aria-live': 'polite' }, saveStatus) : null,
+    admin && dirty && !localPreview()
+      ? h(
+          'button',
+          { type: 'button', class: 'btn btn-small btn-primary', disabled: saving, onclick: () => saveChanges() },
+          saving ? 'Saving…' : 'Save',
+        )
+      : null,
+    h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn btn-small btn-ghost theme-toggle',
+        'aria-label': prefs.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme',
+        title: prefs.theme === 'dark' ? 'Light theme' : 'Dark theme',
+        onclick: () => {
+          updatePrefs({ theme: prefs.theme === 'dark' ? 'light' : 'dark' });
+          renderHeader();
+        },
+      },
+      prefs.theme === 'dark' ? '☀ Light' : '☾ Dark',
+    ),
+    h(
+      'button',
+      { type: 'button', class: 'btn btn-small btn-ghost', onclick: () => adminDialog() },
+      admin ? '🔓 Lock' : '🔒 Admin',
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Library view
+// ---------------------------------------------------------------------------
+
+function statusLabel(status) {
+  if (status === 'needs-review') return 'Needs review';
+  if (status === 'ready') return 'Ready';
+  return status || '';
+}
+
+function libraryView() {
+  const wrap = h('div', { class: 'view library-view' });
+  if (loadError) wrap.append(h('p', { class: 'banner banner-warn' }, loadError));
+  if (overlayApplied && localPreview()) {
+    wrap.append(
+      h(
+        'p',
+        { class: 'banner banner-local' },
+        'Showing local preview edits saved on this device only — not the published library.',
+      ),
+    );
+  }
+
+  const searchInput = h('input', {
+    class: 'search-input',
+    type: 'search',
+    placeholder: 'Search title… / ابحث بالعنوان',
+    value: libraryState.query,
+    dir: 'auto',
+    'aria-label': 'Search songs',
+    id: 'library-search',
+  });
+  const presentKeys = ALL_KEYS.filter((k) =>
+    library.songs.some((s) => normalizeKey(s.originalKey || '') === k),
+  );
+  const keySelect = h('select', { class: 'filter-select', 'aria-label': 'Filter by key' });
+  keySelect.append(h('option', { value: '' }, 'All keys'));
+  for (const k of presentKeys) {
+    const o = h('option', { value: k }, k);
+    if (libraryState.key === k) o.selected = true;
+    keySelect.append(o);
+  }
+  const presentStatuses = [...new Set(library.songs.map((s) => s.status).filter(Boolean))];
+  const statusSelect = h('select', { class: 'filter-select', 'aria-label': 'Filter by status' });
+  statusSelect.append(h('option', { value: '' }, 'All statuses'));
+  for (const st of presentStatuses) {
+    const o = h('option', { value: st }, statusLabel(st));
+    if (libraryState.status === st) o.selected = true;
+    statusSelect.append(o);
+  }
+
+  const controls = h(
+    'div',
+    { class: 'library-controls' },
+    searchInput,
+    h('div', { class: 'filter-row' }, keySelect, statusSelect,
+      isAdmin()
+        ? h('button', { type: 'button', class: 'btn btn-primary', onclick: () => addSongDialog(ctx) }, '+ Add song')
+        : null),
+  );
+  const countEl = h('p', { class: 'result-count', 'aria-live': 'polite' });
+  const listEl = h('div', { class: 'song-list' });
+  wrap.append(controls, countEl, listEl);
+
+  const renderList = () => {
+    let results = searchSongs(library.songs, libraryState.query);
+    if (libraryState.key) {
+      results = results.filter(({ song }) => normalizeKey(song.originalKey || '') === libraryState.key);
+    }
+    if (libraryState.status) {
+      results = results.filter(({ song }) => song.status === libraryState.status);
+    }
+    countEl.textContent =
+      results.length === library.songs.length
+        ? `${results.length} songs`
+        : `${results.length} of ${library.songs.length} songs`;
+    const shown = results.slice(0, libraryState.limit);
+    listEl.replaceChildren(
+      ...shown.map(({ song, matchType, snippet }) =>
+        h(
+          'a',
+          { class: 'song-card', href: `#/song/${encodeURIComponent(song.id)}` },
+          h(
+            'span',
+            { class: 'song-card-main' },
+            h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
+            song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
+            matchType === 'lyrics'
+              ? h('span', { class: 'match-note' },
+                  h('span', { class: 'match-label' }, 'Lyrics match'),
+                  h('span', { class: 'match-snippet', dir: 'auto' }, snippet || ''))
+              : matchType === 'artist'
+                ? h('span', { class: 'match-note' }, h('span', { class: 'match-label' }, 'Artist match'))
+                : null,
+          ),
+          h(
+            'span',
+            { class: 'song-card-meta' },
+            song.status === 'needs-review'
+              ? h('span', { class: 'badge badge-review' }, '⚠ Needs review')
+              : null,
+            song.originalKey ? h('span', { class: 'key-chip' }, normalizeKey(song.originalKey)) : null,
+          ),
+        ),
+      ),
+    );
+    if (!results.length) {
+      listEl.append(
+        h('p', { class: 'empty-note' },
+          library.songs.length ? 'No songs match your search/filters.' : 'The library is empty.'),
+      );
+    }
+    if (results.length > shown.length) {
+      listEl.append(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn show-more',
+            onclick: () => {
+              libraryState.limit += 200;
+              renderList();
+            },
+          },
+          `Show more (${results.length - shown.length} remaining)`,
+        ),
+      );
+    }
+  };
+
+  searchInput.addEventListener('input', () => {
+    libraryState.query = searchInput.value;
+    libraryState.limit = 200;
+    renderList();
+  });
+  keySelect.addEventListener('change', () => {
+    libraryState.key = keySelect.value;
+    libraryState.limit = 200;
+    renderList();
+  });
+  statusSelect.addEventListener('change', () => {
+    libraryState.status = statusSelect.value;
+    libraryState.limit = 200;
+    renderList();
+  });
+  renderList();
+  return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Song view
+// ---------------------------------------------------------------------------
+
+const CHORD_COLORS = [
+  { label: 'Theme', value: '' },
+  { label: 'Amber', value: '#f5b041' },
+  { label: 'Red', value: '#e03131' },
+  { label: 'Teal', value: '#12b5a5' },
+  { label: 'Blue', value: '#4dabf7' },
+  { label: 'Purple', value: '#b197fc' },
+  { label: 'Green', value: '#69db7c' },
+];
+
+function viewMenu(songContainer) {
+  const lyricRange = h('input', {
+    type: 'range', min: 14, max: 34, step: 1, value: prefs.lyricSize, 'aria-label': 'Lyric size',
+  });
+  const chordRange = h('input', {
+    type: 'range', min: 11, max: 26, step: 1, value: prefs.chordSize, 'aria-label': 'Chord size',
+  });
+  lyricRange.addEventListener('input', () => {
+    updatePrefs({ lyricSize: Number(lyricRange.value) });
+    applyViewPrefs(songContainer);
+  });
+  chordRange.addEventListener('input', () => {
+    updatePrefs({ chordSize: Number(chordRange.value) });
+    applyViewPrefs(songContainer);
+  });
+  const swatches = h('div', { class: 'swatch-row' });
+  for (const color of CHORD_COLORS) {
+    swatches.append(
+      h(
+        'button',
+        {
+          type: 'button',
+          class: `swatch${prefs.chordColor === color.value ? ' swatch-active' : ''}`,
+          title: `Chord colour: ${color.label}`,
+          'aria-label': `Chord colour ${color.label}`,
+          style: color.value ? `background:${color.value}` : '',
+          onclick: () => {
+            updatePrefs({ chordColor: color.value });
+            applyViewPrefs(songContainer);
+            render();
+          },
+        },
+        color.value ? '' : 'Auto',
+      ),
+    );
+  }
+  const customColor = h('input', {
+    type: 'color',
+    class: 'color-input',
+    value: /^#[0-9a-f]{6}$/i.test(prefs.chordColor) ? prefs.chordColor : '#f5b041',
+    'aria-label': 'Custom chord colour',
+  });
+  customColor.addEventListener('input', () => {
+    updatePrefs({ chordColor: customColor.value });
+    applyViewPrefs(songContainer);
+  });
+  return h(
+    'div',
+    { class: 'view-menu', role: 'menu', 'aria-label': 'View options' },
+    h('div', { class: 'view-menu-row' },
+      h('span', {}, 'Theme'),
+      h('span', { class: 'segmented' },
+        h('button', {
+          type: 'button',
+          class: prefs.theme === 'dark' ? 'segmented-btn active' : 'segmented-btn',
+          onclick: () => { updatePrefs({ theme: 'dark' }); render(); },
+        }, 'Dark'),
+        h('button', {
+          type: 'button',
+          class: prefs.theme === 'light' ? 'segmented-btn active' : 'segmented-btn',
+          onclick: () => { updatePrefs({ theme: 'light' }); render(); },
+        }, 'Light'),
+      ),
+    ),
+    h('label', { class: 'view-menu-row' }, h('span', {}, 'Lyric size'), lyricRange),
+    h('label', { class: 'view-menu-row' }, h('span', {}, 'Chord size'), chordRange),
+    h('div', { class: 'view-menu-row' }, h('span', {}, 'Chord colour'), swatches, customColor),
+  );
+}
+
+function songViewEl(id, params) {
+  const song = songById(id);
+  const wrap = h('div', { class: 'view song-view' });
+  if (!song) {
+    wrap.append(
+      h('p', { class: 'empty-note' }, 'Song not found.'),
+      h('a', { class: 'btn', href: '#/' }, 'Back to library'),
+    );
+    return wrap;
+  }
+
+  const playlist = params.get('pl') ? playlistById(params.get('pl')) : null;
+  const index = playlist ? Number(params.get('i') || 0) : -1;
+  const item = playlist && playlist.items[index] && sameId(playlist.items[index].songId, id)
+    ? playlist.items[index]
+    : null;
+
+  const routeKey = `${id}|${playlist ? playlist.id : ''}|${index}`;
+  if (songView.key !== routeKey) {
+    songView.key = routeKey;
+    songView.viewMenuOpen = false;
+    resetEditorSelection();
+    const t = params.get('t');
+    songView.transpose = t !== null && t !== '' ? Number(t) || 0 : item ? item.transpose || 0 : 0;
+  }
+  const editing = isAdmin() && editingSongId === id;
+  const dir = songDirection(song);
+
+  const goToPlaylistItem = (nextIndex, { stage = false } = {}) => {
+    if (!playlist || nextIndex < 0 || nextIndex >= playlist.items.length) return;
+    const next = playlist.items[nextIndex];
+    if (closeStage) {
+      closeStage();
+      closeStage = null;
+    }
+    stageReopen = stage;
+    location.hash =
+      `#/song/${encodeURIComponent(next.songId)}?pl=${encodeURIComponent(playlist.id)}&i=${nextIndex}`;
+  };
+
+  const songContainer = h('div', { class: 'song-container' });
+  applyViewPrefs(songContainer);
+
+  const openStageHere = () => {
+    closeStage = openStage({
+      song,
+      transpose: songView.transpose,
+      prefs,
+      onPrefsChange: (partial) => updatePrefs(partial),
+      onTranspose: (t) => {
+        songView.transpose = t;
+        render();
+      },
+      playlist: playlist
+        ? {
+            index,
+            total: playlist.items.length,
+            onPrev: () => goToPlaylistItem(index - 1, { stage: true }),
+            onNext: () => goToPlaylistItem(index + 1, { stage: true }),
+          }
+        : null,
+    });
+  };
+
+  // Top bar: back, title, controls. No source/original-key line.
+  wrap.append(
+    h(
+      'div',
+      { class: 'song-topbar' },
+      h(
+        'a',
+        {
+          class: 'btn btn-small btn-ghost back-link',
+          href: playlist ? `#/playlist/${encodeURIComponent(playlist.id)}` : '#/',
+        },
+        playlist ? `‹ ${playlist.name}` : '‹ Library',
+      ),
+    ),
+    h('h1', { class: 'song-title', dir }, song.title || '(untitled)'),
+    song.artist ? h('p', { class: 'song-artist', dir }, song.artist) : null,
+  );
+
+  const controls = h('div', { class: 'song-controls' });
+  if (!editing) {
+    controls.append(
+      transposePill(song, songView.transpose, {
+        onChange: (t) => {
+          songView.transpose = t;
+          render();
+        },
+      }),
+    );
+  }
+  controls.append(
+    h(
+      'span',
+      { class: 'view-menu-wrap' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn',
+          'aria-haspopup': 'true',
+          'aria-expanded': String(songView.viewMenuOpen),
+          onclick: () => {
+            songView.viewMenuOpen = !songView.viewMenuOpen;
+            render();
+          },
+        },
+        'View ▾',
+      ),
+      songView.viewMenuOpen ? viewMenu(songContainer) : null,
+    ),
+  );
+  if (!editing) {
+    controls.append(
+      h('button', { type: 'button', class: 'btn btn-stage', onclick: openStageHere }, '⛶ Stage'),
+    );
+  }
+  if (isAdmin()) {
+    controls.append(
+      h(
+        'button',
+        {
+          type: 'button',
+          class: editing ? 'btn btn-primary' : 'btn',
+          onclick: () => ctx.setEditing(!editing),
+        },
+        editing ? 'Done editing' : '✎ Edit',
+      ),
+      h(
+        'button',
+        { type: 'button', class: 'btn', onclick: () => addToPlaylistDialog(song, ctx) },
+        '+ Playlist',
+      ),
+    );
+  }
+  wrap.append(controls);
+
+  // Needs-review panel, collapsed by default.
+  const reasons = song.reviewReasons || [];
+  if (!editing && (song.status === 'needs-review' || reasons.length)) {
+    wrap.append(
+      h(
+        'details',
+        { class: 'review-panel' },
+        h('summary', {}, `⚠ Needs review${reasons.length ? ` (${reasons.length})` : ''}`),
+        reasons.length
+          ? h('ul', { class: 'review-reasons' }, ...reasons.map((r) => h('li', { dir: 'auto' }, r)))
+          : h('p', { class: 'hint' }, 'Marked as needing review; no reasons recorded.'),
+      ),
+    );
+  }
+
+  // Playlist Prev/Next.
+  if (playlist && !editing) {
+    const bar = h(
+      'div',
+      { class: 'playlist-nav' },
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn',
+          disabled: index <= 0,
+          onclick: () => goToPlaylistItem(index - 1),
+        },
+        '‹ Prev',
+      ),
+      h('span', { class: 'playlist-position', dir: 'auto' },
+        `${playlist.name} · ${index + 1} of ${playlist.items.length}`),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn',
+          disabled: index >= playlist.items.length - 1,
+          onclick: () => goToPlaylistItem(index + 1),
+        },
+        'Next ›',
+      ),
+    );
+    if (isAdmin() && item && songView.transpose !== (item.transpose || 0)) {
+      bar.append(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-small',
+            onclick: () => {
+              item.transpose = songView.transpose;
+              markDirty();
+              render();
+            },
+          },
+          `Save key ${currentKeyOf(song, songView.transpose)} to playlist`,
+        ),
+      );
+    }
+    wrap.append(bar);
+  }
+
+  if (editing) {
+    songContainer.append(renderSongEditor(song, ctx));
+  } else {
+    songContainer.append(renderSections(song, { transpose: songView.transpose }));
+  }
+  wrap.append(songContainer);
+
+  if (stageReopen && !editing) {
+    stageReopen = false;
+    // Open after this view is in the DOM.
+    requestAnimationFrame(openStageHere);
+  }
+  return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Playlists views
+// ---------------------------------------------------------------------------
+
+function playlistsView() {
+  const wrap = h('div', { class: 'view playlists-view' });
+  wrap.append(h('h1', { class: 'view-title' }, 'Playlists'));
+  if (isAdmin()) {
+    wrap.append(
+      h(
+        'div',
+        { class: 'library-controls' },
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: () => newPlaylistDialog(ctx) },
+          '+ New playlist'),
+      ),
+    );
+  }
+  if (!library.playlists.length) {
+    wrap.append(h('p', { class: 'empty-note' }, 'No playlists yet.'));
+  }
+  const list = h('div', { class: 'song-list' });
+  for (const playlist of library.playlists) {
+    list.append(
+      h(
+        'a',
+        { class: 'song-card', href: `#/playlist/${encodeURIComponent(playlist.id)}` },
+        h('span', { class: 'song-card-main' },
+          h('span', { class: 'song-card-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
+          h('span', { class: 'song-card-artist' }, `${playlist.items.length} songs`)),
+        h('span', { class: 'song-card-meta' }, '›'),
+      ),
+    );
+  }
+  wrap.append(list);
+  return wrap;
+}
+
+function playlistView(id) {
+  const playlist = playlistById(id);
+  const wrap = h('div', { class: 'view playlist-view' });
+  if (!playlist) {
+    wrap.append(
+      h('p', { class: 'empty-note' }, 'Playlist not found.'),
+      h('a', { class: 'btn', href: '#/playlists' }, 'Back to playlists'),
+    );
+    return wrap;
+  }
+  wrap.append(
+    h('div', { class: 'song-topbar' },
+      h('a', { class: 'btn btn-small btn-ghost back-link', href: '#/playlists' }, '‹ Playlists')),
+    h('h1', { class: 'view-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
+  );
+  if (isAdmin()) wrap.append(playlistAdminBar(playlist, ctx));
+  if (!playlist.items.length) {
+    wrap.append(h('p', { class: 'empty-note' }, 'This playlist is empty.'));
+  }
+  const list = h('div', { class: 'song-list' });
+  playlist.items.forEach((item, i) => {
+    const song = songById(item.songId);
+    if (!song) {
+      list.append(
+        h('div', { class: 'song-card song-card-missing' },
+          h('span', { class: 'song-card-main' },
+            h('span', { class: 'song-card-title' }, '(song no longer in library)')),
+          isAdmin()
+            ? h('button', {
+                type: 'button',
+                class: 'btn btn-small btn-ghost btn-danger-text',
+                onclick: () => {
+                  playlist.items.splice(i, 1);
+                  markDirty();
+                  render();
+                },
+              }, 'Remove')
+            : null),
+      );
+      return;
+    }
+    const playingKey = transposeKey(song.originalKey || 'C', item.transpose || 0);
+    const row = h(
+      'div',
+      { class: 'song-card playlist-item' },
+      h('span', { class: 'playlist-index' }, String(i + 1)),
+      h(
+        'a',
+        {
+          class: 'song-card-main playlist-item-link',
+          href: `#/song/${encodeURIComponent(song.id)}?pl=${encodeURIComponent(playlist.id)}&i=${i}`,
+        },
+        h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
+        song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
+      ),
+      h('span', { class: 'key-chip', title: 'Playing key' }, playingKey),
+      isAdmin() ? playlistItemControls(playlist, i, song, ctx) : null,
+    );
+    list.append(row);
+  });
+  wrap.append(list);
+  return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Render / routing
+// ---------------------------------------------------------------------------
+
+function render() {
+  document.documentElement.dataset.theme = prefs.theme;
+  renderHeader();
+  const { parts, params } = currentRoute();
+  const main = document.getElementById('app');
+  let view;
+  if (parts[0] === 'song' && parts[1]) view = songViewEl(parts[1], params);
+  else if (parts[0] === 'playlists') view = playlistsView();
+  else if (parts[0] === 'playlist' && parts[1]) view = playlistView(parts[1]);
+  else view = libraryView();
+  main.replaceChildren(view);
+  const routeKey = parts.join('/');
+  if (routeKey !== lastRouteKey) {
+    lastRouteKey = routeKey;
+    window.scrollTo(0, 0);
+  }
+}
+
+window.addEventListener('hashchange', render);
+window.addEventListener('online', () => {
+  renderHeader();
+  syncQueued();
+});
+window.addEventListener('offline', renderHeader);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && songView.viewMenuOpen) {
+    songView.viewMenuOpen = false;
+    render();
+  }
+});
+
+// Service worker: offline shell + library (see sw.js). When it fetches a
+// newer library.json in the background it tells us, and we swap it in —
+// unless there are unsaved edits or an editor is open.
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+  navigator.serviceWorker.register('sw.js').catch(() => {
+    /* offline support is progressive enhancement */
+  });
+  navigator.serviceWorker.addEventListener('message', async (event) => {
+    if (!event.data || event.data.type !== 'library-updated') return;
+    if (dirty || editingSongId || localPreview()) return;
+    const active = document.activeElement;
+    if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
+    try {
+      const fresh = normalizeLibrary(await fetchJSON('data/library.json'));
+      library = fresh;
+      idbSetLibrary(fresh);
+      render();
+    } catch {
+      /* keep current copy */
+    }
+  });
+}
+
+loadAll();
