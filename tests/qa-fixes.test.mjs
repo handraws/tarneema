@@ -654,7 +654,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v34'/);
+  assert.match(sw, /CACHE_VERSION = 'v36'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -676,8 +676,11 @@ test('11 prefs clamped on load/save', async () => {
   });
   assert.deepEqual(prefs, {
     theme: 'dark', lyricSize: 34, chordSize: 11, stageZoom: 100,
-    chordColor: '', wakeLock: false, showChords: false,
+    chordColor: '', wakeLock: false, showChords: false, editorHelpOpen: false,
   });
+  assert.equal(store.normalizePrefs(null).editorHelpOpen, false, 'help collapsed by default');
+  assert.equal(store.normalizePrefs({ editorHelpOpen: true }).editorHelpOpen, true);
+  assert.equal(store.normalizePrefs({ editorHelpOpen: 'yes' }).editorHelpOpen, false);
   assert.equal(store.normalizePrefs({ stageZoom: 9999 }).stageZoom, 250);
   assert.equal(store.normalizePrefs({ chordColor: '#F5B041' }).chordColor, '#F5B041');
   assert.equal(store.normalizePrefs(null).showChords, true);
@@ -743,4 +746,33 @@ test('markDirty paths: only Done/commit and explicit save flows', () => {
   const app = read('js/app.js');
   // Done editing is the song-edit save point.
   assert.match(app, /const \{ changed, pendingDelete, isNew, song \} = commitEditorDraft\(\)/);
+});
+
+test('editor help: collapsed by default, toggle expands and persists', () => {
+  installStorage();
+  const wrap = editor.editorInstructions();
+  const toggle = wrap.querySelector('.editor-instructions-toggle');
+  const body = wrap.querySelector('.editor-instructions-body');
+  assert.ok(toggle && body, 'toggle + body rendered');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'collapsed first time');
+  assert.equal(toggle.getAttribute('aria-controls'), body.getAttribute('id'));
+  assert.equal(body.hidden, true, 'instructions hidden by default');
+  assert.match(wrap.textContent, /Editing help/);
+  assert.match(wrap.textContent, /Nothing is saved until Done editing/);
+  assert.match(body.textContent, /Split here/, 'full content kept inside dropdown');
+
+  toggle.click();
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(body.hidden, false);
+  assert.equal(wrap.classList.contains('is-open'), true);
+  // Remembered per device: a fresh render (editor rerenders on change) stays open.
+  const again = editor.editorInstructions();
+  assert.equal(again.querySelector('.editor-instructions-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(again.querySelector('.editor-instructions-body').hidden, false);
+
+  toggle.click();
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(body.hidden, true);
+  const third = editor.editorInstructions();
+  assert.equal(third.querySelector('.editor-instructions-body').hidden, true, 'collapse persisted too');
 });

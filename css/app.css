@@ -317,8 +317,27 @@ a.song-card:hover { border-color: var(--accent); }
 .field-label { font-size: 0.85rem; font-weight: 650; color: var(--muted); }
 .editor-instructions {
   border: 1px solid var(--border); border-radius: var(--radius);
-  background: var(--surface); padding: 0.7rem 0.9rem; margin-bottom: 1rem;
+  background: var(--surface); margin-bottom: 1rem; overflow: hidden;
 }
+.editor-instructions-toggle {
+  display: flex; align-items: center; gap: 0.55rem; width: 100%;
+  min-height: 44px; padding: 0.55rem 0.9rem;
+  background: none; border: 0; cursor: pointer;
+  color: var(--text); font: inherit; text-align: start;
+}
+.editor-instructions-toggle:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+.editor-instructions-title { font-weight: 700; white-space: nowrap; }
+.editor-instructions-hint {
+  flex: 1; min-width: 0; color: var(--muted); font-size: 0.85rem;
+}
+.editor-instructions-chevron {
+  flex: none; color: var(--muted); transition: transform 0.15s ease;
+}
+.editor-instructions.is-open .editor-instructions-chevron { transform: rotate(90deg); }
+.editor-instructions-body { padding: 0 0.9rem 0.7rem; }
+.editor-instructions-body[hidden] { display: none; }
 .editor-instructions-save { margin: 0 0 0.45rem; font-weight: 700; }
 .editor-instructions-list {
   margin: 0; padding-inline-start: 1.1rem;

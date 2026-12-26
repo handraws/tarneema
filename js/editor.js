@@ -30,7 +30,7 @@ import {
   stepTranspose,
 } from './music.js';
 import { searchSongs, normalizeText } from './search.js';
-import { isPlaylistNote, playlistSongCount } from './store.js';
+import { isPlaylistNote, playlistSongCount, loadPrefs, savePrefs } from './store.js';
 
 export const SECTION_PRESETS = ['مقطع 1', 'مقطع 2', 'مقطع 3', 'مقطع 4', 'قرار', 'جسر', 'مقدمة', 'خاتمة'];
 export const SECTION_PRESETS_EN = ['Verse 1', 'Verse 2', 'Verse 3', 'Verse 4', 'Chorus', 'Bridge', 'Intro', 'Outro'];
@@ -405,13 +405,21 @@ export async function sectionLabelDialog(currentLabel, language) {
   });
 }
 
-/** Compact how-to under the fields: every editor button, phone-friendly. */
-function editorInstructions() {
+/**
+ * How-to under the fields: every editor button, phone-friendly.
+ * Collapsed by default behind a compact toggle bar so it doesn't take
+ * up the screen; open/closed is remembered per device (prefs), which
+ * also keeps it open across the editor's rerender-on-change cycle.
+ */
+export function editorInstructions() {
   const row = (term, text) =>
     h('li', {}, h('strong', {}, term), ` — ${text}`);
-  return h(
+  let open = loadPrefs().editorHelpOpen === true;
+  const bodyId = uid('editor-help');
+  const chevron = h('span', { class: 'editor-instructions-chevron', 'aria-hidden': 'true' }, '▸');
+  const body = h(
     'div',
-    { class: 'editor-instructions' },
+    { class: 'editor-instructions-body', id: bodyId, hidden: !open },
     h(
       'p',
       { class: 'editor-instructions-save' },
@@ -436,6 +444,32 @@ function editorInstructions() {
       row('Done editing', 'saves everything. Delete song also only happens then.'),
     ),
   );
+  const wrap = h('div', { class: `editor-instructions${open ? ' is-open' : ''}` });
+  const toggle = h(
+    'button',
+    {
+      type: 'button',
+      class: 'editor-instructions-toggle',
+      'aria-expanded': String(open),
+      'aria-controls': bodyId,
+      onclick: () => {
+        open = !open;
+        body.hidden = !open;
+        toggle.setAttribute('aria-expanded', String(open));
+        wrap.classList.toggle('is-open', open);
+        savePrefs({ ...loadPrefs(), editorHelpOpen: open });
+      },
+    },
+    h('span', { class: 'editor-instructions-title' }, 'ⓘ Editing help'),
+    h(
+      'span',
+      { class: 'editor-instructions-hint' },
+      'Nothing is saved until Done editing',
+    ),
+    chevron,
+  );
+  wrap.append(toggle, body);
+  return wrap;
 }
 
 export function renderSongEditor(librarySong, ctx) {

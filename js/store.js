@@ -43,6 +43,7 @@ export const DEFAULT_PREFS = {
   stageZoom: 100, // percent, 15..250
   wakeLock: false, // keep screen awake in stage mode
   showChords: true, // false = lyrics-only vocalist mode (keys hidden too)
+  editorHelpOpen: false, // editor instructions dropdown; collapsed by default
 };
 
 function clampNumber(value, min, max, fallback) {
@@ -69,6 +70,8 @@ export function normalizePrefs(raw) {
   prefs.wakeLock = prefs.wakeLock === true;
   // Old saved prefs have no showChords field -> default true.
   prefs.showChords = prefs.showChords !== false;
+  // Old saved prefs have no editorHelpOpen field -> default collapsed.
+  prefs.editorHelpOpen = prefs.editorHelpOpen === true;
   return prefs;
 }
 
