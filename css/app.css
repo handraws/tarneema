@@ -412,3 +412,43 @@ a.song-card:hover { border-color: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
   .stage-bar { transition: none; }
 }
+
+/* ---------- Sidebar / drawer ---------- */
+.menu-btn { font-size: 1.25rem; min-width: 44px; min-height: 44px; color: var(--text); }
+.sidebar-backdrop {
+  position: fixed; inset: 0; z-index: 60;
+  background: rgba(8, 6, 14, 0.55);
+}
+.sidebar {
+  position: fixed; top: 0; bottom: 0; inset-inline-start: 0; z-index: 61;
+  width: min(300px, 84vw);
+  background: var(--surface); color: var(--text);
+  border-inline-end: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 0.4rem;
+  padding: calc(0.8rem + env(safe-area-inset-top)) 1rem calc(1rem + env(safe-area-inset-bottom));
+  overflow-y: auto;
+}
+.sidebar-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.8rem; }
+.sidebar-nav { display: flex; flex-direction: column; gap: 0.25rem; }
+.sidebar-link {
+  text-decoration: none; font-weight: 650; font-size: 1.05rem;
+  padding: 0.7rem 0.8rem; border-radius: 10px; color: var(--text);
+}
+.sidebar-link:hover { background: var(--surface-2); }
+.sidebar-link.active { background: var(--surface-2); color: var(--accent); }
+.sidebar-settings { margin-top: 1.2rem; border-top: 1px solid var(--border); padding-top: 0.9rem; }
+.sidebar-heading { font-size: 0.85rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 0 0 0.6rem; }
+.sidebar-setting-row { display: flex; align-items: center; justify-content: space-between; gap: 0.7rem; flex-wrap: wrap; }
+.sidebar-status { margin-top: 0.7rem; }
+.sidebar-spacer { flex: 1; }
+.sidebar-admin { width: 100%; min-height: 48px; }
+
+/* Library card link + playlist button */
+.song-card-link { text-decoration: none; color: inherit; }
+.song-card-playlist-btn { white-space: nowrap; }
+
+/* Transpose pill key + Original/+N Reset sub-label */
+.pill-key { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 0; line-height: 1.15; padding-block: 0.25rem; }
+.pill-key-name { font-size: 1.1rem; }
+.pill-key-sub { font-size: 0.68rem; font-weight: 650; color: var(--muted); white-space: nowrap; }

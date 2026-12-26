@@ -5,7 +5,7 @@
 //   rerender(), navigate(hash), openSong(id, {edit}), setEditing(on), save() }
 
 import { h, uid, openModal, promptText, confirmDialog, field, textInput, selectInput } from './ui.js';
-import { renderLine, songDirection } from './render.js';
+import { renderLine, songDirection, splitLineWords } from './render.js';
 import {
   ALL_KEYS,
   transposeChord,
@@ -30,9 +30,13 @@ function ensureSongShape(song) {
   song.reviewReasons = song.reviewReasons || [];
   for (const section of song.sections) {
     section.lines = section.lines || [];
-    for (const line of section.lines) {
-      for (const seg of line) seg.chords = seg.chords || [];
-    }
+    // Word-level editing: every word is its own segment/target. Phrase
+    // segments split here; chords stay on the phrase's first word (their
+    // existing anchor). Saved with the song on the next edit/save.
+    section.lines = section.lines.map((line) => {
+      const words = splitLineWords(line);
+      return words.length ? words : [{ text: '', chords: [] }];
+    });
   }
 }
 
@@ -179,6 +183,7 @@ export function renderSongEditor(song, ctx) {
   const statusSelect = selectInput(statusOptions, song.status || 'ready');
   statusSelect.addEventListener('change', () => {
     song.status = statusSelect.value;
+    if (song.status === 'ready') song.reviewReasons = [];
     changed();
   });
 
@@ -194,8 +199,10 @@ export function renderSongEditor(song, ctx) {
     ),
   );
 
-  // --- Review reasons ------------------------------------------------------
-  const reviewBox = h('div', { class: 'editor-box' }, h('h3', {}, 'Review reasons'));
+  // --- Review reasons (only when review is actually needed) ----------------
+  // Ready songs show no review panel and are never asked for a reason.
+  if (song.status === 'needs-review') {
+  const reviewBox = h('div', { class: 'editor-box' }, h('h3', {}, 'What needs reviewing'));
   if (!song.reviewReasons.length) {
     reviewBox.append(h('p', { class: 'hint' }, 'No outstanding reasons.'));
   }
@@ -281,6 +288,7 @@ export function renderSongEditor(song, ctx) {
     ),
   );
   wrap.append(reviewBox);
+  }
 
   // --- Chord editing hint + selected-chord toolbar -------------------------
   wrap.append(
@@ -403,8 +411,8 @@ export function renderSongEditor(song, ctx) {
         {
           label: 'Add word after',
           onClick: (close) => {
-            segment.text = input.value;
-            song.sections[s].lines[l].splice(seg + 1, 0, { text: '', chords: [] });
+            const words = splitLineWords([{ ...segment, text: input.value }]);
+            song.sections[s].lines[l].splice(seg, 1, ...words, { text: '', chords: [] });
             close('added');
             changed();
           },
@@ -413,7 +421,8 @@ export function renderSongEditor(song, ctx) {
           label: 'Save',
           kind: 'primary',
           onClick: (close) => {
-            segment.text = input.value;
+            const words = splitLineWords([{ ...segment, text: input.value }]);
+            song.sections[s].lines[l].splice(seg, 1, ...words);
             close('saved');
             changed();
           },
@@ -995,12 +1004,20 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
 /** "Add to playlist" from a song view (admin). */
 export async function addToPlaylistDialog(song, ctx) {
   if (!ctx.library.playlists.length) {
-    const ok = await confirmDialog({
+    const name = await promptText({
       title: 'No playlists yet',
-      message: 'Create a playlist first?',
-      confirmLabel: 'New playlist',
+      label: 'New playlist name',
+      placeholder: 'e.g. Sunday morning',
     });
-    if (ok) await newPlaylistDialog(ctx);
+    if (name && name.trim()) {
+      ctx.library.playlists.push({
+        id: uid('playlist'),
+        name: name.trim(),
+        items: [{ songId: song.id, transpose: 0 }],
+      });
+      ctx.markDirty();
+      ctx.rerender();
+    }
     return;
   }
   let closeModal = () => {};

@@ -1,15 +1,29 @@
-// Stage mode: a full-screen in-app overlay in the current orientation.
+// Full screen mode: an in-app overlay in the current orientation.
 // Deliberately no native Fullscreen API and no orientation lock — rotating
-// the device just reflows the overlay. Zoom 35–250% by pinch, slider or
+// the device just reflows the overlay. Zoom 15–250% by pinch, slider or
 // −/+ buttons; "Fit" scales the whole song onto one screen; tapping the
 // song hides/shows the bars; optional Wake Lock keeps the screen on.
 
 import { h } from './ui.js';
 import { renderSections, transposePill, songDirection } from './render.js';
 
-const MIN_ZOOM = 35;
+const MIN_ZOOM = 15;
 const MAX_ZOOM = 250;
 const clampZoom = (z) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(z)));
+
+/**
+ * Zoom (%) that fits content of contentH x contentW (measured at
+ * currentZoom) into availH x availW. Pure, so it can be unit-tested with
+ * long-song dimensions. Floor is MIN_ZOOM (15%) so very long songs fit.
+ */
+export function computeFitZoom(currentZoom, contentH, availH, contentW, availW) {
+  if (!currentZoom || !contentH || !availH) return clampZoom(currentZoom || 100);
+  let ratio = availH / contentH;
+  // Width only constrains on real overflow (a block normally fills the
+  // available width, which must not cap scaling a short song up).
+  if (contentW && availW && contentW > availW) ratio = Math.min(ratio, availW / contentW);
+  return clampZoom(currentZoom * ratio);
+}
 
 /**
  * openStage({ song, transpose, prefs, onPrefsChange, onTranspose,
@@ -88,7 +102,7 @@ export function openStage(opts) {
         )
       : null,
   );
-  const overlay = h('div', { class: 'stage-overlay', role: 'dialog', 'aria-label': `Stage: ${song.title || ''}` }, topBar, scroll, bottomBar);
+  const overlay = h('div', { class: 'stage-overlay', role: 'dialog', 'aria-label': `Full screen: ${song.title || ''}` }, topBar, scroll, bottomBar);
   root.append(overlay);
   document.body.classList.add('stage-open');
 
@@ -122,14 +136,30 @@ export function openStage(opts) {
   }
 
   function fitWholeSong() {
-    // Measure at the current zoom, then scale so content height fits the
-    // visible scroll area. Clamped to the 35–250% zoom range; a very long
-    // song at 35% may still scroll a little.
-    const available = scroll.clientHeight;
-    const current = content.scrollHeight;
-    if (!available || !current) return;
-    setZoom((zoom * available) / current);
+    // Scale so the ENTIRE song fits one screen. Font-size scaling reflows
+    // wrapping, so measure -> rescale -> re-measure until it truly fits
+    // (or hits the 15% floor). Bars stay visible, so fit within the
+    // scroll area between them, minus its top padding.
+    const style = getComputedStyle(scroll);
+    const padTop = parseFloat(style.paddingTop) || 0;
+    const padLeft = parseFloat(style.paddingLeft) || 0;
+    const padRight = parseFloat(style.paddingRight) || 0;
+    const availH = scroll.clientHeight - padTop - 8;
+    const availW = scroll.clientWidth - padLeft - padRight;
+    if (availH <= 0 || availW <= 0) return;
+    for (let i = 0; i < 8; i += 1) {
+      const contentH = content.scrollHeight;
+      const contentW = content.scrollWidth;
+      if (!contentH) return;
+      const next = computeFitZoom(zoom, contentH, availH, contentW, availW);
+      if (next === zoom) break;
+      zoom = next;
+      applyZoom(); // synchronous reflow; next loop re-measures
+      if (zoom === MIN_ZOOM && content.scrollHeight > availH) break;
+    }
+    if (onPrefsChange) onPrefsChange({ stageZoom: zoom });
     scroll.scrollTop = 0;
+    scroll.scrollLeft = 0;
   }
 
   slider.addEventListener('input', () => setZoom(Number(slider.value)));
@@ -187,7 +217,7 @@ export function openStage(opts) {
     try {
       wakeLockSentinel = await navigator.wakeLock.request('screen');
     } catch {
-      wakeLockSentinel = null; // e.g. low battery — stage mode still works
+      wakeLockSentinel = null; // e.g. low battery — full screen still works
     }
   }
   async function releaseWakeLock() {

@@ -19,6 +19,35 @@ export function currentKeyOf(song, transpose) {
   return transposeKey(song.originalKey || 'C', transpose || 0);
 }
 
+/** Pill sub-label: 'Original' at 0, '+1 · Reset' / '-2 · Reset' otherwise. */
+export function transposeLabel(transpose) {
+  const t = transpose || 0;
+  if (!t) return 'Original';
+  return `${t > 0 ? '+' : ''}${t} · Reset`;
+}
+
+/**
+ * Split a (possibly multi-word phrase) segment into one segment per word.
+ * Chords stay anchored to the first word of the phrase — exactly where they
+ * rendered before — so splitting never moves a chord.
+ */
+export function splitSegmentWords(segment) {
+  const text = String(segment?.text || '').trim();
+  const words = text ? text.split(/\s+/) : [];
+  if (words.length <= 1) {
+    return [{ ...segment, text: segment?.text || '', chords: [...(segment?.chords || [])] }];
+  }
+  return words.map((word, i) => ({
+    ...(i === 0 ? segment : {}),
+    text: word,
+    chords: i === 0 ? [...(segment.chords || [])] : [],
+  }));
+}
+
+export function splitLineWords(line) {
+  return (line || []).flatMap((segment) => splitSegmentWords(segment));
+}
+
 /** The − Key + pill. Tapping the key resets transposition to the original. */
 export function transposePill(song, transpose, { onChange, compact = false } = {}) {
   const key = currentKeyOf(song, transpose);
@@ -44,7 +73,8 @@ export function transposePill(song, transpose, { onChange, compact = false } = {
         'aria-label': `Key ${key}${transpose ? '. Tap to reset.' : ''}`,
         onclick: () => onChange && onChange(0),
       },
-      key,
+      h('span', { class: 'pill-key-name' }, key),
+      h('span', { class: 'pill-key-sub' }, transposeLabel(transpose)),
     ),
     h(
       'button',
@@ -78,7 +108,9 @@ export function renderLine(line, opts = {}) {
     onAddChord,
   } = opts;
   const row = h('div', { class: 'song-line' });
-  const segments = line || [];
+  // Display: one segment per word. Editing lines are pre-split by the
+  // editor so segment indices map 1:1 onto the stored data.
+  const segments = editing ? line || [] : splitLineWords(line || []);
   if (!segments.length) {
     row.append(h('span', { class: 'segment segment-empty' }, ' '));
     return row;

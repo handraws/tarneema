@@ -54,6 +54,7 @@ let closeStage = null;
 let stageReopen = false;
 let autoSaveTimer = null;
 let lastRouteKey = '';
+let sidebarOpen = false;
 
 const libraryState = { query: '', key: '', status: '', limit: 200 };
 const songView = { key: '', transpose: 0, viewMenuOpen: false };
@@ -472,57 +473,155 @@ function renderHeader() {
   const { parts } = currentRoute();
   const section = parts[0] === 'playlists' || parts[0] === 'playlist' ? 'playlists' : 'library';
   const admin = isAdmin();
-  header.replaceChildren(...[
+  const closeSidebar = () => {
+    if (!sidebarOpen) return;
+    sidebarOpen = false;
+    renderHeader();
+  };
+  const navItem = (href, label, active) =>
     h(
       'a',
-      { class: 'brand', href: '#/' },
-      h('span', { class: 'brand-ar', lang: 'ar' }, 'ترنيمة'),
-      h('span', { class: 'brand-en' }, 'Tarneema'),
-    ),
-    h(
-      'nav',
-      { class: 'main-nav', 'aria-label': 'Main' },
-      h('a', { href: '#/', class: section === 'library' ? 'nav-link active' : 'nav-link' }, 'Library'),
+      {
+        href,
+        class: `sidebar-link${active ? ' active' : ''}`,
+        onclick: () => closeSidebar(),
+      },
+      label,
+    );
+
+  // Top bar: only the app name + menu button (plus small offline/save
+  // status and the Save button so they are never lost). Library, Playlists,
+  // Settings and Admin live in the sidebar.
+  header.replaceChildren(
+    ...[
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-small btn-ghost menu-btn',
+          'aria-label': sidebarOpen ? 'Close menu' : 'Open menu',
+          'aria-expanded': String(sidebarOpen),
+          onclick: () => {
+            sidebarOpen = !sidebarOpen;
+            renderHeader();
+          },
+        },
+        '☰',
+      ),
       h(
         'a',
-        { href: '#/playlists', class: section === 'playlists' ? 'nav-link active' : 'nav-link' },
-        'Playlists',
+        { class: 'brand', href: '#/', onclick: () => closeSidebar() },
+        h('span', { class: 'brand-ar', lang: 'ar' }, 'ترنيمة'),
+        h('span', { class: 'brand-en' }, 'Tarneema'),
       ),
-    ),
-    h('span', { class: 'header-spacer' }),
-    !navigator.onLine
-      ? h('span', { class: 'offline-indicator', title: 'You are offline. The library is available from cache.' },
-          h('span', { class: 'offline-dot' }), 'Offline')
-      : null,
-    admin && localPreview() ? h('span', { class: 'badge badge-local' }, 'Local preview') : null,
-    saveStatus ? h('span', { class: 'save-status', 'aria-live': 'polite' }, saveStatus) : null,
-    admin && dirty && !localPreview()
-      ? h(
-          'button',
-          { type: 'button', class: 'btn btn-small btn-primary', disabled: saving, onclick: () => saveChanges() },
-          saving ? 'Saving…' : 'Save',
-        )
-      : null,
-    h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn btn-small btn-ghost theme-toggle',
-        'aria-label': prefs.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme',
-        title: prefs.theme === 'dark' ? 'Light theme' : 'Dark theme',
-        onclick: () => {
-          updatePrefs({ theme: prefs.theme === 'dark' ? 'light' : 'dark' });
-          renderHeader();
-        },
-      },
-      prefs.theme === 'dark' ? '☀ Light' : '☾ Dark',
-    ),
-    h(
-      'button',
-      { type: 'button', class: 'btn btn-small btn-ghost', onclick: () => adminDialog() },
-      admin ? '🔓 Lock' : '🔒 Admin',
-    ),
-  ].filter(Boolean));
+      h('span', { class: 'header-spacer' }),
+      !navigator.onLine
+        ? h(
+            'span',
+            { class: 'offline-indicator', title: 'You are offline. The library is available from cache.' },
+            h('span', { class: 'offline-dot' }),
+            'Offline',
+          )
+        : null,
+      admin && localPreview() ? h('span', { class: 'badge badge-local' }, 'Local preview') : null,
+      saveStatus ? h('span', { class: 'save-status', 'aria-live': 'polite' }, saveStatus) : null,
+      admin && dirty && !localPreview()
+        ? h(
+            'button',
+            { type: 'button', class: 'btn btn-small btn-primary', disabled: saving, onclick: () => saveChanges() },
+            saving ? 'Saving…' : 'Save',
+          )
+        : null,
+      sidebarOpen
+        ? h('div', { class: 'sidebar-backdrop', onclick: () => closeSidebar() })
+        : null,
+      sidebarOpen
+        ? h(
+            'aside',
+            { class: 'sidebar', 'aria-label': 'Menu' },
+            h(
+              'div',
+              { class: 'sidebar-head' },
+              h(
+                'span',
+                { class: 'brand' },
+                h('span', { class: 'brand-ar', lang: 'ar' }, 'ترنيمة'),
+                h('span', { class: 'brand-en' }, 'Tarneema'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small btn-ghost',
+                  'aria-label': 'Close menu',
+                  onclick: () => closeSidebar(),
+                },
+                '✕',
+              ),
+            ),
+            h(
+              'nav',
+              { class: 'sidebar-nav', 'aria-label': 'Main' },
+              navItem('#/', 'Library', section === 'library'),
+              navItem('#/playlists', 'Playlists', section === 'playlists'),
+            ),
+            h(
+              'div',
+              { class: 'sidebar-settings' },
+              h('h2', { class: 'sidebar-heading' }, 'Settings'),
+              h(
+                'div',
+                { class: 'sidebar-setting-row' },
+                h('span', {}, 'Appearance'),
+                h(
+                  'span',
+                  { class: 'segmented' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: prefs.theme === 'dark' ? 'segmented-btn active' : 'segmented-btn',
+                      onclick: () => {
+                        updatePrefs({ theme: 'dark' });
+                        renderHeader();
+                      },
+                    },
+                    '☾ Dark',
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: prefs.theme === 'light' ? 'segmented-btn active' : 'segmented-btn',
+                      onclick: () => {
+                        updatePrefs({ theme: 'light' });
+                        renderHeader();
+                      },
+                    },
+                    '☀ Light',
+                  ),
+                ),
+              ),
+              saveStatus ? h('p', { class: 'hint sidebar-status', 'aria-live': 'polite' }, saveStatus) : null,
+              !navigator.onLine ? h('p', { class: 'hint' }, 'Offline — library available from cache.') : null,
+            ),
+            h('span', { class: 'sidebar-spacer' }),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn sidebar-admin',
+                onclick: () => {
+                  closeSidebar();
+                  adminDialog();
+                },
+              },
+              admin ? '🔓 Lock admin' : '🔒 Admin',
+            ),
+          )
+        : null,
+    ].filter(Boolean),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -605,17 +704,20 @@ function libraryView() {
     listEl.replaceChildren(
       ...shown.map(({ song, matchType, snippet }) =>
         h(
-          'a',
-          { class: 'song-card', href: `#/song/${encodeURIComponent(song.id)}` },
+          'div',
+          { class: 'song-card' },
           h(
-            'span',
-            { class: 'song-card-main' },
+            'a',
+            { class: 'song-card-main song-card-link', href: `#/song/${encodeURIComponent(song.id)}` },
             h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
             song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
             matchType === 'lyrics'
-              ? h('span', { class: 'match-note' },
+              ? h(
+                  'span',
+                  { class: 'match-note' },
                   h('span', { class: 'match-label' }, 'Lyrics match'),
-                  h('span', { class: 'match-snippet', dir: 'auto' }, snippet || ''))
+                  h('span', { class: 'match-snippet', dir: 'auto' }, snippet || ''),
+                )
               : matchType === 'artist'
                 ? h('span', { class: 'match-note' }, h('span', { class: 'match-label' }, 'Artist match'))
                 : null,
@@ -627,6 +729,21 @@ function libraryView() {
               ? h('span', { class: 'badge badge-review' }, '⚠ Needs review')
               : null,
             song.originalKey ? h('span', { class: 'key-chip' }, normalizeKey(song.originalKey)) : null,
+            // Playlists are Andrew's synced data, so (like every other
+            // playlist mutation) this is admin-only; viewers just browse.
+            isAdmin()
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-small song-card-playlist-btn',
+                    'aria-label': `Add ${song.title || 'song'} to a playlist`,
+                    title: 'Add to playlist',
+                    onclick: () => addToPlaylistDialog(song, ctx),
+                  },
+                  '+ Playlist',
+                )
+              : null,
           ),
         ),
       ),
@@ -874,7 +991,7 @@ function songViewEl(id, params) {
   );
   if (!editing) {
     controls.append(
-      h('button', { type: 'button', class: 'btn btn-stage', onclick: openStageHere }, '⛶ Stage'),
+      h('button', { type: 'button', class: 'btn btn-stage', onclick: openStageHere }, '⛶ Full screen'),
     );
   }
   if (isAdmin()) {
@@ -891,15 +1008,15 @@ function songViewEl(id, params) {
       h(
         'button',
         { type: 'button', class: 'btn', onclick: () => addToPlaylistDialog(song, ctx) },
-        '+ Playlist',
+        'Playlist',
       ),
     );
   }
   wrap.append(controls);
 
-  // Needs-review panel, collapsed by default.
+  // Needs-review panel (only for needs-review songs), collapsed.
   const reasons = song.reviewReasons || [];
-  if (!editing && (song.status === 'needs-review' || reasons.length)) {
+  if (!editing && song.status === 'needs-review') {
     wrap.append(
       h(
         'details',
@@ -1098,14 +1215,20 @@ function render() {
   }
 }
 
-window.addEventListener('hashchange', render);
+window.addEventListener('hashchange', () => {
+  sidebarOpen = false;
+  render();
+});
 window.addEventListener('online', () => {
   renderHeader();
   syncQueued();
 });
 window.addEventListener('offline', renderHeader);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && songView.viewMenuOpen) {
+  if (e.key === 'Escape' && sidebarOpen) {
+    sidebarOpen = false;
+    renderHeader();
+  } else if (e.key === 'Escape' && songView.viewMenuOpen) {
     songView.viewMenuOpen = false;
     render();
   }
