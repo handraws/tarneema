@@ -1,0 +1,55 @@
+name: Deploy Tarneema to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Generate PNG icons from SVG
+        run: |
+          python3 -m pip install --quiet cairosvg pillow
+          python3 - <<'PY'
+          import cairosvg
+          from PIL import Image
+
+          cairosvg.svg2png(url="icons/icon.svg", write_to="icons/icon-192.png",
+                           output_width=192, output_height=192)
+          cairosvg.svg2png(url="icons/icon.svg", write_to="icons/icon-512.png",
+                           output_width=512, output_height=512)
+          # Maskable: shrink artwork into the safe zone on the theme background.
+          art = Image.open("icons/icon-512.png").convert("RGB").resize((410, 410))
+          maskable = Image.new("RGB", (512, 512), "#121018")
+          maskable.paste(art, (51, 51))
+          maskable.save("icons/maskable-512.png")
+          PY
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
