@@ -1,13 +1,13 @@
 // Tarneema service worker.
 // - Versioned cache: bump CACHE_VERSION when the shell changes.
 // - App shell: precached on install, cache-first afterwards.
-// - data/library.json + config.json: stale-while-revalidate — serve the
-//   cached copy immediately (works offline), fetch a fresh copy in the
-//   background, and tell open pages when the library changed.
+// - data/library.json + config.json: network-first — online devices always
+//   see the latest saved library (playlists/edits from other devices),
+//   falling back to the cached copy offline.
 // - Navigations: network-first, falling back to the cached shell offline.
 // - Cross-origin (GitHub API) requests are never intercepted.
 
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const CACHE = `tarneema-${CACHE_VERSION}`;
 
 const SHELL = [
@@ -63,31 +63,19 @@ function isDataRequest(url) {
   return url.pathname.endsWith('/data/library.json') || url.pathname.endsWith('/config.json');
 }
 
-async function staleWhileRevalidate(request, { notifyOnChange = false } = {}) {
+async function networkFirst(request) {
   const cache = await caches.open(CACHE);
-  const cached = await cache.match(request, { ignoreSearch: true });
-  const network = fetch(request)
-    .then(async (response) => {
-      if (response && response.ok) {
-        let changed = false;
-        if (notifyOnChange) {
-          const [freshText, cachedText] = await Promise.all([
-            response.clone().text(),
-            cached ? cached.clone().text() : Promise.resolve(null),
-          ]);
-          changed = cachedText !== null && freshText !== cachedText;
-        }
-        await cache.put(request, response.clone());
-        if (changed) {
-          const clients = await self.clients.matchAll({ type: 'window' });
-          for (const client of clients) client.postMessage({ type: 'library-updated' });
-        }
-      }
+  try {
+    const response = await fetch(request, { cache: 'no-store' });
+    if (response && response.ok) {
+      await cache.put(request, response.clone());
       return response;
-    })
-    .catch(() => null);
-  // Cached copy wins immediately; network only if we have nothing cached.
-  return cached || (await network) || Response.error();
+    }
+    throw new Error('bad response');
+  } catch {
+    const cached = await cache.match(request, { ignoreSearch: true });
+    return cached || Response.error();
+  }
 }
 
 async function cacheFirst(request) {
@@ -123,11 +111,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   if (isDataRequest(url)) {
-    event.respondWith(
-      staleWhileRevalidate(request, {
-        notifyOnChange: url.pathname.endsWith('/data/library.json'),
-      }),
-    );
+    event.respondWith(networkFirst(request));
     return;
   }
   event.respondWith(cacheFirst(request));
