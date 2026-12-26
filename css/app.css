@@ -238,6 +238,18 @@ a.song-card:hover { border-color: var(--accent); }
 /* Chords above words: line = flex of segment columns. */
 .song-container { --lyric-size: 20px; --chord-size: 15px; }
 .song-sections { font-size: var(--lyric-size); }
+/* Single column flowing down is the default everywhere (song page,
+   editor, Full screen). Two columns exist only in Full screen when a
+   long song needs side-by-side to fit (see decideLayout in stage.js);
+   the centre divider appears only in that mode. With dir=rtl the first
+   column sits on the right; dir=ltr puts it on the left. */
+.song-sections.single-column { display: block; }
+.song-sections.two-column { display: flex; align-items: flex-start; gap: 2.2rem; }
+.song-column { flex: 1 1 0; min-width: 0; }
+.song-sections.two-column .song-column + .song-column {
+  border-inline-start: 1px solid var(--border);
+  padding-inline-start: 2.2rem;
+}
 .song-section { margin-bottom: 1.6em; }
 .section-label {
   font-size: 0.72em; font-weight: 700; letter-spacing: 0.04em;
@@ -410,7 +422,20 @@ a.song-card:hover { border-color: var(--accent); }
   padding: 1.2rem 1.1rem 2.5rem;
 }
 .stage-content { max-width: 900px; margin: 0 auto; --lyric-size: 20px; --chord-size: 15px; }
+.stage-content.stage-two-column { max-width: 1500px; }
 .stage-content .song-sections { font-size: var(--lyric-size); }
+/* Single column flowing down is the default everywhere (song page,
+   editor, Full screen). Two columns exist only in Full screen when a
+   long song needs side-by-side to fit (see decideLayout in stage.js);
+   the centre divider appears only in that mode. With dir=rtl the first
+   column sits on the right; dir=ltr puts it on the left. */
+.song-sections.single-column { display: block; }
+.song-sections.two-column { display: flex; align-items: flex-start; gap: 2.2rem; }
+.song-column { flex: 1 1 0; min-width: 0; }
+.song-sections.two-column .song-column + .song-column {
+  border-inline-start: 1px solid var(--border);
+  padding-inline-start: 2.2rem;
+}
 
 @media (max-width: 560px) {
   .app-main { padding-inline: 0.8rem; }

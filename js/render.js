@@ -185,27 +185,116 @@ export function renderLine(line, opts = {}) {
 }
 
 /**
+ * Split sections into two balanced columns at line granularity.
+ * Returns [firstColumnSections, secondColumnSections] where each entry is
+ * { label, lines: [{ line, sectionIndex, lineIndex }], continued }.
+ * A section may continue at the top of the second column (label repeated
+ * only as the same section block, never merged with another section);
+ * no lyric line is ever split across columns. Pure, for unit tests.
+ */
+export function splitSectionsIntoColumns(sections) {
+  const units = [];
+  (sections || []).forEach((section, s) => {
+    (section.lines || []).forEach((line, l) => {
+      units.push({
+        sectionIndex: s,
+        lineIndex: l,
+        line,
+        label: section.label || '',
+        // Rough height: label + section gap on a section's first line.
+        weight: 1 + (l === 0 ? 0.9 : 0),
+      });
+    });
+  });
+  if (units.length < 2) {
+    return [groupColumnUnits(units), []];
+  }
+  const total = units.reduce((sum, u) => sum + u.weight, 0);
+  let best = 1;
+  let bestDiff = Infinity;
+  let acc = 0;
+  for (let i = 0; i < units.length - 1; i += 1) {
+    acc += units[i].weight;
+    const diff = Math.abs(total - 2 * acc);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = i + 1;
+    }
+  }
+  return [groupColumnUnits(units.slice(0, best)), groupColumnUnits(units.slice(best))];
+}
+
+function groupColumnUnits(units) {
+  const groups = [];
+  for (const unit of units) {
+    const last = groups[groups.length - 1];
+    if (last && last.sectionIndex === unit.sectionIndex) {
+      last.lines.push(unit);
+    } else {
+      groups.push({
+        sectionIndex: unit.sectionIndex,
+        label: unit.label,
+        continued: unit.lineIndex > 0,
+        lines: [unit],
+      });
+    }
+  }
+  return groups;
+}
+
+/**
  * Render all sections of a song (view mode, or the editable variant when
  * opts.editing — section/line controls are added by editor.js around this).
+ * opts.columns: 1 (default) = single column flowing down — always used on
+ * the song page and in the editor. 2 = balanced side-by-side columns,
+ * used only by Full screen when a long song needs it to fit. With dir=rtl
+ * the first column is on the right (read down, then across to the left);
+ * with dir=ltr the first column is on the left.
  */
 export function renderSections(song, opts = {}) {
   const transpose = opts.transpose || 0;
   const preferFlats = isFlatKey(currentKeyOf(song, transpose));
+  const twoColumn = opts.columns === 2 && !opts.editing;
+  const dir = songDirection(song);
   const wrap = h('div', {
-    class: 'song-sections',
-    dir: songDirection(song),
-    lang: songDirection(song) === 'rtl' ? 'ar' : 'en',
+    class: `song-sections${twoColumn ? ' two-column' : ' single-column'}`,
+    dir,
+    lang: dir === 'rtl' ? 'ar' : 'en',
   });
-  (song.sections || []).forEach((section, s) => {
+  const renderGroup = (group) => {
     const sec = h('section', { class: 'song-section' });
-    if (section.label) sec.append(h('h3', { class: 'section-label' }, section.label));
-    (section.lines || []).forEach((line, l) => {
+    if (group.label && !group.continued) {
+      sec.append(h('h3', { class: 'section-label' }, group.label));
+    }
+    group.lines.forEach(({ line, sectionIndex, lineIndex }) => {
       sec.append(
-        renderLine(line, { ...opts, transpose, preferFlats, sectionIndex: s, lineIndex: l }),
+        renderLine(line, { ...opts, transpose, preferFlats, sectionIndex, lineIndex }),
       );
     });
-    wrap.append(sec);
-  });
+    return sec;
+  };
+  if (twoColumn) {
+    for (const columnGroups of splitSectionsIntoColumns(song.sections || [])) {
+      const col = h('div', { class: 'song-column' });
+      columnGroups.forEach((group) => col.append(renderGroup(group)));
+      wrap.append(col);
+    }
+  } else {
+    (song.sections || []).forEach((section, s) => {
+      wrap.append(
+        renderGroup({
+          sectionIndex: s,
+          label: section.label || '',
+          continued: false,
+          lines: (section.lines || []).map((line, l) => ({
+            line,
+            sectionIndex: s,
+            lineIndex: l,
+          })),
+        }),
+      );
+    });
+  }
   if (!(song.sections || []).length) {
     wrap.append(h('p', { class: 'empty-note' }, 'No lyrics yet.'));
   }

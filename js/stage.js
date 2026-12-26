@@ -9,6 +9,29 @@ import { renderSections, transposePill, songDirection } from './render.js';
 
 const MIN_ZOOM = 15;
 const MAX_ZOOM = 250;
+// Layout: single column flowing down is the default everywhere. Full
+// screen only splits side-by-side when fitting the whole song in one
+// column would shrink text below SINGLE_COLUMN_MIN_FIT (60% of the
+// chosen lyric size is about the smallest comfortably readable on stage),
+// two columns gives a materially larger fit, and each column is wide
+// enough for lyric lines (so never on a portrait phone).
+export const SINGLE_COLUMN_MIN_FIT = 60;
+export const TWO_COLUMN_MIN_VIEWPORT = 720;
+export const TWO_COLUMN_MIN_GAIN = 15; // percentage points
+
+/**
+ * Decide Full screen layout. Pure, for unit tests.
+ * Returns 'single' | 'two'.
+ */
+export function decideLayout({ singleFitZoom, twoFitZoom, viewportWidth }) {
+  if (!singleFitZoom || singleFitZoom >= SINGLE_COLUMN_MIN_FIT) return 'single';
+  if (!viewportWidth || viewportWidth < TWO_COLUMN_MIN_VIEWPORT) return 'single';
+  if (!twoFitZoom) return 'single';
+  const materiallyLarger =
+    twoFitZoom >= singleFitZoom + TWO_COLUMN_MIN_GAIN &&
+    twoFitZoom >= singleFitZoom * 1.25;
+  return materiallyLarger ? 'two' : 'single';
+}
 const clampZoom = (z) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(z)));
 
 /**
@@ -57,7 +80,9 @@ export function openStage(opts) {
   let transpose = opts.transpose || 0;
   let zoom = clampZoom(prefs.stageZoom || 100);
   let barsHidden = false;
-  let lastFit = null; // { key, zoom } — makes repeated Fit taps a no-op
+  let lastFit = null; // { key, zoom, mode } — repeated Fit taps are a no-op
+  let layoutMode = 'single'; // 'single' | 'two' — see decideLayout
+  let fitActive = false; // last zoom change was Fit (resize re-fits)
   let wakeLockSentinel = null;
   let closed = false;
 
@@ -130,7 +155,10 @@ export function openStage(opts) {
   document.body.classList.add('stage-open');
 
   function renderContent() {
-    content.replaceChildren(renderSections(song, { transpose }));
+    content.classList.toggle('stage-two-column', layoutMode === 'two');
+    content.replaceChildren(
+      renderSections(song, { transpose, columns: layoutMode === 'two' ? 2 : 1 }),
+    );
     pillSlot.replaceChildren(
       transposePill(song, transpose, {
         compact: true,
@@ -153,46 +181,111 @@ export function openStage(opts) {
   }
 
   function setZoom(z, { persist = true } = {}) {
+    // Manual zoom never flips the layout back and forth.
+    fitActive = false;
     zoom = clampZoom(z);
     applyZoom();
     if (persist && onPrefsChange) onPrefsChange({ stageZoom: zoom });
   }
 
-  function fitWholeSong() {
-    // Fit the ENTIRE song on one screen, stably. The old measure->rescale
-    // loop oscillated: font scaling reflows wrapping, and the scrollbar
-    // appearing/disappearing changed the available width, so every tap
-    // landed on a different zoom and the screen shook.
-    // Fix: (1) scrollbar-gutter:stable in CSS keeps width constant;
-    // (2) binary-search the largest fitting zoom, measuring synchronously
-    // with no paint in between, then apply the final zoom once;
-    // (3) cache the result per song/transpose/viewport — tapping Fit
-    // again at the fitted zoom is a no-op.
-    const fitKey = [
-      song.id, transpose, scroll.clientWidth, scroll.clientHeight, barsHidden,
-      prefs.lyricSize, prefs.chordSize,
-    ].join('|');
-    if (lastFit && lastFit.key === fitKey && zoom === lastFit.zoom) return;
+  function availableHeight() {
     const style = getComputedStyle(scroll);
     const padTop = parseFloat(style.paddingTop) || 0;
-    const availH = scroll.clientHeight - padTop - 8;
-    if (availH <= 0) return;
-    scroll.scrollTop = 0;
-    scroll.scrollLeft = 0;
+    return scroll.clientHeight - padTop - 8;
+  }
+
+  function setLayoutMode(mode) {
+    if (layoutMode === mode) return;
+    layoutMode = mode;
+    renderContent();
+  }
+
+  // Largest zoom at which the whole song fits in the given layout.
+  // Measures synchronously (no paint between candidates), restores the
+  // previous layout/zoom afterwards.
+  function measureFitZoom(mode, availH) {
+    const prevMode = layoutMode;
+    const prevZoom = zoom;
+    setLayoutMode(mode);
     const fitsAt = (z) => {
       zoom = z;
-      applyZoom(); // synchronous layout; not painted until we return
+      applyZoom();
       const hgt = content.getBoundingClientRect().height;
       const widthOverflow = content.scrollWidth > content.clientWidth + 1;
       return hgt <= availH + 1 && !widthOverflow;
     };
     const fitted = fitZoomSearch(fitsAt);
+    setLayoutMode(prevMode);
+    zoom = prevZoom;
+    applyZoom();
+    return fitted;
+  }
+
+  // Decide single vs two columns from fit zooms. Returns { mode, zoom }
+  // where zoom is the fit zoom for the chosen layout.
+  function evaluateLayout(availH) {
+    const singleFitZoom = measureFitZoom('single', availH);
+    let mode = 'single';
+    let fitted = singleFitZoom;
+    if (
+      singleFitZoom < SINGLE_COLUMN_MIN_FIT &&
+      scroll.clientWidth >= TWO_COLUMN_MIN_VIEWPORT
+    ) {
+      const twoFitZoom = measureFitZoom('two', availH);
+      mode = decideLayout({
+        singleFitZoom,
+        twoFitZoom,
+        viewportWidth: scroll.clientWidth,
+      });
+      if (mode === 'two') fitted = twoFitZoom;
+    }
+    return { mode, zoom: fitted };
+  }
+
+  function fitWholeSong({ force = false } = {}) {
+    // Fit the ENTIRE song on one screen, stably, in one column unless
+    // the song is too large to read that way (see decideLayout).
+    // Stability: scrollbar-gutter:stable keeps width constant, the
+    // binary search measures synchronously with no paint in between,
+    // the final layout/zoom is applied once, and the result is cached
+    // per song/transpose/viewport — tapping Fit again is a no-op.
+    const fitKey = [
+      song.id, transpose, scroll.clientWidth, scroll.clientHeight, barsHidden,
+      prefs.lyricSize, prefs.chordSize,
+    ].join('|');
+    if (!force && lastFit && lastFit.key === fitKey && zoom === lastFit.zoom && layoutMode === lastFit.mode) {
+      fitActive = true;
+      return;
+    }
+    const availH = availableHeight();
+    if (availH <= 0) return;
+    scroll.scrollTop = 0;
+    scroll.scrollLeft = 0;
+    const { mode, zoom: fitted } = evaluateLayout(availH);
+    setLayoutMode(mode);
     zoom = fitted;
     applyZoom();
-    lastFit = { key: fitKey, zoom: fitted };
+    fitActive = true;
+    lastFit = { key: fitKey, zoom: fitted, mode };
     if (onPrefsChange) onPrefsChange({ stageZoom: zoom });
     scroll.scrollTop = 0;
     scroll.scrollLeft = 0;
+  }
+
+  // On entering Full screen / rotating / resizing: re-decide the layout
+  // (keeping the user's zoom unless Fit was the last action, in which
+  // case re-fit). Manual zoom alone never flips the layout.
+  function refreshLayoutForViewport() {
+    if (closed) return;
+    if (fitActive) {
+      fitWholeSong({ force: true });
+      return;
+    }
+    const availH = availableHeight();
+    if (availH <= 0) return;
+    const { mode } = evaluateLayout(availH);
+    setLayoutMode(mode);
+    applyZoom();
   }
 
   slider.addEventListener('input', () => setZoom(Number(slider.value)));
@@ -288,11 +381,21 @@ export function openStage(opts) {
     else if (playlist && e.key === 'ArrowRight' && playlist.onNext) playlist.onNext();
   };
   document.addEventListener('keydown', onKey);
+  let resizeTimer = null;
+  const onResize = () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(refreshLayoutForViewport, 150);
+  };
+  window.addEventListener('resize', onResize);
+  window.addEventListener('orientationchange', onResize);
 
   function close() {
     if (closed) return;
     closed = true;
     document.removeEventListener('keydown', onKey);
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('orientationchange', onResize);
+    clearTimeout(resizeTimer);
     document.removeEventListener('visibilitychange', onVisibility);
     releaseWakeLock();
     overlay.remove();
@@ -300,5 +403,8 @@ export function openStage(opts) {
   }
 
   renderContent();
+  // Decide single vs two columns for this viewport/song on entry,
+  // without changing the remembered zoom.
+  requestAnimationFrame(() => refreshLayoutForViewport());
   return close;
 }
