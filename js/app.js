@@ -75,11 +75,11 @@ const sameId = (a, b) => String(a) === String(b);
 const songById = (id) => library.songs.find((s) => sameId(s.id, id));
 const localPlaylistById = (id) => localPlaylists.find((p) => sameId(p.id, id));
 
-/** Inline list-plus icon (playlist lines + plus), currentColor. */
-function playlistAddIcon() {
+/** Inline stroke icon (currentColor), shared style for icon-only buttons. */
+function strokeIcon(className, paths) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
-  svg.setAttribute('class', 'playlist-add-icon');
+  svg.setAttribute('class', className);
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('width', '22');
   svg.setAttribute('height', '22');
@@ -87,14 +87,25 @@ function playlistAddIcon() {
   svg.setAttribute('stroke', 'currentColor');
   svg.setAttribute('stroke-width', '2');
   svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('focusable', 'false');
-  for (const d of ['M4 6h9', 'M4 11h9', 'M4 16h6', 'M17 13v6', 'M14 16h6']) {
+  for (const d of paths) {
     const path = document.createElementNS(ns, 'path');
     path.setAttribute('d', d);
     svg.append(path);
   }
   return svg;
+}
+
+/** List-plus icon (playlist lines + plus): add to playlist. */
+function playlistAddIcon() {
+  return strokeIcon('playlist-add-icon', ['M4 6h9', 'M4 11h9', 'M4 16h6', 'M17 13v6', 'M14 16h6']);
+}
+
+/** Expand icon (corner arrows): full screen. */
+function fullScreenIcon() {
+  return strokeIcon('full-screen-icon', ['M4 9V4h5', 'M20 9V4h-5', 'M4 15v5h5', 'M20 15v5h-5']);
 }
 /**
  * Resolve a playlist route id. Playlists are per-device only now: shared
@@ -1205,7 +1216,17 @@ function songViewEl(id, params) {
   );
   if (!editing) {
     controls.append(
-      h('button', { type: 'button', class: 'btn btn-stage', onclick: openStageHere }, '⛶ Full screen'),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-stage song-icon-btn',
+          'aria-label': 'Full screen',
+          title: 'Full screen',
+          onclick: openStageHere,
+        },
+        fullScreenIcon(),
+      ),
     );
   }
   if (isAdmin()) {
@@ -1225,8 +1246,14 @@ function songViewEl(id, params) {
   controls.append(
     h(
       'button',
-      { type: 'button', class: 'btn', onclick: () => addToPlaylistDialog(song, ctx) },
-      'Playlist',
+      {
+        type: 'button',
+        class: 'btn song-icon-btn song-card-playlist-btn',
+        'aria-label': `Add ${song.title || 'song'} to a playlist`,
+        title: 'Add to playlist',
+        onclick: () => addToPlaylistDialog(song, ctx),
+      },
+      playlistAddIcon(),
     ),
   );
   wrap.append(controls);

@@ -172,6 +172,12 @@ a.song-card:hover { border-color: var(--accent); }
   display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
   margin: 0.8rem 0 1rem;
 }
+/* Icon-only song-page buttons (full screen, add to playlist). */
+.song-icon-btn {
+  flex: none; width: 44px; height: 44px; min-height: 44px; padding: 0;
+  border-radius: 999px; display: inline-flex; align-items: center; justify-content: center;
+}
+.full-screen-icon { display: block; flex: none; }
 .transpose-pill {
   display: inline-flex; align-items: stretch;
   border: 1px solid var(--border); border-radius: 999px;
