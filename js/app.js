@@ -1023,7 +1023,10 @@ function songViewEl(id, params) {
     ? playlist.items[index]
     : null;
 
-  const routeKey = `${id}|${playlist ? `${playlistScope}:${playlist.id}` : ''}|${index}`;
+  // Include the playlist item's transpose: if the playing key was changed
+  // in the playlist since this song was last opened, reopening must pick
+  // up the new key instead of reusing the cached transpose.
+  const routeKey = `${id}|${playlist ? `${playlistScope}:${playlist.id}` : ''}|${index}|${item ? item.transpose || 0 : ''}`;
   if (songView.key !== routeKey) {
     songView.key = routeKey;
     songView.viewMenuOpen = false;
@@ -1392,6 +1395,10 @@ function render() {
 
 window.addEventListener('hashchange', () => {
   sidebarOpen = false;
+  // Navigating (including reopening the same song from a playlist after
+  // its playing key changed) re-initialises the song transpose from the
+  // playlist item / URL instead of reusing the previous visit's key.
+  songView.key = '';
   render();
 });
 window.addEventListener('online', () => {
