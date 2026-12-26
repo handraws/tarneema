@@ -492,7 +492,7 @@ export function editorInstructions() {
         '+ Add line and the Add section presets are at the bottom of each section / the song.'),
       row('Fields above', 'Title, Language (RTL/LTR), Original key (changing it transposes every chord), ' +
         'and Status (Ready / Needs review, with its reasons when review is needed).'),
-      row('Done editing', 'saves everything. Delete song also only happens then.'),
+      row('Done editing', 'saves and syncs everything straight away (queued if offline). Delete song also only happens then.'),
     ),
   );
   const wrap = h('div', { class: `editor-instructions${open ? ' is-open' : ''}` });

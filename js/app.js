@@ -69,6 +69,7 @@ let library = { version: 1, updatedAt: null, songs: [], playlists: [] };
 let prefs = loadPrefs();
 let dirty = false; // unsaved admin edits (GitHub mode)
 let saving = false;
+let saveAgain = false; // save requested while a save was already in flight
 let saveStatus = ''; // inline status text in the header — no toasts, ever
 let loadError = '';
 let overlayApplied = false;
@@ -358,6 +359,18 @@ async function confirmDiscardDraft() {
   });
 }
 
+/**
+ * Done editing auto-save: run the same save/sync path as the header
+ * Save button immediately. Online admin commits to GitHub; offline
+ * queues for reconnect (saveChanges/markDirty handle both); a failed
+ * save keeps `dirty` set so the header Save stays for retry. Local
+ * preview already saved via markDirty's overlay, so dirty is false
+ * and this is a no-op there.
+ */
+function saveAfterDoneEditing() {
+  if (dirty) void saveChanges();
+}
+
 const ctx = {
   get library() {
     return library;
@@ -450,6 +463,7 @@ const ctx = {
       if (!isNew) {
         library.songs = library.songs.filter((x) => !sameId(x.id, song.id));
         markDirty();
+        saveAfterDoneEditing(); // delete syncs straight away too
       }
       // Deleting a never-committed new song saves nothing at all.
       location.hash = '#/';
@@ -459,11 +473,15 @@ const ctx = {
       // The new song joins the library only now, on Done editing.
       library.songs.push(song);
     }
-    if (changed) markDirty(); // autosave/sync queue as before, once
+    if (changed) markDirty();
     // Re-initialise transpose from the (possibly new) original key /
     // playlist playing key instead of keeping a pre-edit transpose.
     songView.key = '';
     render();
+    // Done editing IS the save: commit to GitHub / queue offline right
+    // now instead of leaving a Save tap (or the autosave debounce)
+    // behind. No-change Done (changed === false) saves nothing.
+    if (changed) saveAfterDoneEditing();
   },
   save: () => saveChanges(),
 };
@@ -542,7 +560,12 @@ async function reloadLibraryFromSource() {
 // ---------------------------------------------------------------------------
 
 async function saveChanges() {
-  if (saving) return;
+  if (saving) {
+    // A newer commit (e.g. Done editing) landed mid-save: re-run once
+    // this save finishes so it is not silently marked saved.
+    saveAgain = true;
+    return;
+  }
   clearTimeout(autoSaveTimer);
   syncPlaylistMirrors();
   if (localPreview()) {
@@ -556,8 +579,9 @@ async function saveChanges() {
   if (!isAdmin()) return;
   library.updatedAt = new Date().toISOString();
   if (!navigator.onLine) {
+    dirty = true; // queued, not saved yet — Save stays available
     await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-    saveStatus = 'Offline — will sync when the connection returns';
+    saveStatus = 'Offline — edits queued, will sync when the connection returns';
     renderHeader();
     return;
   }
@@ -567,7 +591,9 @@ async function saveChanges() {
   try {
     await saveLibraryToGitHub(config, getPat(), library);
     await clearQueue();
-    dirty = false;
+    // If Done editing committed more changes mid-save, stay dirty so
+    // the queued re-run in `finally` commits those too.
+    dirty = saveAgain;
     idbSetLibrary(library);
     saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
   } catch (err) {
@@ -581,6 +607,10 @@ async function saveChanges() {
   } finally {
     saving = false;
     render();
+    if (saveAgain) {
+      saveAgain = false;
+      if (dirty) void saveChanges();
+    }
   }
 }
 

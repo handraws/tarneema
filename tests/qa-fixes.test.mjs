@@ -654,7 +654,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v38'/);
+  assert.match(sw, /CACHE_VERSION = 'v39'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -871,4 +871,38 @@ test('chord move/add order: second chord on a word sits in front', () => {
   assert.match(ed, /moveSelectedTo\(to\.s, to\.l, to\.seg\)/, 'drag drop uses same move path');
   assert.match(ed, /direction: songDirection\(song\)/, 'editor passes song direction');
   assert.match(read('js/render.js'), /direction: dir/, 'view/stage pass song direction');
+});
+
+
+test('Done editing auto-saves: changed/delete/add sync, no-change does not', () => {
+  const app = read('js/app.js');
+  // Helper runs the header-Save path immediately, only when dirty
+  // (local preview already saved via overlay -> dirty false -> no-op).
+  assert.match(app, /function saveAfterDoneEditing\(\) \{\s*if \(dirty\) void saveChanges\(\);\s*\}/);
+  // Changed song / new song: insert (add) then markDirty then auto-save.
+  assert.match(app, /library\.songs\.push\(song\);[\s\S]*?if \(changed\) markDirty\(\);[\s\S]*?if \(changed\) saveAfterDoneEditing\(\);/);
+  // No-change Done: auto-save is behind the same `changed` guard, so
+  // nothing is saved and no Save tap is left behind.
+  assert.doesNotMatch(app, /if \(!changed\) saveAfterDoneEditing/);
+  // Delete-on-Done syncs too; deleting a never-committed new song doesn't.
+  assert.match(app, /library\.songs = library\.songs\.filter[\s\S]*?markDirty\(\);\s*saveAfterDoneEditing\(\);/);
+  assert.match(app, /Deleting a never-committed new song saves nothing/);
+  // Exactly the two Done call sites (edit/add + delete).
+  assert.equal((app.match(/saveAfterDoneEditing\(\);/g) || []).length, 2);
+  // Offline: queued with syncPending and dirty kept, so Save stays.
+  assert.match(app, /if \(!navigator\.onLine\) \{\s*dirty = true;[\s\S]*?saveQueue\(\{ library, syncPending: true/);
+  assert.match(app, /Offline — edits queued, will sync/);
+  // Failure: status shown, dirty never cleared in the catch, header
+  // Save remains available for retry while dirty and not editing.
+  const catchBlock = app.slice(app.indexOf('} catch (err) {'), app.indexOf('} finally {'));
+  assert.match(catchBlock, /Save failed:/);
+  assert.doesNotMatch(catchBlock, /dirty = false/);
+  assert.match(app, /admin && dirty && !localPreview\(\) && !editingSongId/);
+  assert.match(app, /saving \? 'Saving…' : 'Save'/);
+  // Save requested mid-flight re-runs once instead of being lost.
+  assert.match(app, /if \(saving\) \{[\s\S]*?saveAgain = true;/);
+  assert.match(app, /dirty = saveAgain;/);
+  assert.match(app, /if \(saveAgain\) \{[\s\S]*?if \(dirty\) void saveChanges\(\);/);
+  // Help text says Done saves/syncs straight away.
+  assert.match(read('js/editor.js'), /saves and syncs everything straight away \(queued if offline\)/);
 });
