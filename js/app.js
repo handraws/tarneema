@@ -27,6 +27,10 @@ import {
   loadLocalPlaylists,
   saveLocalPlaylists,
   isLocalPlaylistId,
+  isPlaylistNote,
+  playlistSongCount,
+  playlistSongNumber,
+  adjacentPlaylistSongIndex,
 } from './store.js';
 import { configReady, validatePat, saveLibraryToGitHub } from './github.js';
 import {
@@ -38,6 +42,7 @@ import {
   playlistKeyPill,
   playlistRemoveButton,
   playlistDragHandle,
+  playlistNoteButton,
   addToPlaylistDialog,
   resetEditorSelection,
 } from './editor.js';
@@ -1116,16 +1121,21 @@ function songViewEl(id, params) {
   const editing = isAdmin() && editingSongId === id;
   const dir = songDirection(song);
 
-  const goToPlaylistItem = (nextIndex, { stage = false } = {}) => {
-    if (!playlist || nextIndex < 0 || nextIndex >= playlist.items.length) return;
-    const next = playlist.items[nextIndex];
+  const prevIndex = playlist ? adjacentPlaylistSongIndex(playlist.items, index, -1) : -1;
+  const nextIndex = playlist ? adjacentPlaylistSongIndex(playlist.items, index, 1) : -1;
+  const songNumber = playlist ? playlistSongNumber(playlist.items, index) : 0;
+  const totalSongs = playlist ? playlistSongCount(playlist.items) : 0;
+  const goToPlaylistItem = (targetIndex, { stage = false } = {}) => {
+    if (!playlist || targetIndex < 0 || targetIndex >= playlist.items.length) return;
+    const next = playlist.items[targetIndex];
+    if (!next || isPlaylistNote(next)) return; // notes are never opened
     if (closeStage) {
       closeStage();
       closeStage = null;
     }
     stageReopen = stage;
     location.hash =
-      `#/song/${encodeURIComponent(next.songId)}?pl=${encodeURIComponent(playlist.id)}&i=${nextIndex}`;
+      `#/song/${encodeURIComponent(next.songId)}?pl=${encodeURIComponent(playlist.id)}&i=${targetIndex}`;
   };
 
   const songContainer = h('div', { class: 'song-container' });
@@ -1143,10 +1153,10 @@ function songViewEl(id, params) {
       },
       playlist: playlist
         ? {
-            index,
-            total: playlist.items.length,
-            onPrev: () => goToPlaylistItem(index - 1, { stage: true }),
-            onNext: () => goToPlaylistItem(index + 1, { stage: true }),
+            index: songNumber - 1,
+            total: totalSongs,
+            onPrev: () => goToPlaylistItem(prevIndex, { stage: true }),
+            onNext: () => goToPlaylistItem(nextIndex, { stage: true }),
           }
         : null,
     });
@@ -1279,20 +1289,20 @@ function songViewEl(id, params) {
         {
           type: 'button',
           class: 'btn',
-          disabled: index <= 0,
-          onclick: () => goToPlaylistItem(index - 1),
+          disabled: prevIndex < 0,
+          onclick: () => goToPlaylistItem(prevIndex),
         },
         '‹ Prev',
       ),
       h('span', { class: 'playlist-position', dir: 'auto' },
-        `${playlist.name} · ${index + 1} of ${playlist.items.length}`),
+        `${playlist.name} · ${songNumber} of ${totalSongs}`),
       h(
         'button',
         {
           type: 'button',
           class: 'btn',
-          disabled: index >= playlist.items.length - 1,
-          onclick: () => goToPlaylistItem(index + 1),
+          disabled: nextIndex < 0,
+          onclick: () => goToPlaylistItem(nextIndex),
         },
         'Next ›',
       ),
@@ -1347,7 +1357,7 @@ function playlistCard(playlist) {
     h('span', { class: 'song-card-main' },
       h('span', { class: 'song-card-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
       h('span', { class: 'song-card-sub' },
-        `${playlist.items.length} song${playlist.items.length === 1 ? '' : 's'}`)),
+        `${playlistSongCount(playlist.items)} song${playlistSongCount(playlist.items) === 1 ? '' : 's'}`)),
     h('span', { class: 'song-card-meta' }, '›'),
   );
 }
@@ -1407,7 +1417,19 @@ function playlistView(id) {
     wrap.append(h('p', { class: 'empty-note' }, 'This playlist is empty.'));
   }
   const list = h('div', { class: 'song-list' });
+  let songNo = 0;
   playlist.items.forEach((item, i) => {
+    if (isPlaylistNote(item)) {
+      list.append(
+        h('div', { class: 'song-card playlist-item playlist-note-item' },
+          playlistRemoveButton(playlist, i, ctx),
+          playlistNoteButton(playlist, i, ctx),
+          playlistDragHandle(playlist, i, ctx)),
+      );
+      return;
+    }
+    songNo += 1;
+    const number = songNo;
     const song = songById(item.songId);
     if (!song) {
       list.append(
@@ -1434,7 +1456,7 @@ function playlistView(id) {
           dir,
           'aria-label': `Open ${song.title || 'song'}`,
         },
-        h('span', { class: 'playlist-index', 'aria-hidden': 'true' }, String(i + 1)),
+        h('span', { class: 'playlist-index', 'aria-hidden': 'true' }, String(number)),
         h('span', { class: 'tap-strip-text' },
           h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
         ),

@@ -128,7 +128,37 @@ export function isLocalPlaylistId(id) {
   return String(id ?? '').startsWith('local-');
 }
 
-/** Sanitise persisted local playlists into [{ id, name, items:[{songId, transpose}] }]. */
+/** A playlist item is either a song {songId, transpose} or a note
+ *  {type:'note', id, text} sitting between songs. */
+export function isPlaylistNote(item) {
+  return !!item && typeof item === 'object' && item.type === 'note';
+}
+
+/** Songs only — notes never count towards playlist song counts. */
+export function playlistSongCount(items) {
+  return (Array.isArray(items) ? items : []).filter((item) => !isPlaylistNote(item)).length;
+}
+
+/** 1-based song number of the item at `index` (notes are unnumbered). */
+export function playlistSongNumber(items, index) {
+  let n = 0;
+  (Array.isArray(items) ? items : []).forEach((item, i) => {
+    if (i <= index && !isPlaylistNote(item)) n += 1;
+  });
+  return n;
+}
+
+/** Index of the next/previous song item from `from`, skipping notes. -1 if none. */
+export function adjacentPlaylistSongIndex(items, from, direction) {
+  const list = Array.isArray(items) ? items : [];
+  for (let i = from + direction; i >= 0 && i < list.length; i += direction) {
+    if (!isPlaylistNote(list[i])) return i;
+  }
+  return -1;
+}
+
+/** Sanitise persisted local playlists into [{ id, name, items }] where items
+ *  mix songs {songId, transpose} and notes {type:'note', id, text}. */
 export function normalizeLocalPlaylists(data) {
   const raw = Array.isArray(data) ? data : [];
   const seen = new Set();
@@ -145,14 +175,39 @@ export function normalizeLocalPlaylists(data) {
     }
     seen.add(id);
     const rawItems = Array.isArray(entry.items) ? entry.items : entry.entries || entry.songs || [];
+    const seenSongs = new Set();
+    const seenNotes = new Set();
     const items = [...rawItems]
-      .filter((item) => item && typeof item === 'object' && item.songId !== undefined && item.songId !== null)
+      .filter((item) => item && typeof item === 'object'
+        && (isPlaylistNote(item) || (item.songId !== undefined && item.songId !== null)))
       .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
-      .map((item) => ({
-        songId: item.songId,
-        transpose: Number(item.transpose ?? item.transposeOffset ?? 0) || 0,
-      }))
-      .filter((item, i, arr) => arr.findIndex((x) => String(x.songId) === String(item.songId)) === i);
+      .map((item, i) => {
+        if (isPlaylistNote(item)) {
+          const text = String(item.text ?? '').trim();
+          if (!text) return null; // empty notes are never kept
+          let noteId = String(item.id ?? '').trim() || `note-${id}-${i}`;
+          if (seenNotes.has(noteId)) {
+            let n = 2;
+            while (seenNotes.has(`${noteId}-${n}`)) n += 1;
+            noteId = `${noteId}-${n}`;
+          }
+          seenNotes.add(noteId);
+          return { type: 'note', id: noteId, text };
+        }
+        return {
+          songId: item.songId,
+          transpose: Number(item.transpose ?? item.transposeOffset ?? 0) || 0,
+        };
+      })
+      .filter(Boolean)
+      // A song appears at most once per playlist; notes always stay.
+      .filter((item) => {
+        if (isPlaylistNote(item)) return true;
+        const key = String(item.songId);
+        if (seenSongs.has(key)) return false;
+        seenSongs.add(key);
+        return true;
+      });
     out.push({ id, name: String(entry.name ?? '').trim() || '(untitled playlist)', items });
   }
   return out;

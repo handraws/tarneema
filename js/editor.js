@@ -15,6 +15,7 @@ import {
   normalizeKey,
 } from './music.js';
 import { searchSongs } from './search.js';
+import { isPlaylistNote, playlistSongCount } from './store.js';
 
 export const SECTION_PRESETS = ['مقطع 1', 'مقطع 2', 'مقطع 3', 'مقطع 4', 'قرار', 'جسر', 'مقدمة', 'خاتمة'];
 
@@ -930,6 +931,87 @@ export function playlistBar(playlist, ctx) {
       { type: 'button', class: 'btn btn-small btn-primary', onclick: () => addSongToPlaylistDialog(playlist, ctx) },
       '+ Add song',
     ),
+    h(
+      'button',
+      { type: 'button', class: 'btn btn-small', onclick: () => playlistNoteDialog(playlist, ctx) },
+      '+ Add note',
+    ),
+  );
+}
+
+/**
+ * Add a note between songs, or edit an existing one. Notes are appended
+ * to the end; drag them into place with the dots handle. Empty notes
+ * are never saved.
+ */
+export async function playlistNoteDialog(playlist, ctx, existing = null) {
+  const input = h('textarea', {
+    class: 'field-input playlist-note-input',
+    rows: 5,
+    dir: 'auto',
+    placeholder: 'e.g. Prayer, then key change…',
+  });
+  input.value = existing ? existing.text || '' : '';
+  await openModal({
+    title: existing ? 'Edit note' : 'Add note',
+    body: h('div', {}, field('Note', input)),
+    actions: [
+      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+      {
+        label: 'Save',
+        kind: 'primary',
+        onClick: (close) => {
+          const text = input.value.trim();
+          if (!text) return false; // keep the dialog open; nothing to save
+          if (existing) existing.text = text;
+          else playlist.items.push({ type: 'note', id: uid('note'), text });
+          playlistChanged(ctx);
+          ctx.rerender();
+          close(text);
+        },
+      },
+    ],
+  });
+}
+
+/** Note icon (sticky note with folded corner), inline SVG. */
+function noteIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'playlist-note-icon');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '20');
+  svg.setAttribute('height', '20');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  for (const d of ['M5 3h11l3 3v15H5z', 'M16 3v3h3', 'M8.5 11h7', 'M8.5 15h5']) {
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
+  return svg;
+}
+
+/** Tappable note text in a playlist row — tap to edit the note. */
+export function playlistNoteButton(playlist, index, ctx) {
+  const item = playlist.items[index];
+  return h(
+    'button',
+    {
+      type: 'button',
+      class: 'playlist-note-btn',
+      dir: 'auto',
+      'aria-label': 'Edit note',
+      title: 'Tap to edit note',
+      onclick: () => playlistNoteDialog(playlist, ctx, item),
+    },
+    noteIcon(),
+    h('span', { class: 'playlist-note-text', dir: 'auto' }, item.text || ''),
   );
 }
 
@@ -1228,9 +1310,12 @@ export function playlistRemoveButton(playlist, index, ctx, songTitle) {
     onclick: async () => {
       const item = playlist.items[index];
       if (!item) return;
+      const note = isPlaylistNote(item);
       const ok = await confirmDialog({
-        title: 'Remove song?',
-        message: `Remove «${songTitle || '(untitled)'}» from “${playlist.name || '(untitled playlist)'}”?`,
+        title: note ? 'Remove note?' : 'Remove song?',
+        message: note
+          ? `Remove this note from “${playlist.name || '(untitled playlist)'}”?`
+          : `Remove «${songTitle || '(untitled)'}» from “${playlist.name || '(untitled playlist)'}”?`,
         confirmLabel: 'Remove',
         danger: true,
       });
@@ -1252,7 +1337,7 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
     const results = searchSongs(ctx.library.songs, search.value).slice(0, 30);
     list.replaceChildren(
       ...results.map(({ song }) => {
-        const already = playlist.items.some((item) => String(item.songId) === String(song.id));
+        const already = playlist.items.some((item) => !isPlaylistNote(item) && String(item.songId) === String(song.id));
         return h(
           'button',
           {
@@ -1327,7 +1412,7 @@ export async function addToPlaylistDialog(song, ctx) {
       list.append(h('p', { class: 'hint picker-empty' }, 'No playlists on this device yet.'));
     }
     for (const playlist of group.playlists) {
-      const already = playlist.items.some((item) => String(item.songId) === String(song.id));
+      const already = playlist.items.some((item) => !isPlaylistNote(item) && String(item.songId) === String(song.id));
       list.append(
         h(
           'button',
@@ -1344,7 +1429,7 @@ export async function addToPlaylistDialog(song, ctx) {
             },
           },
           h('span', { class: 'picker-item-title', dir: 'auto' }, playlist.name),
-          h('span', { class: 'hint picker-item-meta' }, already ? '✓ Already added' : `${playlist.items.length} song${playlist.items.length === 1 ? '' : 's'}`),
+          h('span', { class: 'hint picker-item-meta' }, already ? '✓ Already added' : `${playlistSongCount(playlist.items)} song${playlistSongCount(playlist.items) === 1 ? '' : 's'}`),
         ),
       );
     }
