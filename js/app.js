@@ -74,6 +74,28 @@ const showChords = () => prefs.showChords !== false;
 const sameId = (a, b) => String(a) === String(b);
 const songById = (id) => library.songs.find((s) => sameId(s.id, id));
 const localPlaylistById = (id) => localPlaylists.find((p) => sameId(p.id, id));
+
+/** Inline list-plus icon (playlist lines + plus), currentColor. */
+function playlistAddIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'playlist-add-icon');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '22');
+  svg.setAttribute('height', '22');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  for (const d of ['M4 6h9', 'M4 11h9', 'M4 16h6', 'M17 13v6', 'M14 16h6']) {
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
+  return svg;
+}
 /**
  * Resolve a playlist route id. Playlists are per-device only now: shared
  * playlist data may still exist in library.json but is never shown/used,
@@ -918,10 +940,10 @@ function libraryView() {
             title: 'Add to playlist',
             onclick: () => addToPlaylistDialog(song, ctx),
           },
-          '+ Playlist',
+          playlistAddIcon(),
         );
-        // Arabic: title right; from the left: + Playlist, then key chip.
-        // English mirrors it: title left, key chip then + Playlist right.
+        // Arabic: title right; from the left: playlist icon, then key chip.
+        // English mirrors it: title left, key chip then playlist icon right.
         const cluster = h('span', { class: 'song-card-meta' },
           ...(rtl ? [playlistBtn, keyChip] : [keyChip, playlistBtn]).filter(Boolean));
         return h(
@@ -1325,7 +1347,7 @@ function playlistsView() {
   );
   if (!localPlaylists.length) {
     wrap.append(h('p', { class: 'empty-note playlists-empty' },
-      'No playlists on this device yet — create one, or use + Playlist on any song.'));
+      'No playlists on this device yet — create one, or use the playlist button on any song.'));
   } else {
     const list = h('div', { class: 'song-list' });
     for (const playlist of localPlaylists) list.append(playlistCard(playlist));
