@@ -654,7 +654,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v37'/);
+  assert.match(sw, /CACHE_VERSION = 'v38'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -825,4 +825,50 @@ test('chord swap: same-line pair, cross-section, multi-chord slot, undo', () => 
   assert.match(ed, /selected = null;\s*\n\s*changed\(\);\s*\n\s*return;/, 'deselect after swap');
   assert.match(ed, /tap another chord to swap/);
   assert.match(ed, /Tap the selected chord again to edit it/);
+});
+
+test('chord move/add order: second chord on a word sits in front', () => {
+  const mk = (language) => ({
+    id: 'order', title: 'Order', language, originalKey: 'Em',
+    sections: [{ label: '', lines: [[
+      { text: 'word', chords: ['G'] },
+      { text: 'other', chords: ['B7'] },
+      { text: 'third', chords: ['Em'] },
+    ]] }],
+  });
+  // Arabic: move B7 onto the G word -> logical [G, B7] (sung G then B7),
+  // chord row dir=rtl so B7 renders LEFT of G (in front).
+  let s = mk('ar');
+  assert.equal(editor.moveChordToSegment(s, { s: 0, l: 0, seg: 1, c: 0 }, { s: 0, l: 0, seg: 0 }), true);
+  assert.deepEqual(s.sections[0].lines[0][0].chords, ['G', 'B7']);
+  let row = render.renderLine(s.sections[0].lines[0], { direction: 'rtl' })
+    .querySelector('.chord-row');
+  assert.equal(row.getAttribute('dir'), 'rtl', 'Arabic chord row follows RTL');
+  assert.deepEqual(row.children.map((c) => c.textContent), ['G', 'B7'],
+    'DOM/sung order G then B7; RTL flex puts B7 on the left');
+  // Sequential: move Em onto same word -> [G, B7, Em], Em front-most (left).
+  assert.equal(editor.moveChordToSegment(s, { s: 0, l: 0, seg: 2, c: 0 }, { s: 0, l: 0, seg: 0 }), true);
+  assert.deepEqual(s.sections[0].lines[0][0].chords, ['G', 'B7', 'Em']);
+  // English: same logical order, dir=ltr so B7 renders RIGHT of G.
+  s = mk('en');
+  editor.moveChordToSegment(s, { s: 0, l: 0, seg: 1, c: 0 }, { s: 0, l: 0, seg: 0 });
+  assert.deepEqual(s.sections[0].lines[0][0].chords, ['G', 'B7']);
+  row = render.renderLine(s.sections[0].lines[0], { direction: 'ltr' })
+    .querySelector('.chord-row');
+  assert.equal(row.getAttribute('dir'), 'ltr');
+  assert.deepEqual(row.children.map((c) => c.textContent), ['G', 'B7']);
+  // Add chord (+) appends after existing, same rule.
+  assert.equal(editor.appendChordToSegment(s, { s: 0, l: 0, seg: 0 }, 'Am'), true);
+  assert.deepEqual(s.sections[0].lines[0][0].chords, ['G', 'B7', 'Am']);
+  // Same-segment / out-of-range moves are no-ops; swap still exact-slot.
+  assert.equal(editor.moveChordToSegment(s, { s: 0, l: 0, seg: 0, c: 0 }, { s: 0, l: 0, seg: 0 }), false);
+  assert.equal(editor.swapChords(s, { s: 0, l: 0, seg: 0, c: 0 }, { s: 0, l: 0, seg: 0, c: 2 }), true);
+  assert.deepEqual(s.sections[0].lines[0][0].chords, ['Am', 'B7', 'G']);
+  // Drag path shares moveSelectedTo -> moveChordToSegment (one undo step
+  // via the single changed() in moveSelectedTo).
+  const ed = read('js/editor.js');
+  assert.match(ed, /moveChordToSegment\(song, selected, \{ s, l, seg \}\)/);
+  assert.match(ed, /moveSelectedTo\(to\.s, to\.l, to\.seg\)/, 'drag drop uses same move path');
+  assert.match(ed, /direction: songDirection\(song\)/, 'editor passes song direction');
+  assert.match(read('js/render.js'), /direction: dir/, 'view/stage pass song direction');
 });

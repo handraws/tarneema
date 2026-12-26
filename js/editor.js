@@ -78,6 +78,36 @@ export function swapChords(song, a, b) {
 }
 
 /**
+ * Move a chord onto another segment, APPENDING it after any chords
+ * already there in logical/sung order. Rendered, the moved chord sits
+ * in front of the existing ones: to their LEFT in Arabic (RTL) and to
+ * their right in English (LTR) — so moving G then B7 onto one word
+ * plays G -> B7. Tap-move and drag-move share this. Positions:
+ * from { s, l, seg, c }, to { s, l, seg }. Pure for unit tests.
+ */
+export function moveChordToSegment(song, from, to) {
+  if (!song || !from || !to) return false;
+  if (from.s === to.s && from.l === to.l && from.seg === to.seg) return false;
+  const fromSeg = song.sections?.[from.s]?.lines?.[from.l]?.[from.seg];
+  const toSeg = song.sections?.[to.s]?.lines?.[to.l]?.[to.seg];
+  if (!fromSeg || !toSeg) return false;
+  if (!Array.isArray(fromSeg.chords) || !Array.isArray(toSeg.chords)) return false;
+  if (from.c < 0 || from.c >= fromSeg.chords.length) return false;
+  const [chord] = fromSeg.chords.splice(from.c, 1);
+  toSeg.chords.push(chord);
+  return true;
+}
+
+/** Append a new chord after existing chords on a segment (same order rule). */
+export function appendChordToSegment(song, pos, chord) {
+  const seg = song?.sections?.[pos?.s]?.lines?.[pos?.l]?.[pos?.seg];
+  if (!seg || !chord) return false;
+  if (!Array.isArray(seg.chords)) seg.chords = [];
+  seg.chords.push(chord);
+  return true;
+}
+
+/**
  * Merge section `sectionIndex` into the previous section: its lines are
  * appended to the previous section (keeping the previous label; the
  * merged section's label is discarded), reversing a split. Line/
@@ -819,11 +849,7 @@ export function renderSongEditor(librarySong, ctx) {
       ctx.rerender();
       return true;
     }
-    const from = segAt(selected.s, selected.l, selected.seg);
-    const to = segAt(s, l, seg);
-    if (!from || !to) return false;
-    const [chord] = from.chords.splice(selected.c, 1);
-    to.chords.push(chord);
+    if (!moveChordToSegment(song, selected, { s, l, seg })) return false;
     selected = null;
     changed();
     return true;
@@ -931,8 +957,7 @@ export function renderSongEditor(librarySong, ctx) {
 
   const onAddChord = async (s, l, seg) => {
     const chord = await chordDialog('Add chord');
-    if (chord) {
-      segAt(s, l, seg).chords.push(chord);
+    if (chord && appendChordToSegment(song, { s, l, seg }, chord)) {
       changed();
     }
   };
@@ -1047,6 +1072,7 @@ export function renderSongEditor(librarySong, ctx) {
         renderLine(line, {
           transpose: 0,
           editing: true,
+          direction: songDirection(song),
           selected,
           sectionIndex: s,
           lineIndex: l,

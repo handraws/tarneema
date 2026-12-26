@@ -106,7 +106,11 @@ export function transposePill(song, rawTranspose, { onChange, compact = false } 
  * opts: { transpose, preferFlats, editing, selected, sectionIndex, lineIndex,
  *         showChords (default true; false = lyrics only, no chord row —
  *         editing always shows chords), onChordTap(s,l,seg,chord,event),
- *         onSegmentTap(s,l,seg,event), onAddChord(s,l,seg) }
+ *         onSegmentTap(s,l,seg,event), onAddChord(s,l,seg),
+ *         direction ('rtl'|'ltr', default 'ltr') — chord row follows
+ *         sung order: first chord at inline-start (right in RTL, so a
+ *         second chord on the same word sits to its LEFT; left in LTR,
+ *         second chord to its right) }
  */
 export function renderLine(line, opts = {}) {
   const {
@@ -119,6 +123,7 @@ export function renderLine(line, opts = {}) {
     onChordTap,
     onSegmentTap,
     onAddChord,
+    direction = 'ltr',
   } = opts;
   // Lyrics-only (vocalist) mode drops the chord row entirely so lines
   // collapse to clean lyric lines. The editor always shows chords.
@@ -136,7 +141,7 @@ export function renderLine(line, opts = {}) {
       class: `segment${editing ? ' segment-editing' : ''}`,
       dataset: { s: sectionIndex, l: lineIndex, seg: segIndex },
     });
-    const chordRow = h('span', { class: 'chord-row', dir: 'ltr' });
+    const chordRow = h('span', { class: 'chord-row', dir: direction === 'rtl' ? 'rtl' : 'ltr' });
     const chords = segment.chords || [];
     chords.forEach((chord, chordIndex) => {
       const label = transposeChord(chord, transpose, preferFlats);
@@ -152,6 +157,7 @@ export function renderLine(line, opts = {}) {
             'button',
             {
               type: 'button',
+              dir: 'ltr',
               class: `chord chord-editable${isSelected ? ' chord-selected' : ''}`,
               dataset: { s: sectionIndex, l: lineIndex, seg: segIndex, c: chordIndex },
               'aria-label': isSelected
@@ -166,7 +172,7 @@ export function renderLine(line, opts = {}) {
           ),
         );
       } else {
-        chordRow.append(h('span', { class: 'chord' }, label));
+        chordRow.append(h('span', { class: 'chord', dir: 'ltr' }, label));
       }
     });
     if (editing) {
@@ -290,7 +296,7 @@ export function renderSections(song, opts = {}) {
     }
     group.lines.forEach(({ line, sectionIndex, lineIndex }) => {
       sec.append(
-        renderLine(line, { ...opts, transpose, preferFlats, sectionIndex, lineIndex }),
+        renderLine(line, { ...opts, transpose, preferFlats, sectionIndex, lineIndex, direction: dir }),
       );
     });
     return sec;
