@@ -35,7 +35,8 @@ import {
   newPlaylistDialog,
   playlistBar,
   playlistMenu,
-  playlistItemControls,
+  playlistKeyPill,
+  playlistRemoveButton,
   playlistDragHandle,
   addToPlaylistDialog,
   resetEditorSelection,
@@ -1364,35 +1365,19 @@ function playlistView(id) {
     if (!song) {
       list.append(
         h('div', { class: 'song-card song-card-missing playlist-item' },
-          h('div', { class: 'playlist-item-head' },
-            h('span', { class: 'song-card-main' },
-              h('span', { class: 'song-card-title' }, '(song no longer in library)'))),
-          h('div', { class: 'playlist-item-actions' },
           playlistDragHandle(playlist, i, ctx),
-          h('button', {
-            type: 'button',
-            class: 'btn btn-small btn-ghost btn-danger-text',
-            onclick: () => {
-              playlist.items.splice(i, 1);
-              changed();
-            },
-          }, 'Remove'))),
+          h('span', { class: 'song-card-main playlist-item-title' },
+            h('span', { class: 'song-card-title' }, '(song no longer in library)')),
+          playlistRemoveButton(playlist, i, ctx)),
       );
       return;
     }
-    const playingKey = transposeKey(song.originalKey || 'C', item.transpose || 0);
     const dir = songDirection(song);
-    // Two-line row: the title gets the full card width on its own line
-    // (never squeezed beside the controls into one word per line);
-    // playing-key/reorder/remove controls sit underneath. The highlighted
-    // playing-key chip sits immediately left of the title in the strip,
-    // away from the key-change dropdown below.
+    // One clean line: drag dots, tappable title, ‹ key › pill, remove.
     const row = h(
       'div',
       { class: 'song-card playlist-item' },
-      // Tappable title strip: number + key chip/title/artist + chevron,
-      // tinted so it reads as the way to open the song. The controls row
-      // below is separate and never navigates.
+      playlistDragHandle(playlist, i, ctx),
       h(
         'a',
         {
@@ -1402,23 +1387,13 @@ function playlistView(id) {
           'aria-label': `Open ${song.title || 'song'}`,
         },
         h('span', { class: 'playlist-index', 'aria-hidden': 'true' }, String(i + 1)),
-        // Key chip + title as one shrink-to-fit group (physical LTR inside
-        // so the chip is always immediately left of the title words, for
-        // Arabic and English alike; the title itself keeps its own dir).
-        h('span', { class: 'playlist-title-key' },
-          showChords() ? h('span', { class: 'key-chip', title: 'Playing key' }, playingKey) : null,
-          h('span', { class: 'tap-strip-text' },
-            h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
-            song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
-          ),
+        h('span', { class: 'tap-strip-text' },
+          h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
+          song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
         ),
-        h('span', { class: 'tap-strip-chevron', 'aria-hidden': 'true' }, dir === 'rtl' ? '‹' : '›'),
       ),
-      h(
-        'div',
-        { class: 'playlist-item-actions' },
-        playlistItemControls(playlist, i, song, ctx, scope),
-      ),
+      showChords() ? playlistKeyPill(playlist, i, song, ctx) : null,
+      playlistRemoveButton(playlist, i, ctx),
     );
     list.append(row);
   });

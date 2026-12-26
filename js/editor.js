@@ -1188,44 +1188,52 @@ export function playlistDragHandle(playlist, index, ctx) {
   return handle;
 }
 
-/** Per-item controls: drag handle, playing-key picker, remove. */
-export function playlistItemControls(playlist, index, song, ctx) {
+/** Step a playlist transpose by semitones, wrapped to -6..+6. */
+export function stepTranspose(transpose, delta) {
+  let t = ((transpose || 0) + delta) % 12;
+  if (t > 6) t -= 12;
+  if (t < -6) t += 12;
+  return t;
+}
+
+/**
+ * Highlighted playing-key pill with ‹ › arrows: tap an arrow to lower/
+ * raise the playlist key a semitone, tap the key itself to reset to the
+ * song's original key. One pill, no separate dropdown.
+ */
+export function playlistKeyPill(playlist, index, song, ctx) {
   const item = playlist.items[index];
-  const changed = () => {
-    playlistChanged(ctx);
-    ctx.rerender();
-  };
+  const changed = () => { playlistChanged(ctx); ctx.rerender(); };
   const playingKey = transposeKey(song.originalKey || 'C', item.transpose || 0);
-  const keySelect = selectInput(ALL_KEYS, normalizeKey(playingKey), {
-    'aria-label': 'Playing key',
-    class: 'field-input key-select-small',
-  });
-  keySelect.addEventListener('change', () => {
-    item.transpose = semitonesBetween(song.originalKey || 'C', keySelect.value);
+  const step = (delta) => () => {
+    item.transpose = stepTranspose(item.transpose || 0, delta);
     changed();
-  });
-  return h(
-    'span',
-    { class: 'playlist-item-controls' },
-    // Vocalist mode (Show Chords off): no key picker, reorder/remove stay.
-    ctx.showChords === false
-      ? null
-      : h('label', { class: 'playing-key-label' }, 'Key ', keySelect),
-    playlistDragHandle(playlist, index, ctx),
-    h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn btn-small btn-ghost btn-danger-text',
-        'aria-label': 'Remove from playlist',
-        onclick: () => {
-          playlist.items.splice(index, 1);
-          changed();
-        },
-      },
-      '✕',
-    ),
+  };
+  return h('span', { class: 'playlist-key-pill', role: 'group', 'aria-label': `Playing key ${playingKey}` },
+    h('button', { type: 'button', class: 'key-pill-arrow', 'aria-label': 'Lower key', title: 'Lower key', onclick: step(-1) }, '‹'),
+    h('button', {
+      type: 'button', class: 'key-pill-value',
+      'aria-label': `Playing key ${playingKey}. Tap to reset to original key ${normalizeKey(song.originalKey || 'C')}`,
+      title: 'Tap to reset to original key',
+      onclick: () => { if (item.transpose) { item.transpose = 0; changed(); } },
+    }, playingKey),
+    h('button', { type: 'button', class: 'key-pill-arrow', 'aria-label': 'Raise key', title: 'Raise key', onclick: step(1) }, '›'),
   );
+}
+
+/** Bigger, clearer remove-from-playlist button. */
+export function playlistRemoveButton(playlist, index, ctx) {
+  return h('button', {
+    type: 'button',
+    class: 'playlist-remove-btn',
+    'aria-label': 'Remove from playlist',
+    title: 'Remove from playlist',
+    onclick: () => {
+      playlist.items.splice(index, 1);
+      playlistChanged(ctx);
+      ctx.rerender();
+    },
+  }, '✕');
 }
 
 export async function addSongToPlaylistDialog(playlist, ctx) {
