@@ -1153,7 +1153,7 @@ export async function addToPlaylistDialog(song, ctx) {
             },
           },
           h('span', { dir: 'auto' }, playlist.name),
-          h('span', { class: 'hint' }, already ? '✓ Already added' : `${playlist.items.length} songs`),
+          h('span', { class: 'hint' }, already ? '✓ Already added' : `${playlist.items.length} song${playlist.items.length === 1 ? '' : 's'}`),
         ),
       );
     }

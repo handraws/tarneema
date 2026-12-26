@@ -1176,7 +1176,7 @@ function playlistCard(playlist, scope) {
     h('span', { class: 'song-card-main' },
       h('span', { class: 'song-card-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
       h('span', { class: 'song-card-artist' },
-        `${playlist.items.length} songs${scope === 'local' ? ' · this device only' : ''}`)),
+        `${playlist.items.length} song${playlist.items.length === 1 ? '' : 's'}${scope === 'local' ? ' · this device only' : ''}`)),
     h('span', { class: 'song-card-meta' }, '›'),
   );
 }
@@ -1363,9 +1363,22 @@ document.addEventListener('keydown', (e) => {
 // newer library.json in the background it tells us, and we swap it in —
 // unless there are unsaved edits or an editor is open.
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
-  navigator.serviceWorker.register('sw.js').catch(() => {
-    /* offline support is progressive enhancement */
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloadingForUpdate = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    // A new version took over: reload once so the page runs the new code
+    // instead of the stale cached shell (only if we were already controlled,
+    // so first install doesn't reload).
+    if (!hadController || reloadingForUpdate) return;
+    reloadingForUpdate = true;
+    location.reload();
   });
+  navigator.serviceWorker
+    .register('sw.js')
+    .then((reg) => reg.update().catch(() => {}))
+    .catch(() => {
+      /* offline support is progressive enhancement */
+    });
   navigator.serviceWorker.addEventListener('message', async (event) => {
     if (!event.data || event.data.type !== 'library-updated') return;
     if (dirty || editingSongId || localPreview()) return;

@@ -1,13 +1,14 @@
 // Tarneema service worker.
 // - Versioned cache: bump CACHE_VERSION when the shell changes.
-// - App shell: precached on install, cache-first afterwards.
+// - App shell: precached on install, network-first afterwards so code
+//   fixes reach devices immediately when online; cache serves offline.
 // - data/library.json + config.json: network-first — online devices always
 //   see the latest saved library (playlists/edits from other devices),
 //   falling back to the cached copy offline.
 // - Navigations: network-first, falling back to the cached shell offline.
 // - Cross-origin (GitHub API) requests are never intercepted.
 
-const CACHE_VERSION = 'v7';
+const CACHE_VERSION = 'v8';
 const CACHE = `tarneema-${CACHE_VERSION}`;
 
 const SHELL = [
@@ -78,23 +79,6 @@ async function networkFirst(request) {
   }
 }
 
-async function cacheFirst(request) {
-  const cache = await caches.open(CACHE);
-  const cached = await cache.match(request, { ignoreSearch: true });
-  if (cached) {
-    // Refresh in the background for next time.
-    fetch(request)
-      .then((response) => {
-        if (response && response.ok) cache.put(request, response.clone());
-      })
-      .catch(() => {});
-    return cached;
-  }
-  const response = await fetch(request);
-  if (response && response.ok) cache.put(request, response.clone());
-  return response;
-}
-
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -114,5 +98,5 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(networkFirst(request));
     return;
   }
-  event.respondWith(cacheFirst(request));
+  event.respondWith(networkFirst(request));
 });
