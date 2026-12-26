@@ -3,6 +3,8 @@
 // (the library is several MB, beyond localStorage quotas).
 // Everything degrades quietly if storage is unavailable (private mode etc.).
 
+import { normalizeTranspose } from './music.js';
+
 const PREFIX = 'tarneema.';
 const KEYS = {
   prefs: PREFIX + 'prefs',
@@ -38,19 +40,43 @@ export const DEFAULT_PREFS = {
   lyricSize: 20, // px at 100% in song view
   chordSize: 15, // px at 100% in song view
   chordColor: '', // '' = theme default, else a CSS colour
-  stageZoom: 100, // percent, 35..250
+  stageZoom: 100, // percent, 15..250
   wakeLock: false, // keep screen awake in stage mode
   showChords: true, // false = lyrics-only vocalist mode (keys hidden too)
 };
 
-export function loadPrefs() {
-  const prefs = { ...DEFAULT_PREFS, ...readJSON(KEYS.prefs, {}) };
-  // Old saved prefs have no showChords field -> default true (above).
+function clampNumber(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+/**
+ * Clamp/validate persisted prefs into the ranges the UI offers, so a
+ * corrupt or hand-edited value (lyricSize 9999, stageZoom "abc", an
+ * unknown theme) can never break layout. Pure, for unit tests.
+ */
+export function normalizePrefs(raw) {
+  const prefs = { ...DEFAULT_PREFS, ...(raw && typeof raw === 'object' ? raw : {}) };
+  prefs.theme = prefs.theme === 'light' ? 'light' : 'dark';
+  prefs.lyricSize = clampNumber(prefs.lyricSize, 14, 34, DEFAULT_PREFS.lyricSize);
+  prefs.chordSize = clampNumber(prefs.chordSize, 11, 26, DEFAULT_PREFS.chordSize);
+  prefs.stageZoom = clampNumber(prefs.stageZoom, 15, 250, DEFAULT_PREFS.stageZoom);
+  prefs.chordColor =
+    typeof prefs.chordColor === 'string' && /^#[0-9a-f]{6}$/i.test(prefs.chordColor)
+      ? prefs.chordColor
+      : '';
+  prefs.wakeLock = prefs.wakeLock === true;
+  // Old saved prefs have no showChords field -> default true.
   prefs.showChords = prefs.showChords !== false;
   return prefs;
 }
+
+export function loadPrefs() {
+  return normalizePrefs(readJSON(KEYS.prefs, {}));
+}
 export function savePrefs(prefs) {
-  writeJSON(KEYS.prefs, prefs);
+  writeJSON(KEYS.prefs, normalizePrefs(prefs));
 }
 
 // ---- Admin token / local-preview unlock ------------------------------------
@@ -165,6 +191,31 @@ export function adjacentPlaylistSongIndex(items, from, direction) {
   return -1;
 }
 
+/** Strict integer parse for route params: '2' -> 2, 'abc'/'2.5'/'' -> null. */
+export function parseRouteIndex(value) {
+  if (typeof value === 'number') return Number.isInteger(value) ? value : null;
+  if (typeof value === 'string' && /^-?\d+$/.test(value.trim())) return Number(value.trim());
+  return null;
+}
+
+/**
+ * Resolve the playlist index for a song page. The claimed index is only
+ * trusted when it is an integer, in range, and that item really is this
+ * song; otherwise the song's real index in the playlist is used, and if
+ * the song is not in the playlist at all the playlist context is dropped
+ * (-1). Pure, for unit tests. (i=abc / 99 / -1 / wrong-song all safe.)
+ */
+export function resolvePlaylistSongIndex(items, rawIndex, songId) {
+  const list = Array.isArray(items) ? items : [];
+  const isThisSong = (item) =>
+    !!item && !isPlaylistNote(item) && String(item.songId) === String(songId);
+  const claimed = parseRouteIndex(rawIndex);
+  if (claimed !== null && claimed >= 0 && claimed < list.length && isThisSong(list[claimed])) {
+    return claimed;
+  }
+  return list.findIndex(isThisSong);
+}
+
 /** Sanitise persisted local playlists into [{ id, name, items }] where items
  *  mix songs {songId, transpose} and notes {type:'note', id, text}. */
 export function normalizeLocalPlaylists(data) {
@@ -204,7 +255,9 @@ export function normalizeLocalPlaylists(data) {
         }
         return {
           songId: item.songId,
-          transpose: Number(item.transpose ?? item.transposeOffset ?? 0) || 0,
+          // Stored transposes are always integers wrapped to -6..+6,
+          // however they were persisted (13 -> 1, 2.7 -> 2, junk -> 0).
+          transpose: normalizeTranspose(item.transpose ?? item.transposeOffset ?? 0),
         };
       })
       .filter(Boolean)
@@ -221,19 +274,82 @@ export function normalizeLocalPlaylists(data) {
   return out;
 }
 
-export async function loadLocalPlaylists() {
-  const fromDb = await idbGet('localPlaylists');
-  if (Array.isArray(fromDb)) return normalizeLocalPlaylists(fromDb);
-  return normalizeLocalPlaylists(readJSON(KEYS.localPlaylists, []));
+// Playlists are mirrored in BOTH IndexedDB and localStorage. Each store
+// holds an envelope { v: 2, rev, updatedAt, playlists } and loading picks
+// the newest envelope, so a stale copy in one store (e.g. an IndexedDB
+// write that failed, or an evicted/restored database) can never override
+// newer playlists saved to the other. Legacy plain arrays (pre-envelope)
+// read as rev 0. Saves are serialised through a promise chain so rapid
+// successive saves land in order with increasing revisions.
+
+/** Parse a stored value (envelope or legacy plain array) into
+ *  { rev, updatedAt, playlists } with playlists normalised, or null
+ *  when nothing usable is stored. Pure, for unit tests. */
+export function parsePlaylistEnvelope(data) {
+  if (Array.isArray(data)) {
+    return { rev: 0, updatedAt: 0, playlists: normalizeLocalPlaylists(data), legacy: true };
+  }
+  if (data && typeof data === 'object' && Array.isArray(data.playlists)) {
+    return {
+      rev: Number.isFinite(Number(data.rev)) ? Number(data.rev) : 0,
+      updatedAt: Number.isFinite(Number(data.updatedAt)) ? Number(data.updatedAt) : 0,
+      playlists: normalizeLocalPlaylists(data.playlists),
+      legacy: false,
+    };
+  }
+  return null;
 }
 
-export async function saveLocalPlaylists(playlists) {
+/**
+ * Pick the newer of two parsed envelopes (either may be null).
+ * Higher rev wins, then later updatedAt. Exact ties (both legacy):
+ * a non-empty copy beats an empty one (an empty IndexedDB must not wipe
+ * playlists that only exist in localStorage); otherwise the first
+ * argument (IndexedDB, the historical primary) wins. Pure.
+ */
+export function pickNewestPlaylistEnvelope(fromDb, fromLocal) {
+  if (!fromDb) return fromLocal;
+  if (!fromLocal) return fromDb;
+  if (fromDb.rev !== fromLocal.rev) return fromDb.rev > fromLocal.rev ? fromDb : fromLocal;
+  if (fromDb.updatedAt !== fromLocal.updatedAt) {
+    return fromDb.updatedAt > fromLocal.updatedAt ? fromDb : fromLocal;
+  }
+  if (!fromDb.playlists.length && fromLocal.playlists.length) return fromLocal;
+  return fromDb;
+}
+
+let lastPlaylistRev = 0;
+let playlistSaveChain = Promise.resolve();
+
+export async function loadLocalPlaylists() {
+  const fromDb = parsePlaylistEnvelope(await idbGet('localPlaylists'));
+  const fromLocal = parsePlaylistEnvelope(readJSON(KEYS.localPlaylists, null));
+  const newest = pickNewestPlaylistEnvelope(fromDb, fromLocal);
+  if (!newest) return [];
+  lastPlaylistRev = Math.max(lastPlaylistRev, newest.rev);
+  // Heal the stale/missing/legacy store with the winning envelope (same
+  // rev — healing is not a new revision), best effort.
+  const envelope = { v: 2, rev: newest.rev, updatedAt: newest.updatedAt, playlists: newest.playlists };
+  const stale = (entry) =>
+    !entry || entry.legacy || entry.rev !== newest.rev || entry.updatedAt !== newest.updatedAt;
+  if (stale(fromLocal)) writeJSON(KEYS.localPlaylists, envelope);
+  if (stale(fromDb)) await idbSet('localPlaylists', envelope);
+  return newest.playlists;
+}
+
+export function saveLocalPlaylists(playlists) {
+  // Snapshot now; assign the revision inside the serialised section so
+  // overlapping saves cannot land out of order or share a revision.
   const clean = normalizeLocalPlaylists(playlists);
-  // Mirror to localStorage (small) so they survive even if IndexedDB is
-  // unavailable/evicted; IndexedDB remains the primary store.
-  const localOk = writeJSON(KEYS.localPlaylists, clean);
-  const dbOk = await idbSet('localPlaylists', clean);
-  return dbOk || localOk;
+  const run = playlistSaveChain.then(async () => {
+    lastPlaylistRev += 1;
+    const envelope = { v: 2, rev: lastPlaylistRev, updatedAt: Date.now(), playlists: clean };
+    const localOk = writeJSON(KEYS.localPlaylists, envelope);
+    const dbOk = await idbSet('localPlaylists', envelope);
+    return dbOk || localOk;
+  });
+  playlistSaveChain = run.catch(() => {});
+  return run;
 }
 
 // ---- IndexedDB library snapshot ---------------------------------------------

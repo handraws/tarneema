@@ -9,7 +9,7 @@
 import { h, openModal, confirmDialog, field } from './ui.js';
 import { renderSections, transposePill, songDirection, currentKeyOf } from './render.js';
 import { searchSongs } from './search.js';
-import { ALL_KEYS, normalizeKey, transposeKey } from './music.js';
+import { ALL_KEYS, normalizeKey, transposeKey, normalizeTranspose, parseTranspose, spokenKey } from './music.js';
 import {
   loadPrefs,
   savePrefs,
@@ -32,6 +32,8 @@ import {
   playlistSongCount,
   playlistSongNumber,
   adjacentPlaylistItemIndex,
+  resolvePlaylistSongIndex,
+  parseRouteIndex,
 } from './store.js';
 import { configReady, validatePat, saveLibraryToGitHub } from './github.js';
 import {
@@ -44,6 +46,7 @@ import {
   playlistRemoveButton,
   playlistDragHandle,
   playlistNoteButton,
+  playlistNoteOpenButton,
   addToPlaylistDialog,
   resetEditorSelection,
   resetEditorHistory,
@@ -52,6 +55,8 @@ import {
   discardEditorDraft,
   hasUnsavedEditorChanges,
   editorDraftSession,
+  pendingNewSong,
+  draftTitleIssue,
 } from './editor.js';
 import { openStage } from './stage.js';
 
@@ -104,7 +109,14 @@ const isAdmin = () => (localPreview() ? isLocalAdmin() : !!getPat());
 const showChords = () => prefs.showChords !== false;
 // IDs may be numbers or strings depending on the export; compare loosely.
 const sameId = (a, b) => String(a) === String(b);
-const songById = (id) => library.songs.find((s) => sameId(s.id, id));
+const songById = (id) => {
+  const found = library.songs.find((s) => sameId(s.id, id));
+  if (found) return found;
+  // A brand-new song being edited exists only as a draft (not in
+  // library.songs, so invisible to library/search/sync) until Done.
+  const pending = pendingNewSong();
+  return pending && sameId(pending.id, id) ? pending : undefined;
+};
 const localPlaylistById = (id) => localPlaylists.find((p) => sameId(p.id, id));
 
 /** Inline stroke icon (currentColor), shared style for icon-only buttons. */
@@ -225,8 +237,11 @@ function normalizeLibrary(data) {
         .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
         .map((entry) => ({
           songId: entry.songId,
-          transpose: entry.transpose ?? entry.transposeOffset ?? 0,
+          transpose: normalizeTranspose(entry.transpose ?? entry.transposeOffset ?? 0),
         }));
+    }
+    for (const item of playlist.items) {
+      if (item && typeof item === 'object') item.transpose = normalizeTranspose(item.transpose);
     }
     // A song appears at most once per playlist (keep first + its key).
     const seenSongs = new Set();
@@ -394,7 +409,7 @@ const ctx = {
     if (location.hash === target) render();
     else location.hash = target;
   },
-  setEditing: (on) => {
+  setEditing: async (on) => {
     if (on) {
       // Start a draft-only session: nothing saves until Done editing.
       editingSongId = currentSongId();
@@ -404,17 +419,47 @@ const ctx = {
       render();
       return;
     }
+    // Empty-title guard: never commit a blank title. Restore the title
+    // editing started with and stay in the editor so it can be fixed.
+    const titleIssue = draftTitleIssue(editorDraftSession());
+    if (titleIssue) {
+      const session = editorDraftSession();
+      if (titleIssue.revertTitle) session.draft.title = titleIssue.revertTitle;
+      await openModal({
+        title: 'Title can’t be empty',
+        body: h(
+          'p',
+          { class: 'modal-message' },
+          titleIssue.revertTitle
+            ? `The title was restored to “${titleIssue.revertTitle}”. ` +
+              'Give the song a title, then tap Done editing again.'
+            : 'Give the song a title, then tap Done editing again.',
+        ),
+        actions: [
+          { label: 'Keep editing', kind: 'primary', onClick: (close) => close(true) },
+        ],
+      });
+      render();
+      return;
+    }
     // Done editing: the one and only save point for song edits.
-    const { changed, pendingDelete, song } = commitEditorDraft();
+    const { changed, pendingDelete, isNew, song } = commitEditorDraft();
     editingSongId = null;
     resetEditorSelection();
     if (pendingDelete && song) {
-      library.songs = library.songs.filter((x) => !sameId(x.id, song.id));
-      markDirty();
+      if (!isNew) {
+        library.songs = library.songs.filter((x) => !sameId(x.id, song.id));
+        markDirty();
+      }
+      // Deleting a never-committed new song saves nothing at all.
       location.hash = '#/';
       return;
     }
-    if (changed) markDirty(); // autosave/sync queue as before
+    if (isNew && song && !library.songs.some((x) => sameId(x.id, song.id))) {
+      // The new song joins the library only now, on Done editing.
+      library.songs.push(song);
+    }
+    if (changed) markDirty(); // autosave/sync queue as before, once
     // Re-initialise transpose from the (possibly new) original key /
     // playlist playing key instead of keeping a pre-edit transpose.
     songView.key = '';
@@ -948,12 +993,33 @@ function libraryView() {
   const searchInput = h('input', {
     class: 'search-input',
     type: 'search',
-    placeholder: 'Search title… / ابحث بالعنوان',
+    placeholder: 'Search title or lyrics…',
     value: libraryState.query,
     dir: 'auto',
-    'aria-label': 'Search songs',
+    'aria-label': 'Search songs by title or lyrics',
     id: 'library-search',
   });
+  const clearSearchBtn = h(
+    'button',
+    {
+      type: 'button',
+      class: 'search-clear-btn',
+      'aria-label': 'Clear search',
+      title: 'Clear search',
+      hidden: !libraryState.query,
+      onclick: () => {
+        searchInput.value = '';
+        libraryState.query = '';
+        libraryState.limit = 200;
+        clearListScroll();
+        clearSearchBtn.hidden = true;
+        renderList();
+        searchInput.focus();
+      },
+    },
+    '✕',
+  );
+  const searchWrap = h('div', { class: 'search-wrap' }, searchInput, clearSearchBtn);
   const presentKeys = ALL_KEYS.filter((k) =>
     library.songs.some((s) => normalizeKey(s.originalKey || '') === k),
   );
@@ -966,6 +1032,9 @@ function libraryView() {
       class: `btn filter-btn${libraryState.keys.length ? ' filter-btn-active' : ''}`,
       'aria-expanded': String(libraryState.keysOpen),
       'aria-haspopup': 'true',
+      'aria-label': libraryState.keys.length
+        ? `Keys filter: ${libraryState.keys.map(spokenKey).join(', ')}`
+        : 'Keys filter',
       onclick: () => {
         libraryState.keysOpen = !libraryState.keysOpen;
         renderList();
@@ -994,6 +1063,7 @@ function libraryView() {
                 type: 'button',
                 class: `key-filter-chip${active ? ' active' : ''}`,
                 'aria-pressed': String(active),
+                'aria-label': spokenKey(k),
                 onclick: () => {
                   libraryState.keys = active
                     ? libraryState.keys.filter((x) => x !== k)
@@ -1055,7 +1125,7 @@ function libraryView() {
   const controls = h(
     'div',
     { class: 'library-controls' },
-    searchInput,
+    searchWrap,
     h('div', { class: 'filter-row' }, keysBtn, statusSelect,
       isAdmin()
         ? h('button', { type: 'button', class: 'btn btn-primary', onclick: () => addSongDialog(ctx) }, '+ Add song')
@@ -1089,7 +1159,8 @@ function libraryView() {
             href: `#/song/${encodeURIComponent(song.id)}`,
             onclick: () => saveListScroll('library'),
             dir: rtl ? 'rtl' : 'ltr',
-            'aria-label': `Open ${song.title || 'song'}`,
+            lang: rtl ? 'ar' : 'en',
+            'aria-label': `Open song: ${song.title || '(untitled)'}`,
           },
           h('span', { class: 'tap-strip-text' },
           h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
@@ -1110,7 +1181,11 @@ function libraryView() {
           h('span', { class: 'tap-strip-chevron', 'aria-hidden': 'true' }, rtl ? '‹' : '›'),
         );
         const keyChip = chordsOn && song.originalKey
-          ? h('span', { class: 'key-chip', title: 'Original key' }, normalizeKey(song.originalKey))
+          ? h('span', {
+              class: 'key-chip',
+              title: 'Original key',
+              'aria-label': `Original key ${spokenKey(normalizeKey(song.originalKey))}`,
+            }, normalizeKey(song.originalKey))
           : null;
         const playlistBtn = h(
           'button',
@@ -1160,6 +1235,7 @@ function libraryView() {
 
   searchInput.addEventListener('input', () => {
     libraryState.query = searchInput.value;
+    clearSearchBtn.hidden = !searchInput.value;
     libraryState.limit = 200;
     clearListScroll(); // search change: no stale position to restore
     renderList();
@@ -1269,23 +1345,49 @@ function songViewEl(id, params) {
   }
 
   const foundPlaylist = params.get('pl') ? findPlaylist(params.get('pl')) : null;
-  const playlist = foundPlaylist ? foundPlaylist.playlist : null;
+  let playlist = foundPlaylist ? foundPlaylist.playlist : null;
   const playlistScope = 'local';
-  const index = playlist ? Number(params.get('i') || 0) : -1;
-  const item = playlist && playlist.items[index] && sameId(playlist.items[index].songId, id)
-    ? playlist.items[index]
+  // Never trust the claimed index: it must be an integer, in range, and
+  // actually point at this song. A stale/wrong index resolves to the
+  // song's real position; a song that is not in the playlist at all
+  // drops the playlist context (no Prev/Next into the wrong songs).
+  let index = playlist ? resolvePlaylistSongIndex(playlist.items, params.get('i'), id) : -1;
+  if (playlist && index < 0) playlist = null;
+  const item = playlist ? playlist.items[index] : null;
+  if (item) item.transpose = normalizeTranspose(item.transpose);
+
+  // Canonicalise the URL (replaceState: no hashchange, no extra history
+  // entry) when pl/i/t were stale or invalid, so copying/refreshing the
+  // link keeps the corrected context.
+  const rawT = params.get('t');
+  const validT = rawT !== null && /^[+-]?\d+$/.test(rawT.trim())
+    ? normalizeTranspose(Number(rawT.trim()))
     : null;
+  const canonicalParams = new URLSearchParams();
+  if (validT !== null) canonicalParams.set('t', String(validT));
+  if (playlist) {
+    canonicalParams.set('pl', playlist.id);
+    canonicalParams.set('i', String(index));
+  }
+  const canonicalQuery = canonicalParams.toString();
+  const canonicalHash =
+    `#/song/${encodeURIComponent(id)}${canonicalQuery ? `?${canonicalQuery}` : ''}`;
+  if (location.hash !== canonicalHash && (params.has('pl') || params.has('i') || params.has('t'))) {
+    history.replaceState(null, '', canonicalHash);
+    lastHash = canonicalHash;
+  }
 
   // Include the playlist item's transpose: if the playing key was changed
   // in the playlist since this song was last opened, reopening must pick
   // up the new key instead of reusing the cached transpose.
-  const routeKey = `${id}|${playlist ? `${playlistScope}:${playlist.id}` : ''}|${index}|${item ? item.transpose || 0 : ''}`;
+  const routeKey = `${id}|${playlist ? `${playlistScope}:${playlist.id}` : ''}|${index}|${item ? item.transpose : ''}`;
   if (songView.key !== routeKey) {
     songView.key = routeKey;
     songView.viewMenuOpen = false;
     resetEditorSelection();
-    const t = params.get('t');
-    songView.transpose = t !== null && t !== '' ? Number(t) || 0 : item ? item.transpose || 0 : 0;
+    // t must be an integer (wrapped to -6..+6); junk falls back to the
+    // playlist playing key, then the original key.
+    songView.transpose = parseTranspose(rawT, item ? item.transpose : 0);
   }
   const editing = isAdmin() && editingSongId === id;
   const dir = songDirection(song);
@@ -1305,7 +1407,7 @@ function songViewEl(id, params) {
       prefs,
       onPrefsChange: (partial) => updatePrefs(partial),
       onTranspose: (t) => {
-        songView.transpose = t;
+        songView.transpose = normalizeTranspose(t);
         render();
       },
       playlist: playlist
@@ -1341,7 +1443,7 @@ function songViewEl(id, params) {
     controls.append(
       transposePill(song, songView.transpose, {
         onChange: (t) => {
-          songView.transpose = t;
+          songView.transpose = normalizeTranspose(t);
           render();
         },
       }),
@@ -1406,7 +1508,8 @@ function songViewEl(id, params) {
     );
   }
   // Playlist button for everyone: adds to My playlists on this device.
-  controls.append(
+  // (Hidden for an uncommitted new-song draft — see pendingNewSong.)
+  if (!pendingNewSong() || !sameId(pendingNewSong().id, id)) controls.append(
     h(
       'button',
       {
@@ -1442,15 +1545,15 @@ function songViewEl(id, params) {
       `${playlist.name} · ${songNumber} of ${totalSongs}`);
     // Playing-key save: playlists are this-device only, so anyone can
     // save the playing key locally; it never syncs anywhere.
-    if (showChords() && item && songView.transpose !== (item.transpose || 0)) {
+    if (showChords() && item && songView.transpose !== normalizeTranspose(item.transpose)) {
       bar.append(
         h(
           'button',
           {
             type: 'button',
-            class: 'btn btn-small',
+            class: 'btn btn-small playlist-save-key',
             onclick: () => {
-              item.transpose = songView.transpose;
+              item.transpose = normalizeTranspose(songView.transpose);
               persistLocalPlaylists();
               render();
             },
@@ -1487,8 +1590,8 @@ function noteViewEl(params) {
   const wrap = h('div', { class: 'view note-view' });
   const found = params.get('pl') ? findPlaylist(params.get('pl')) : null;
   const playlist = found ? found.playlist : null;
-  const index = playlist ? Number(params.get('i') || 0) : -1;
-  const item = playlist ? playlist.items[index] : null;
+  const index = playlist ? (parseRouteIndex(params.get('i')) ?? -1) : -1;
+  const item = playlist && index >= 0 ? playlist.items[index] : null;
   if (!playlist || !isPlaylistNote(item)) {
     stageReopen = false;
     wrap.append(
@@ -1616,6 +1719,7 @@ function playlistView(id) {
         h('div', { class: 'song-card playlist-item playlist-note-item' },
           playlistRemoveButton(playlist, i, ctx),
           playlistNoteButton(playlist, i, ctx),
+          playlistNoteOpenButton(playlist, i),
           playlistDragHandle(playlist, i, ctx)),
       );
       return;
@@ -1647,7 +1751,8 @@ function playlistView(id) {
           href: `#/song/${encodeURIComponent(song.id)}?pl=${encodeURIComponent(playlist.id)}&i=${i}`,
           onclick: () => saveListScroll(`playlist:${playlist.id}`),
           dir,
-          'aria-label': `Open ${song.title || 'song'}`,
+          lang: dir === 'rtl' ? 'ar' : 'en',
+          'aria-label': `Open song: ${song.title || '(untitled)'}`,
         },
         h('span', { class: 'playlist-index', 'aria-hidden': 'true' }, String(number)),
         h('span', { class: 'tap-strip-text' },
@@ -1776,6 +1881,7 @@ window.addEventListener('hashchange', async () => {
   // playlist item / URL instead of reusing the previous visit's key.
   songView.key = '';
   render();
+  maybeReloadForUpdate();
 });
 window.addEventListener('online', () => {
   renderHeader();
@@ -1792,23 +1898,91 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+let maybeReloadForUpdate = () => {};
+
+// Closing/reloading the tab with an unsaved editor draft (including a
+// brand-new song not yet committed) asks first — the draft exists only
+// in memory until Done editing.
+window.addEventListener('beforeunload', (e) => {
+  if (hasUnsavedEditorChanges()) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
 // Service worker: offline shell + library (see sw.js). When it fetches a
 // newer library.json in the background it tells us, and we swap it in —
 // unless there are unsaved edits or an editor is open.
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
   const hadController = !!navigator.serviceWorker.controller;
   let reloadingForUpdate = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    // A new version took over: reload once so the page runs the new code
-    // instead of the stale cached shell (only if we were already controlled,
-    // so first install doesn't reload).
-    if (!hadController || reloadingForUpdate) return;
+  let updateReloadPending = false;
+  const reloadForUpdate = () => {
+    if (reloadingForUpdate) return;
+    // Never yank the page away from an unsaved editor draft; the reload
+    // happens on the next navigation once the draft is resolved.
+    if (hasUnsavedEditorChanges()) {
+      updateReloadPending = true;
+      saveStatus = 'Update ready — it will apply when you finish editing';
+      renderHeader();
+      return;
+    }
+    // Loop guard across reloads: at most one update reload per 30s.
+    try {
+      const last = Number(sessionStorage.getItem('tarneema.swReloadAt') || 0);
+      if (Date.now() - last < 30000) return;
+      sessionStorage.setItem('tarneema.swReloadAt', String(Date.now()));
+    } catch { /* sessionStorage unavailable — in-memory guard still applies */ }
     reloadingForUpdate = true;
     location.reload();
+  };
+  // Exposed for the hashchange handler: apply a deferred update reload
+  // once no dirty draft is in the way.
+  maybeReloadForUpdate = () => {
+    if (updateReloadPending && !hasUnsavedEditorChanges()) {
+      updateReloadPending = false;
+      reloadForUpdate();
+    }
+  };
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    // A new version took over: reload once so the page runs the new code
+    // instead of the stale cached shell. First install (no previous
+    // controller) does not reload — the page just loaded fresh — unless
+    // this page was itself served by an older worker, which is exactly
+    // the hadController case.
+    if (!hadController) return;
+    reloadForUpdate();
   });
+  const activateWaiting = (reg) => {
+    // A worker installed by a previous visit may be stuck waiting (old
+    // versions did not skipWaiting reliably): tell it to take over now.
+    if (reg.waiting && navigator.serviceWorker.controller) {
+      reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+    }
+  };
   navigator.serviceWorker
-    .register('sw.js')
-    .then((reg) => reg.update().catch(() => {}))
+    // updateViaCache:'none' — the SW script itself must never come from
+    // the HTTP cache, or a returning viewer keeps running the old UI
+    // until the cached sw.js expires.
+    .register('sw.js', { updateViaCache: 'none' })
+    .then((reg) => {
+      activateWaiting(reg);
+      reg.addEventListener('updatefound', () => {
+        const installing = reg.installing;
+        if (!installing) return;
+        installing.addEventListener('statechange', () => {
+          if (installing.state === 'installed') activateWaiting(reg);
+        });
+      });
+      const checkForUpdate = () => reg.update().catch(() => {});
+      checkForUpdate();
+      // Returning to the tab is when a stale UI is most noticeable:
+      // check again whenever it becomes visible / regains focus.
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') checkForUpdate();
+      });
+      window.addEventListener('focus', checkForUpdate);
+    })
     .catch(() => {
       /* offline support is progressive enhancement */
     });

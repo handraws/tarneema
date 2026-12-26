@@ -48,15 +48,33 @@ export function editDistance(a, b, max = 3) {
   return prev[b.length];
 }
 
-function fuzzyTokenMatch(queryTokens, titleTokens) {
-  // Every query token must be within a small edit distance of some title token
-  // (or a prefix of one, for half-typed words).
-  return queryTokens.every((qt) => {
+/**
+ * Fuzzy title match score, or null when it does not match. Every query
+ * token must be within a small edit distance of some title token (or a
+ * prefix of one, for half-typed words). The score is the summed best
+ * edit distance per query token — lower is a closer typo match — so
+ * rank-4 results can sort closest-first instead of alphabetically
+ * (e.g. صالحح ranks صالح, distance 1, ahead of longer titles that also
+ * contain صالح). Prefix matches are capped at the limit so a half-typed
+ * long word is not penalised for its missing tail.
+ */
+export function fuzzyTitleScore(queryTokens, titleTokens) {
+  let total = 0;
+  for (const qt of queryTokens) {
     const limit = qt.length <= 4 ? 1 : 2;
-    return titleTokens.some(
-      (tt) => tt.startsWith(qt) || qt.startsWith(tt) || editDistance(qt, tt, limit) <= limit,
-    );
-  });
+    let best = Infinity;
+    for (const tt of titleTokens) {
+      if (tt.startsWith(qt) || qt.startsWith(tt)) {
+        best = Math.min(best, Math.min(editDistance(qt, tt, 10), limit));
+      } else {
+        const d = editDistance(qt, tt, limit);
+        if (d <= limit) best = Math.min(best, d);
+      }
+    }
+    if (best === Infinity) return null;
+    total += best;
+  }
+  return total;
 }
 
 // Cache normalised lyrics per song object so repeated searches stay cheap
@@ -64,7 +82,7 @@ function fuzzyTokenMatch(queryTokens, titleTokens) {
 // simply builds a fresh cache.
 const lyricsCache = new WeakMap();
 
-function songLines(song) {
+function songLyrics(song) {
   let cached = lyricsCache.get(song);
   if (cached) return cached;
   const lines = [];
@@ -74,17 +92,47 @@ function songLines(song) {
       if (text) lines.push({ text, norm: normalizeText(text) });
     }
   }
-  lyricsCache.set(song, lines);
-  return lines;
+  // Whole-song lyric tokens, so a multi-word query whose words are split
+  // across lines ("Lord" / "I lift Your name…") still matches.
+  const tokenSet = new Set(lines.flatMap((line) => tokens(line.norm)));
+  cached = { lines, tokenSet };
+  lyricsCache.set(song, cached);
+  return cached;
 }
 
+const trimSnippet = (text) => (text.length > 90 ? text.slice(0, 90).trimEnd() + '…' : text);
+
 function lyricsSnippet(song, queryNorm, queryTokens) {
-  for (const line of songLines(song)) {
+  const { lines, tokenSet } = songLyrics(song);
+  for (const line of lines) {
     if (line.norm.includes(queryNorm) || queryTokens.every((t) => line.norm.includes(t))) {
-      return line.text.length > 90 ? line.text.slice(0, 90).trimEnd() + '…' : line.text;
+      return trimSnippet(line.text);
     }
   }
-  return null;
+  // Multi-word fallback: every query token appears somewhere in the
+  // lyrics (exact token, or a half-typed prefix of one). Token-level —
+  // not substring — so a one-letter word like "I" in "Lord I Lift"
+  // cannot match every song containing the letter i.
+  const tokenMatches = (qt) => {
+    if (tokenSet.has(qt)) return true;
+    for (const tt of tokenSet) if (tt.startsWith(qt)) return true;
+    return false;
+  };
+  if (!queryTokens.every(tokenMatches)) return null;
+  // Snippet: the line containing the most query tokens (first such line).
+  let best = null;
+  let bestCount = -1;
+  for (const line of lines) {
+    const lineTokens = new Set(tokens(line.norm));
+    const count = queryTokens.filter(
+      (qt) => lineTokens.has(qt) || [...lineTokens].some((tt) => tt.startsWith(qt)),
+    ).length;
+    if (count > bestCount) {
+      best = line;
+      bestCount = count;
+    }
+  }
+  return best ? trimSnippet(best.text) : null;
 }
 
 /**
@@ -108,19 +156,40 @@ export function searchSongs(songs, query) {
     let rank = null;
     let matchType = 'title';
     let snippet;
+    let fuzzyScore;
     if (title === q) rank = 0;
     else if (title.startsWith(q)) rank = 1;
     else if (title.includes(q)) rank = 2;
+    // Multi-word: every query word appears in the title, in any order
+    // ("Lord Lift" finds "Lord I Lift Your Name on High"). Deliberately
+    // substring-only: a title word that is merely a prefix of the query
+    // word (صالح for صالحح) is a typo, and belongs in the fuzzy rank
+    // below where edit-distance ordering puts the closest title first.
     else if (qTokens.every((t) => title.includes(t))) rank = 3;
-    else if (fuzzyTokenMatch(qTokens, tokens(title))) rank = 4;
     else {
-      snippet = lyricsSnippet(song, q, qTokens);
-      if (snippet) {
-        rank = 5;
-        matchType = 'lyrics';
+      fuzzyScore = fuzzyTitleScore(qTokens, tokens(title));
+      if (fuzzyScore !== null) rank = 4;
+      else {
+        snippet = lyricsSnippet(song, q, qTokens);
+        if (snippet) {
+          rank = 5;
+          matchType = 'lyrics';
+        }
       }
     }
-    if (rank !== null) results.push({ song, rank, matchType, snippet });
+    if (rank !== null) {
+      results.push({ song, rank, matchType, snippet, fuzzyScore, titleLength: title.length });
+    }
   }
-  return results.sort((a, b) => a.rank - b.rank || byTitle(a, b));
+  // Exact/partial/lyrics ranks keep their alphabetical order; only the
+  // fuzzy rank re-sorts, by edit distance then shorter title, so the
+  // song the typo most likely meant comes first.
+  return results.sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      (a.rank === 4
+        ? a.fuzzyScore - b.fuzzyScore || a.titleLength - b.titleLength
+        : 0) ||
+      byTitle(a, b),
+  );
 }

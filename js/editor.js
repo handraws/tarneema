@@ -10,7 +10,9 @@
 // is written to the library, marked dirty, autosaved or synced until
 // "Done editing" commits the draft (commitEditorDraft, called by app.js).
 // Leaving without Done editing discards the draft (app.js confirms first
-// when it is dirty). Add-song and playlist flows are unchanged.
+// when it is dirty). A newly added song is draft-only too: it exists
+// solely as a draft session (not in library.songs, so not in the library
+// list, search or any save/sync) until Done editing inserts it.
 
 import { h, uid, openModal, promptText, confirmDialog, field, textInput, selectInput } from './ui.js';
 import { renderLine, songDirection, splitLineWords } from './render.js';
@@ -21,8 +23,13 @@ import {
   semitonesBetween,
   isFlatKey,
   normalizeKey,
+  normalizeChord,
+  normalizeTranspose,
+  parseKey,
+  spokenKey,
+  stepTranspose,
 } from './music.js';
-import { searchSongs } from './search.js';
+import { searchSongs, normalizeText } from './search.js';
 import { isPlaylistNote, playlistSongCount } from './store.js';
 
 export const SECTION_PRESETS = ['مقطع 1', 'مقطع 2', 'مقطع 3', 'مقطع 4', 'قرار', 'جسر', 'مقدمة', 'خاتمة'];
@@ -148,7 +155,7 @@ function installUndoKeyHandler() {
 // deletion to Done editing too — no editor path saves early.
 // ---------------------------------------------------------------------------
 
-export function createDraftSession(song) {
+export function createDraftSession(song, { isNew = false } = {}) {
   const draft = cloneSong(song);
   ensureSongShape(draft);
   return {
@@ -157,33 +164,77 @@ export function createDraftSession(song) {
     draft,
     originalSnapshot: cloneSong(draft),
     pendingDelete: false,
+    // A brand-new song: `original` is a detached object that is NOT in
+    // library.songs yet. It only joins the library when Done editing
+    // commits (app.js inserts it); discarding drops it entirely.
+    isNew: !!isNew,
   };
 }
 
-/** True when the draft differs from how the song was when editing began. */
+/** True when the draft differs from how the song was when editing began.
+ *  A new-song draft is always dirty: leaving without Done editing would
+ *  throw the whole song away, so it must confirm like any other edit. */
 export function draftSessionIsDirty(session) {
   if (!session) return false;
-  if (session.pendingDelete) return true;
+  if (session.pendingDelete || session.isNew) return true;
   return JSON.stringify(session.draft) !== JSON.stringify(session.originalSnapshot);
 }
 
 /**
  * Apply a draft session to its library song (in place, so references
- * stay valid). Returns { changed, pendingDelete, song } — when nothing
- * changed the library song is left completely untouched.
+ * stay valid). Returns { changed, pendingDelete, isNew, song } — when
+ * nothing changed the library song is left completely untouched. For a
+ * new song, `song` is the detached original with the draft applied;
+ * the caller inserts it into the library (once) and marks dirty.
  */
 export function commitDraftSession(session) {
-  if (!session) return { changed: false, pendingDelete: false, song: null };
+  if (!session) return { changed: false, pendingDelete: false, isNew: false, song: null };
   const changed = draftSessionIsDirty(session);
   if (changed && !session.pendingDelete) {
     const committed = cloneSong(session.draft);
     for (const key of Object.keys(session.original)) delete session.original[key];
     Object.assign(session.original, committed);
   }
-  return { changed, pendingDelete: !!session.pendingDelete, song: session.original };
+  return {
+    changed,
+    pendingDelete: !!session.pendingDelete,
+    isNew: !!session.isNew,
+    song: session.original,
+  };
+}
+
+/**
+ * Done-editing title guard. Returns null when the draft title is fine,
+ * otherwise { revertTitle } — the title to restore (the one editing
+ * started with, '' if there never was one) so an empty title can never
+ * be committed. Pure, for unit tests.
+ */
+export function draftTitleIssue(session) {
+  if (!session || session.pendingDelete) return null;
+  if (String(session.draft.title || '').trim()) return null;
+  return { revertTitle: String(session.originalSnapshot.title || '').trim() };
 }
 
 let draftSession = null;
+
+/**
+ * Start a draft session for a brand-new song that is not in the library
+ * yet. The song object stays detached (invisible to library/search/sync)
+ * until Done editing commits it. Returns the draft.
+ */
+export function beginNewSongDraft(song) {
+  draftSession = createDraftSession(song, { isNew: true });
+  undoHistory = createUndoHistory(draftSession.draft);
+  undoSongId = song.id;
+  selected = null;
+  return draftSession.draft;
+}
+
+/** The pending new-song draft, or null. Lets app.js render the editor
+ *  route for a song that is deliberately not in library.songs yet. */
+export function pendingNewSong() {
+  return draftSession && draftSession.isNew ? draftSession.draft : null;
+}
 
 /** Start (or reuse) the draft session for a library song; returns the draft. */
 export function beginEditorDraft(song) {
@@ -262,12 +313,23 @@ function linesFromPaste(text) {
 
 async function chordDialog(title, initial = '') {
   const input = textInput({ value: initial, placeholder: 'e.g. Am, G/B, D/F#, N.C.', dir: 'ltr' });
+  const errorEl = h('p', { class: 'form-error', role: 'alert' });
   const body = h(
     'div',
     {},
     field('Chord', input),
+    errorEl,
     h('p', { class: 'hint' }, 'Written in the original key. Slash chords like G/B work too.'),
   );
+  input.addEventListener('input', () => {
+    errorEl.textContent = '';
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      body.closest('.modal')?.querySelector('.btn-primary')?.click();
+    }
+  });
   return openModal({
     title,
     body,
@@ -278,8 +340,18 @@ async function chordDialog(title, initial = '') {
         kind: 'primary',
         onClick: (close) => {
           const value = input.value.trim();
-          if (!value) return false;
-          close(value);
+          const normalized = normalizeChord(value);
+          if (!normalized) {
+            // Inline error, dialog stays open — invalid chords (XYZ!!,
+            // H7, …) are never saved. Valid input is normalised
+            // (am -> Am, FM7 -> Fmaj7, n.c. -> N.C.).
+            errorEl.textContent = value
+              ? `“${value}” isn’t a recognised chord — try e.g. Am, G/B, Fmaj7 or N.C.`
+              : 'Type a chord first — e.g. Am, G/B, Fmaj7 or N.C.';
+            input.focus();
+            return false;
+          }
+          close(normalized);
         },
       },
     ],
@@ -482,7 +554,7 @@ export function renderSongEditor(librarySong, ctx) {
     const delta = semitonesBetween(oldKey, newKey);
     const ok = await confirmDialog({
       title: `Change key ${oldKey} → ${newKey}?`,
-      message: `Every chord in the song will be transposed by ${delta > 0 ? '+' : ''}${delta} semitones.`,
+      message: `Every chord in the song will be transposed by ${delta > 0 ? '+' : ''}${delta} semitone${Math.abs(delta) === 1 ? '' : 's'}.`,
       confirmLabel: 'Transpose all chords',
     });
     if (!ok) {
@@ -570,6 +642,8 @@ export function renderSongEditor(librarySong, ctx) {
             'aria-label': 'Delete reason',
             onclick: () => {
               song.reviewReasons.splice(i, 1);
+              // Same as ticking it off: no reasons left -> ready.
+              if (!song.reviewReasons.length && song.status === 'needs-review') song.status = 'ready';
               changed();
             },
           },
@@ -717,16 +791,41 @@ export function renderSongEditor(librarySong, ctx) {
     }
     const segment = segAt(s, l, seg);
     const input = textInput({ value: segment.text || '' });
-    const body = h('div', {}, field('Word / lyric segment', input));
+    const chordsHere = segment.chords || [];
+    const warningEl = h('p', { class: 'form-error', role: 'alert' });
+    const body = h(
+      'div',
+      {},
+      field('Word / lyric segment', input),
+      chordsHere.length
+        ? h(
+            'p',
+            { class: 'hint' },
+            `This word has chord${chordsHere.length === 1 ? '' : 's'} ${chordsHere.join(', ')} ` +
+              'above it — deleting the word deletes them too.',
+          )
+        : null,
+      warningEl,
+    );
+    let deleteArmed = false;
     await openModal({
       title: 'Edit lyric',
       body,
       actions: [
         { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
         {
-          label: 'Delete word',
+          label: chordsHere.length ? 'Delete word + chords' : 'Delete word',
           kind: 'danger',
           onClick: (close) => {
+            if (chordsHere.length && !deleteArmed) {
+              // Warn first, delete on the second tap — chords above a
+              // word must never vanish silently with it.
+              deleteArmed = true;
+              warningEl.textContent =
+                `Tap “Delete word + chords” again to delete this word and ` +
+                `${chordsHere.join(', ')}.`;
+              return false;
+            }
             song.sections[s].lines[l].splice(seg, 1);
             close('deleted');
             changed();
@@ -844,14 +943,18 @@ export function renderSongEditor(librarySong, ctx) {
           {
             type: 'button',
             class: 'btn btn-small btn-ghost btn-danger-text',
+            // A song always keeps at least one section.
+            disabled: song.sections.length <= 1,
+            title: song.sections.length <= 1 ? 'A song needs at least one section' : 'Delete section',
             onclick: async () => {
+              if (song.sections.length <= 1) return;
               const ok = await confirmDialog({
                 title: 'Delete section?',
                 message: `Delete “${section.label || 'this section'}” and all its lines?`,
                 confirmLabel: 'Delete section',
                 danger: true,
               });
-              if (ok) {
+              if (ok && song.sections.length > 1) {
                 song.sections.splice(s, 1);
                 selected = null;
                 changed();
@@ -952,7 +1055,7 @@ export function renderSongEditor(librarySong, ctx) {
                   label: 'Lyric line (words are split automatically)',
                   placeholder: 'Type or paste the line…',
                 });
-                if (text !== null) {
+                if (text !== null && text.trim()) {
                   section.lines.splice(l + 1, 0, lineFromText(text));
                   selected = null;
                   changed();
@@ -1004,7 +1107,7 @@ export function renderSongEditor(librarySong, ctx) {
                 label: 'Lyric line (words are split automatically)',
                 placeholder: 'Type or paste the line…',
               });
-              if (text !== null) {
+              if (text !== null && text.trim()) {
                 section.lines.push(lineFromText(text));
                 changed();
               }
@@ -1165,6 +1268,13 @@ function attachChordDrag(container, onDrop) {
 // Add song
 // ---------------------------------------------------------------------------
 
+/** Existing song with the same normalised title, or null. Pure. */
+export function findDuplicateTitle(songs, title) {
+  const wanted = normalizeText(title);
+  if (!wanted) return null;
+  return (songs || []).find((song) => normalizeText(song.title) === wanted) || null;
+}
+
 export async function addSongDialog(ctx) {
   const title = textInput({ placeholder: 'Song title' });
   const key = selectInput(ALL_KEYS, 'Am');
@@ -1187,26 +1297,47 @@ export async function addSongDialog(ctx) {
     field('Title', title),
     h('div', { class: 'editor-fields' }, field('Original key', key), field('Language', lang)),
     field('Lyrics (first section)', paste),
+    h(
+      'p',
+      { class: 'hint' },
+      'The new song opens in the editor as a draft — it is not added to ' +
+        'the library or saved anywhere until you tap Done editing.',
+    ),
   );
-  const result = await openModal({
-    title: 'Add song',
-    body,
-    actions: [
-      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
-      {
-        label: 'Add song',
-        kind: 'primary',
-        onClick: (close) => {
-          if (!title.value.trim()) {
-            title.focus();
-            return false;
-          }
-          close(true);
+  // Loop so declining the duplicate warning returns to this dialog
+  // (inputs preserved) instead of losing the typed title/lyrics.
+  for (;;) {
+    const result = await openModal({
+      title: 'Add song',
+      body,
+      actions: [
+        { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+        {
+          label: 'Add song',
+          kind: 'primary',
+          onClick: (close) => {
+            if (!title.value.trim()) {
+              title.focus();
+              return false;
+            }
+            close(true);
+          },
         },
-      },
-    ],
-  });
-  if (!result) return;
+      ],
+    });
+    if (!result) return;
+    const duplicate = findDuplicateTitle(ctx.library.songs, title.value);
+    if (duplicate) {
+      const anyway = await confirmDialog({
+        title: 'Song already exists',
+        message: `“${duplicate.title}” already exists in the library. Add another song with this title anyway?`,
+        confirmLabel: 'Add anyway',
+        cancelLabel: 'Go back',
+      });
+      if (!anyway) continue;
+    }
+    break;
+  }
   const lines = linesFromPaste(paste.value);
   const song = {
     id: uid('song'),
@@ -1218,8 +1349,10 @@ export async function addSongDialog(ctx) {
     reviewReasons: [],
     sections: [{ label: lang.value === 'ar' ? 'مقطع 1' : 'Verse 1', lines: lines.length ? lines : [lineFromText('')] }],
   };
-  ctx.library.songs.push(song);
-  ctx.markDirty();
+  // Draft only: NOT pushed into library.songs and NOT marked dirty, so
+  // it cannot appear in the library/search or be autosaved/synced.
+  // Done editing inserts it (app.js); discarding drops it entirely.
+  beginNewSongDraft(song);
   ctx.openSong(song.id, { edit: true });
 }
 
@@ -1377,6 +1510,25 @@ export function playlistNoteButton(playlist, index, ctx) {
   );
 }
 
+/**
+ * Open/preview button on a playlist note row: goes to the note page
+ * (where Full screen lives), so a note — including a note-only
+ * playlist — is reachable without stepping through songs. Tapping the
+ * note text itself still edits it (playlistNoteButton).
+ */
+export function playlistNoteOpenButton(playlist, index) {
+  return h(
+    'a',
+    {
+      class: 'btn btn-small playlist-note-open-btn',
+      href: `#/note?pl=${encodeURIComponent(playlist.id)}&i=${index}`,
+      'aria-label': 'Open note',
+      title: 'Open note',
+    },
+    'Open ›',
+  );
+}
+
 /** ⋮ menu next to the playlist name: Rename / Delete playlist. */
 export function playlistMenu(playlist, ctx) {
   const menu = h('div', { class: 'playlist-menu', role: 'menu', hidden: true });
@@ -1453,13 +1605,37 @@ export function movePlaylistItem(items, from, to) {
 /**
  * Drop index for a dragged row whose centre is at `draggedCentre`, given
  * the original centres of every row. Pure so it can be unit-tested.
+ *
+ * Equality is directional: dragging DOWN onto a row's centre counts as
+ * having passed it (centre <= draggedCentre for rows below the start),
+ * while dragging UP onto a centre lands on that row. Without this the
+ * last position was unreachable — the drag clamp stops the dragged
+ * centre exactly at the last row's centre, which the old strict `<`
+ * never counted as passed. Dragging up to the first centre already
+ * landed on index 0, hence the asymmetry.
  */
 export function dragTargetIndex(centres, draggedCentre, from) {
   let target = 0;
   centres.forEach((centre, i) => {
-    if (i !== from && centre < draggedCentre) target += 1;
+    if (i === from) return;
+    const passed = i > from ? centre <= draggedCentre : centre < draggedCentre;
+    if (passed) target += 1;
   });
   return Math.max(0, Math.min(centres.length - 1, target));
+}
+
+/**
+ * Clamp a drag offset so the dragged centre can travel from the first
+ * row's centre to the last row's centre, plus `overshoot` beyond each
+ * end (half a row by default in the handle) so the end positions are
+ * comfortably reachable instead of needing pixel-perfect equality.
+ * Pure so it can be unit-tested.
+ */
+export function clampDragOffset(dy, centres, from, overshoot = 0) {
+  if (!centres.length) return 0;
+  const minDy = centres[0] - centres[from] - Math.max(0, overshoot);
+  const maxDy = centres[centres.length - 1] - centres[from] + Math.max(0, overshoot);
+  return Math.max(minDy, Math.min(maxDy, dy));
 }
 
 /**
@@ -1497,9 +1673,9 @@ export function playlistDragHandle(playlist, index, ctx) {
   const update = () => {
     if (!drag || !drag.active) return;
     const rawDy = drag.lastY - drag.startY + (window.scrollY - drag.startScroll);
-    const minDy = drag.centres[0] - drag.centres[drag.from];
-    const maxDy = drag.centres[drag.centres.length - 1] - drag.centres[drag.from];
-    const dy = Math.max(minDy, Math.min(maxDy, rawDy));
+    // Overshoot half a row past each end so first/last are reachable
+    // without pixel-perfect positioning (see dragTargetIndex).
+    const dy = clampDragOffset(rawDy, drag.centres, drag.from, (drag.height + drag.gap) / 2);
     drag.target = dragTargetIndex(drag.centres, drag.centres[drag.from] + dy, drag.from);
     drag.row.style.transform = `translateY(${dy}px) scale(1.02)`;
     // Siblings slide out of the way, showing exactly where it will land.
@@ -1624,13 +1800,11 @@ export function playlistDragHandle(playlist, index, ctx) {
   return handle;
 }
 
-/** Step a playlist transpose by semitones, wrapped to -6..+6. */
-export function stepTranspose(transpose, delta) {
-  let t = ((transpose || 0) + delta) % 12;
-  if (t > 6) t -= 12;
-  if (t < -6) t += 12;
-  return t;
-}
+/** Step a playlist transpose by semitones, wrapped to -6..+6.
+ *  (Canonical implementation in music.js; re-exported for callers/tests.
+ *  Stored values outside the range normalise first: stepTranspose(13,-1)
+ *  is 0, never 12.) */
+export { stepTranspose };
 
 /**
  * Highlighted playing-key pill with ‹ › arrows: tap an arrow to lower/
@@ -1640,18 +1814,18 @@ export function stepTranspose(transpose, delta) {
 export function playlistKeyPill(playlist, index, song, ctx) {
   const item = playlist.items[index];
   const changed = () => { playlistChanged(ctx); ctx.rerender(); };
-  const transpose = item.transpose || 0;
+  const transpose = normalizeTranspose(item.transpose);
   const playingKey = transposeKey(song.originalKey || 'C', transpose);
   const offsetLabel = transpose === 0 ? 'Original' : (transpose > 0 ? `+${transpose}` : `${transpose}`);
   const step = (delta) => () => {
-    item.transpose = stepTranspose(item.transpose || 0, delta);
+    item.transpose = stepTranspose(item.transpose, delta);
     changed();
   };
-  return h('span', { class: 'playlist-key-pill', role: 'group', 'aria-label': `Playing key ${playingKey}, ${offsetLabel}` },
+  return h('span', { class: 'playlist-key-pill', role: 'group', 'aria-label': `Playing key ${spokenKey(playingKey)}, ${offsetLabel}` },
     h('button', { type: 'button', class: 'key-pill-arrow', 'aria-label': 'Lower key', title: 'Lower key', onclick: step(-1) }, '‹'),
     h('button', {
       type: 'button', class: 'key-pill-value',
-      'aria-label': `Playing key ${playingKey}, ${transpose === 0 ? 'original key' : `${offsetLabel} semitones`}. Tap to reset to original key ${normalizeKey(song.originalKey || 'C')}`,
+      'aria-label': `Playing key ${spokenKey(playingKey)}, ${transpose === 0 ? 'original key' : `${offsetLabel} semitone${Math.abs(transpose) === 1 ? '' : 's'}`}. Tap to reset to original key ${spokenKey(normalizeKey(song.originalKey || 'C'))}`,
       title: 'Tap to reset to original key',
       onclick: () => { if (item.transpose) { item.transpose = 0; changed(); } },
     },
@@ -1692,11 +1866,12 @@ export function playlistRemoveButton(playlist, index, ctx, songTitle) {
 }
 
 export async function addSongToPlaylistDialog(playlist, ctx) {
-  const search = textInput({ placeholder: 'Search title…' });
+  const search = textInput({ placeholder: 'Search title or lyrics…' });
   const list = h('div', { class: 'picker-list' });
   let closeModal = () => {};
   const renderList = () => {
-    const results = searchSongs(ctx.library.songs, search.value).slice(0, 30);
+    const all = searchSongs(ctx.library.songs, search.value);
+    const results = all.slice(0, 30);
     list.replaceChildren(
       ...results.map(({ song }) => {
         const already = playlist.items.some((item) => !isPlaylistNote(item) && String(item.songId) === String(song.id));
@@ -1717,13 +1892,22 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
           h('span', { class: 'picker-item-title', dir: 'auto' }, song.title || '(untitled)'),
           already
             ? h('span', { class: 'hint picker-item-meta' }, '✓ Already in playlist')
-            : ctx.showChords === false
+            : ctx.showChords === false || !parseKey(song.originalKey || '')
               ? null
-              : h('span', { class: 'key-chip' }, song.originalKey || ''),
+              : h('span', { class: 'key-chip', 'aria-label': `Key ${spokenKey(normalizeKey(song.originalKey))}` },
+                  normalizeKey(song.originalKey)),
         );
       }),
     );
     if (!results.length) list.append(h('p', { class: 'hint' }, 'No songs match.'));
+    if (all.length > results.length) {
+      list.append(
+        h('p', { class: 'hint picker-cap-hint' },
+          search.value.trim()
+            ? `Showing first ${results.length} of ${all.length} — keep typing to narrow it down`
+            : `Showing first ${results.length} — type to search`),
+      );
+    }
   };
   search.addEventListener('input', renderList);
   renderList();

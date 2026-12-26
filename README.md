@@ -60,11 +60,16 @@ render right-to-left, English songs left-to-right, chords sit above the words.
 
 Each line is an array of word segments; a segment's `chords` render above its
 `text`. `status` is `ready` or `needs-review` (with `reviewReasons` listed).
-A playlist item's `transpose` is semitones from the song's original key, i.e.
-its playing key. The app also reads the export playlist shape
-(`entries`/`songs` with `position`/`transposeOffset`, numeric IDs) and keeps
-those mirrors in sync when saving, and preserves unknown song fields
-(e.g. `sourceFile`) through a save round-trip.
+Unknown song fields (e.g. `sourceFile`) are preserved through a save
+round-trip.
+
+**Playlists are not in this file.** They are per-device only (see
+"Playlists (this device only)" below): each viewer's playlists — songs,
+order, notes between songs, and per-song playing keys (`transpose`,
+semitones from the original key, wrapped to −6…+6) — live in that
+device's IndexedDB/localStorage and are never committed to GitHub,
+shared, or synced. Any legacy `playlists` array left in `library.json`
+(as in the example above) is ignored by the app and left untouched.
 
 ## Deploy to GitHub Pages
 
@@ -120,8 +125,11 @@ word; edit lyric words; add sections (مقطع 1–4، قرار، جسر، مق�
 custom, with pasted lines), rename/reorder/delete sections, add/delete lines;
 change the original key (this transposes every chord — there is deliberately
 no relabel-only option); tick off / edit review reasons or mark a song ready;
-and create/rename/delete playlists, add/remove/reorder their songs, and set
-each song's playing key.
+and (like every viewer, on this device only) create/rename/delete
+playlists, add/remove/reorder their songs and notes, and set each song's
+playing key. Song edits are draft-only: nothing is saved until **Done
+editing** — including a newly added song, which joins the library only
+then.
 
 **Save** commits the whole `library.json` via the GitHub Contents API
 (fetch current SHA → PUT base64 content; on a conflict it refetches the SHA
@@ -132,24 +140,30 @@ connection returns.
 
 ### Sync across your devices
 
-Everything you change as admin lives in the one `data/library.json` in the
-repo — songs (lyrics, chords, original key, review status/reasons, added or
-deleted songs) **and playlists** (create/rename/delete, add/remove/reorder
-songs, per-song playing key). So a playlist created on your phone appears
-on your iPad: each device fetches the latest `library.json` when online
-(the service worker refreshes it in the background and swaps it in when it
-changes, unless that device has unsaved edits open), and caches it for
-offline use. Unlock admin with the token on each device you want to edit
-from; devices without the token are read-only viewers but still receive
-every update. Only view preferences (theme, text/chord sizes, chord colour,
-stage zoom, wake lock) are per-device, which is intentional.
+Song changes you make as admin live in the one `data/library.json` in the
+repo — lyrics, chords, original key, review status/reasons, added or
+deleted songs — so they appear on every device: each device fetches the
+latest `library.json` when online (the service worker refreshes it in
+the background and swaps it in when it changes, unless that device has
+unsaved edits open), and caches it for offline use. Unlock admin with
+the token on each device you want to edit from; devices without the
+token are read-only viewers but still receive every song update.
 
-Two caveats: if you edit on two devices at the same time, the later save
-wins for the whole file (avoid simultaneous editing sessions); and because
-the repo is public, **playlists are shared/public** — anyone with the link
-can see them, exactly like the songs. Private personal playlists would
-need a backend with accounts later; nothing in this static setup can hide
-data that's committed to a public repo.
+One caveat: if you edit songs on two devices at the same time, the later
+save wins for the whole file (avoid simultaneous editing sessions).
+
+### Playlists (this device only)
+
+Playlists are **personal and per-device for everyone, admin included**.
+They are stored only in the device's own IndexedDB/localStorage, work
+offline, and are **not shared or synced** — a playlist created on your
+phone does not appear on your iPad, and nobody else can see it. That
+covers creating/renaming/deleting playlists, adding/removing/reordering
+songs, notes between songs, and each song's playing key (including
+"Save key … to my playlist" on the song page). Clearing the browser's
+site data deletes that device's playlists. View preferences (theme,
+text/chord sizes, chord colour, stage zoom, wake lock) are likewise
+per-device, which is intentional.
 
 ### Local preview mode
 
@@ -166,33 +180,36 @@ or copy them over manually).
 
 - The service worker precaches the app shell and `data/library.json`, so the
   app reloads and works fully offline after the first online visit.
-- `library.json`/`config.json` use stale-while-revalidate: instant cached
-  copy, fresh copy fetched in the background for next time.
+- The shell, navigations and `library.json`/`config.json` are
+  network-first with the HTTP cache bypassed (`cache: 'no-store'`), so a
+  returning viewer gets the current UI/library immediately when online
+  and the cached copy offline. A changed `library.json` fetched in the
+  background is swapped into open pages live (unless editing).
 - A second copy of the library is kept in IndexedDB as a fallback if the
   service-worker cache is evicted; the local-preview overlay and offline
   save queue also live in IndexedDB (the library is several MB, beyond
   localStorage quotas). Preferences (theme, sizes, chord colour, stage
   zoom, wake lock) and the admin token live in localStorage.
 - A discreet **Offline** indicator appears in the header when disconnected.
-- Admin edits made offline (including playlist changes) queue on the
-  device (IndexedDB) and commit automatically when the connection returns,
-  as long as admin is still unlocked on that device, then sync to your
-  other devices like any save. Unsaved edits also survive a reload as a
-  draft.
+- Admin song edits made offline queue on the device (IndexedDB) and
+  commit automatically when the connection returns, as long as admin is
+  still unlocked on that device, then sync to your other devices like
+  any save. Unsaved edits also survive a reload as a draft. Playlist
+  changes never queue or sync — they are already saved on the device.
 - After changing shell files (`index.html`, `css/`, `js/`), bump
   `CACHE_VERSION` in `sw.js` so devices drop the old cache promptly.
   (Data-only changes don't need this.)
 
 ## Stage mode
 
-From a song, **⛶ Stage** opens a full-screen in-app overlay in whatever
-orientation the device is already in — it never forces fullscreen or locks
-rotation, so turning the device just reflows it. Pinch, the slider, or −/+
-zoom from 35% to 250%; **Fit** scales the whole song onto one screen
-(within that zoom range, so a very long song may still scroll a little);
-tap the song to hide/show the bars; the optional **Wake lock** toggle keeps
-the screen awake where the browser supports it. In a playlist, Prev/Next
-(and arrow keys) move between songs without leaving stage mode.
+From a song (or a playlist note's **Open** page), **Full screen** opens
+an in-app overlay in whatever orientation the device is already in — it
+never forces fullscreen or locks rotation, so turning the device just
+reflows it. Pinch, the slider, or −/+ zoom from 15% to 250%; **Fit**
+scales the whole song onto one screen; tap the song to hide/show the
+bars; the optional **Wake lock** toggle keeps the screen awake where
+the browser supports it. In a playlist, Prev/Next (and arrow keys) move
+between songs and notes without leaving full screen.
 
 ## Local development
 

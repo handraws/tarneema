@@ -1,0 +1,746 @@
+// QA regression tests for the v34 fix batch. Run: node --test tests/
+// Pure-logic tests plus a minimal fake DOM / IndexedDB / localStorage so
+// dialog, drag and persistence flows run without a browser. The real
+// data/library.json is read (never written) for the chord-token test.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+
+// ---------------------------------------------------------------------------
+// Minimal fake DOM (enough for ui.js h()/openModal and editor widgets)
+// ---------------------------------------------------------------------------
+
+class FakeElement {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.nodeType = 1;
+    this.children = [];
+    this.parentNode = null;
+    this.attributes = {};
+    this.dataset = {};
+    this.style = { setProperty() {}, removeProperty() {} };
+    this.listeners = {};
+    this.value = '';
+    this.hidden = false;
+    this.disabled = false;
+    this._className = '';
+    this._text = '';
+    const self = this;
+    this.classList = {
+      add(...names) {
+        const set = new Set(self._className.split(/\s+/).filter(Boolean));
+        names.forEach((n) => set.add(n));
+        self._className = [...set].join(' ');
+      },
+      remove(...names) {
+        const set = new Set(self._className.split(/\s+/).filter(Boolean));
+        names.forEach((n) => set.delete(n));
+        self._className = [...set].join(' ');
+      },
+      toggle(name, force) {
+        const has = this.contains(name);
+        if (force === undefined ? !has : force) this.add(name);
+        else this.remove(name);
+      },
+      contains(name) {
+        return self._className.split(/\s+/).includes(name);
+      },
+    };
+  }
+  get parentElement() { return this.parentNode; }
+  get className() { return this._className; }
+  set className(v) { this._className = String(v || ''); }
+  get textContent() {
+    return this._text + this.children.map((c) => c.textContent || '').join('');
+  }
+  set textContent(v) { this._text = String(v ?? ''); this.children = []; }
+  append(...nodes) {
+    for (const node of nodes.flat(Infinity)) {
+      if (node === null || node === undefined || node === false) continue;
+      const child = node.nodeType ? node : { nodeType: 3, textContent: String(node) };
+      child.parentNode = this;
+      this.children.push(child);
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); }
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode = null;
+    }
+  }
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+    if (name === 'class') this._className = String(value);
+    if (name === 'hidden') this.hidden = true;
+    if (name === 'disabled') this.disabled = true;
+    if (name === 'value') this.value = String(value);
+  }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  removeEventListener(type, fn) {
+    this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn);
+  }
+  dispatch(type, event = {}) {
+    const e = { preventDefault() {}, stopPropagation() {}, target: this, ...event };
+    for (const fn of [...(this.listeners[type] || [])]) fn(e);
+    return e;
+  }
+  click() { if (!this.disabled) this.dispatch('click'); }
+  focus() { globalThis.document.activeElement = this; }
+  select() {}
+  matches(selector) {
+    return selector.split(',').some((part) => {
+      const sel = part.trim();
+      const m = sel.match(/^([a-zA-Z][\w-]*)?(\.[\w-]+)?$/);
+      if (!m) return false;
+      if (m[1] && this.tagName !== m[1].toUpperCase()) return false;
+      if (m[2] && !this.classList.contains(m[2].slice(1))) return false;
+      return true;
+    });
+  }
+  closest(selector) {
+    let node = this;
+    while (node && node.nodeType === 1) {
+      if (node.matches(selector)) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.children || []) {
+        if (child.nodeType === 1) {
+          if (child.matches(selector)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  getBoundingClientRect() { return this._rect || { top: 0, bottom: 50, height: 50, left: 0, right: 100, width: 100 }; }
+  setPointerCapture() {}
+  releasePointerCapture() {}
+}
+
+const modalRoot = new FakeElement('div');
+const stageRoot = new FakeElement('div');
+globalThis.document = {
+  createElement: (tag) => new FakeElement(tag),
+  createElementNS: (ns, tag) => new FakeElement(tag),
+  createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }),
+  getElementById: (id) => (id === 'modal-root' ? modalRoot : id === 'stage-root' ? stageRoot : null),
+  activeElement: null,
+  body: new FakeElement('body'),
+  addEventListener() {},
+  removeEventListener() {},
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+globalThis.window = {
+  scrollY: 0,
+  innerHeight: 800,
+  addEventListener() {},
+  removeEventListener() {},
+  scrollTo() {},
+  scrollBy() {},
+};
+globalThis.requestAnimationFrame = () => 1; // async in browsers; never run inline
+globalThis.cancelAnimationFrame = () => {};
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+// Fake localStorage + IndexedDB for store.js
+function installStorage({ idbData = {}, localData = {} } = {}) {
+  const local = new Map(Object.entries(localData));
+  globalThis.localStorage = {
+    getItem: (k) => (local.has(k) ? local.get(k) : null),
+    setItem: (k, v) => local.set(k, String(v)),
+    removeItem: (k) => local.delete(k),
+  };
+  const idb = new Map(Object.entries(idbData));
+  const indexedDB = {
+    open() {
+      const req = {};
+      const db = {
+        createObjectStore() {},
+        transaction() {
+          const tx = {};
+          tx.objectStore = () => ({
+            get(key) {
+              const r = {};
+              queueMicrotask(() => { r.result = idb.has(key) ? idb.get(key) : undefined; r.onsuccess && r.onsuccess(); });
+              return r;
+            },
+            put(value, key) { idb.set(key, value); queueMicrotask(() => tx.oncomplete && tx.oncomplete()); },
+            delete(key) { idb.delete(key); queueMicrotask(() => tx.oncomplete && tx.oncomplete()); },
+          });
+          return tx;
+        },
+      };
+      queueMicrotask(() => {
+        req.result = db;
+        if (req.onupgradeneeded) req.onupgradeneeded();
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    },
+  };
+  globalThis.window.indexedDB = indexedDB;
+  globalThis.indexedDB = indexedDB;
+  return { local, idb };
+}
+installStorage();
+
+const music = await import('../js/music.js');
+const search = await import('../js/search.js');
+const editor = await import('../js/editor.js');
+const render = await import('../js/render.js');
+let storeSeq = 0;
+const freshStore = () => import(`../js/store.js?case=${++storeSeq}`);
+
+const song = (id, title, extra = {}) => ({
+  id, title, originalKey: 'Am', language: 'ar', status: 'ready',
+  reviewReasons: [], sections: [{ label: 'مقطع 1', lines: [[{ text: 'كلمة', chords: ['Am'] }]] }],
+  ...extra,
+});
+
+// ---------------------------------------------------------------------------
+// 1. Drag playlist item into last position
+// ---------------------------------------------------------------------------
+
+test('1 drag: every index can reach last, last can reach first', () => {
+  for (const n of [2, 3, 5, 8]) {
+    const centres = Array.from({ length: n }, (_, i) => i * 60 + 30);
+    for (let from = 0; from < n; from++) {
+      // Dragged centre exactly at the last centre (the old clamp limit).
+      assert.equal(editor.dragTargetIndex(centres, centres[n - 1], from), n - 1,
+        `n=${n} from=${from} -> last`);
+      // Overshoot beyond the last centre also lands last.
+      assert.equal(editor.dragTargetIndex(centres, centres[n - 1] + 30, from), n - 1);
+      const items = Array.from({ length: n }, (_, i) => i);
+      editor.movePlaylistItem(items, from, editor.dragTargetIndex(centres, centres[n - 1], from));
+      assert.equal(items[n - 1], from, `moved ${from} to end of ${n}`);
+    }
+    // Last -> first, exactly at and beyond the first centre.
+    assert.equal(editor.dragTargetIndex(centres, centres[0], n - 1), 0);
+    assert.equal(editor.dragTargetIndex(centres, centres[0] - 30, n - 1), 0);
+    const items = Array.from({ length: n }, (_, i) => i);
+    editor.movePlaylistItem(items, n - 1, 0);
+    assert.equal(items[0], n - 1);
+    // No movement: centre stays home.
+    for (let from = 0; from < n; from++) {
+      assert.equal(editor.dragTargetIndex(centres, centres[from], from), from);
+    }
+  }
+  // Clamp allows overshoot past both ends, bounded.
+  const centres = [30, 90, 150];
+  assert.equal(editor.clampDragOffset(9999, centres, 0, 30), 150);
+  assert.equal(editor.clampDragOffset(-9999, centres, 2, 30), -150);
+  assert.equal(editor.clampDragOffset(10, centres, 1, 30), 10);
+});
+
+test('1 drag handle: pointer drag to last commits; Escape/pointercancel cancel', async () => {
+  const makeList = () => {
+    const playlist = { id: 'local-1', name: 'P', items: [0, 1, 2].map((i) => ({ songId: i, transpose: 0 })) };
+    let persisted = 0;
+    const ctx = { persistLocalPlaylists: () => { persisted += 1; }, rerender() {}, localPlaylists: [playlist] };
+    const list = new FakeElement('div');
+    const handles = playlist.items.map((item, i) => {
+      const row = new FakeElement('div');
+      row.className = 'song-card playlist-item';
+      row._rect = { top: i * 60, bottom: i * 60 + 50, height: 50 };
+      const handle = editor.playlistDragHandle(playlist, i, ctx);
+      row.append(handle);
+      list.append(row);
+      return handle;
+    });
+    return { playlist, handles, persisted: () => persisted };
+  };
+  const drag = (handle, fromY, toY, endType = 'pointerup') => {
+    handle.dispatch('pointerdown', { pointerId: 1, clientY: fromY, isPrimary: true, button: 0 });
+    handle.dispatch('pointermove', { pointerId: 1, clientY: toY });
+    handle.dispatch(endType, { pointerId: 1, clientY: toY });
+  };
+
+  // First item dragged well past the last row centre -> last position.
+  let env = makeList();
+  drag(env.handles[0], 25, 400);
+  assert.deepEqual(env.playlist.items.map((i) => i.songId), [1, 2, 0]);
+  assert.equal(env.persisted(), 1);
+
+  // Last item dragged to the top -> first position.
+  env = makeList();
+  drag(env.handles[2], 145, -200);
+  assert.deepEqual(env.playlist.items.map((i) => i.songId), [2, 0, 1]);
+
+  // Pointer cancel: order unchanged, nothing persisted.
+  env = makeList();
+  drag(env.handles[0], 25, 400, 'pointercancel');
+  assert.deepEqual(env.playlist.items.map((i) => i.songId), [0, 1, 2]);
+  assert.equal(env.persisted(), 0);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Playlist persistence: newest envelope wins, serialised saves
+// ---------------------------------------------------------------------------
+
+const pl = (id, name) => ({ id, name, items: [{ songId: 's1', transpose: 0 }] });
+
+test('2 playlists: stale IDB does not override newer localStorage', async () => {
+  installStorage({
+    idbData: { localPlaylists: { v: 2, rev: 1, updatedAt: 100, playlists: [pl('local-old', 'Old')] } },
+    localData: {
+      'tarneema.localPlaylists': JSON.stringify(
+        { v: 2, rev: 5, updatedAt: 200, playlists: [pl('local-new', 'New')] }),
+    },
+  });
+  const store = await freshStore();
+  const loaded = await store.loadLocalPlaylists();
+  assert.deepEqual(loaded.map((p) => p.name), ['New']);
+});
+
+test('2 playlists: IDB [] does not wipe local playlists; newer IDB wins', async () => {
+  // Legacy empty IDB array vs legacy local playlists.
+  installStorage({
+    idbData: { localPlaylists: [] },
+    localData: { 'tarneema.localPlaylists': JSON.stringify([pl('local-a', 'Kept')]) },
+  });
+  let store = await freshStore();
+  assert.deepEqual((await store.loadLocalPlaylists()).map((p) => p.name), ['Kept']);
+
+  // Newer IDB envelope beats older local envelope.
+  installStorage({
+    idbData: { localPlaylists: { v: 2, rev: 9, updatedAt: 900, playlists: [pl('local-b', 'FromDb')] } },
+    localData: {
+      'tarneema.localPlaylists': JSON.stringify(
+        { v: 2, rev: 2, updatedAt: 200, playlists: [pl('local-c', 'StaleLocal')] }),
+    },
+  });
+  store = await freshStore();
+  assert.deepEqual((await store.loadLocalPlaylists()).map((p) => p.name), ['FromDb']);
+
+  // Back-compat: legacy plain arrays in both, IDB (historical primary) wins ties.
+  installStorage({
+    idbData: { localPlaylists: [pl('local-d', 'LegacyDb')] },
+    localData: { 'tarneema.localPlaylists': JSON.stringify([pl('local-e', 'LegacyLocal')]) },
+  });
+  store = await freshStore();
+  assert.deepEqual((await store.loadLocalPlaylists()).map((p) => p.name), ['LegacyDb']);
+});
+
+test('2 playlists: saves write envelopes to both stores, serialised in order', async () => {
+  const { local, idb } = installStorage();
+  const store = await freshStore();
+  await store.loadLocalPlaylists();
+  const saves = [
+    store.saveLocalPlaylists([pl('local-1', 'One')]),
+    store.saveLocalPlaylists([pl('local-1', 'One'), pl('local-2', 'Two')]),
+    store.saveLocalPlaylists([pl('local-3', 'Three')]),
+  ];
+  await Promise.all(saves);
+  const fromLocal = JSON.parse(local.get('tarneema.localPlaylists'));
+  const fromDb = idb.get('localPlaylists');
+  assert.equal(fromLocal.v, 2);
+  assert.deepEqual(fromLocal.playlists.map((p) => p.name), ['Three']);
+  assert.deepEqual(fromDb.playlists.map((p) => p.name), ['Three']);
+  assert.equal(fromDb.rev, fromLocal.rev);
+  assert.ok(fromDb.rev >= 3, 'revisions increase per save');
+  // Reload picks the saved state.
+  assert.deepEqual((await store.loadLocalPlaylists()).map((p) => p.name), ['Three']);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Song page stale/invalid playlist index
+// ---------------------------------------------------------------------------
+
+test('3 resolvePlaylistSongIndex: abc/99/-1/wrong-song are safe', async () => {
+  const store = await freshStore();
+  const items = [
+    { songId: 'a', transpose: 0 },
+    { type: 'note', id: 'n1', text: 'Prayer' },
+    { songId: 'b', transpose: 2 },
+  ];
+  const resolve = store.resolvePlaylistSongIndex;
+  assert.equal(resolve(items, '0', 'a'), 0);
+  assert.equal(resolve(items, '2', 'b'), 2);
+  assert.equal(resolve(items, 'abc', 'b'), 2, 'junk index finds real position');
+  assert.equal(resolve(items, '99', 'a'), 0);
+  assert.equal(resolve(items, '-1', 'b'), 2);
+  assert.equal(resolve(items, '0', 'b'), 2, 'wrong-song index corrected');
+  assert.equal(resolve(items, '1', 'b'), 2, 'note index corrected');
+  assert.equal(resolve(items, '1.5', 'a'), 0);
+  assert.equal(resolve(items, null, 'a'), 0);
+  assert.equal(resolve(items, '0', 'missing'), -1, 'not in playlist -> drop context');
+  assert.equal(resolve([], '0', 'a'), -1);
+  assert.equal(store.parseRouteIndex('2'), 2);
+  assert.equal(store.parseRouteIndex('abc'), null);
+  assert.equal(store.parseRouteIndex(''), null);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Transpose wrapping everywhere
+// ---------------------------------------------------------------------------
+
+test('4 transpose: normalize/step/parse wrap to -6..+6', () => {
+  assert.equal(music.normalizeTranspose(13), 1);
+  assert.equal(music.normalizeTranspose(-13), -1);
+  assert.equal(music.normalizeTranspose(12), 0);
+  assert.equal(music.normalizeTranspose(99), 3);
+  assert.equal(music.normalizeTranspose(2.7), 2);
+  assert.equal(music.normalizeTranspose('junk'), 0);
+  assert.equal(music.stepTranspose(13, -1), 0);
+  assert.equal(music.stepTranspose(6, 1), -5);
+  assert.equal(music.stepTranspose(-6, -1), 5);
+  assert.equal(editor.stepTranspose(13, -1), 0);
+  assert.equal(music.parseTranspose('99'), 3);
+  assert.equal(music.parseTranspose('abc', 2), 2);
+  assert.equal(music.parseTranspose('2.5', -1), -1);
+  assert.equal(music.parseTranspose('', 4), 4);
+  assert.equal(music.parseTranspose(null, 0), 0);
+  assert.equal(render.transposeLabel(13), '+1 · Reset');
+  assert.equal(render.transposeLabel(12), 'Original');
+});
+
+test('4 transpose pill wraps; stored playlist transpose normalised', async () => {
+  const pill = render.transposePill(song('s', 'T'), 6, { onChange: (t) => pill._next = t });
+  const buttons = pill.querySelectorAll('button');
+  buttons[2].click(); // +
+  assert.equal(pill._next, -5);
+  const pill2 = render.transposePill(song('s', 'T'), -6, { onChange: (t) => pill2._next = t });
+  pill2.querySelectorAll('button')[0].click(); // −
+  assert.equal(pill2._next, 5);
+
+  const store = await freshStore();
+  const normalized = store.normalizeLocalPlaylists([
+    { id: 'local-x', name: 'X', items: [{ songId: 'a', transpose: 13 }, { songId: 'b', transpose: -9.5 }] },
+  ]);
+  assert.deepEqual(normalized[0].items.map((i) => i.transpose), [1, 3]); // -9.5 truncates to -9, wraps to +3
+});
+
+// ---------------------------------------------------------------------------
+// 5. Add song: draft-only + duplicate warning
+// ---------------------------------------------------------------------------
+
+test('5 new song draft: not in library until commit; discard drops it', () => {
+  const library = { songs: [song('a', 'صالح')] };
+  const draftSong = song('new-1', 'جديدة');
+  editor.beginNewSongDraft(draftSong);
+  assert.equal(editor.pendingNewSong().title, 'جديدة');
+  assert.equal(editor.hasUnsavedEditorChanges(), true, 'new draft counts as unsaved');
+  assert.equal(library.songs.length, 1, 'not inserted yet');
+  const result = editor.commitEditorDraft();
+  assert.equal(result.isNew, true);
+  assert.equal(result.changed, true);
+  assert.equal(editor.pendingNewSong(), null);
+  // app.js inserts exactly here, once, then markDirty once.
+  if (!library.songs.some((s) => s.id === result.song.id)) library.songs.push(result.song);
+  assert.equal(library.songs.length, 2);
+
+  editor.beginNewSongDraft(song('new-2', 'أخرى'));
+  editor.discardEditorDraft();
+  assert.equal(editor.pendingNewSong(), null);
+  assert.equal(library.songs.length, 2, 'discarded draft never entered library');
+});
+
+test('5 duplicate title detection is normalised', () => {
+  const songs = [song('a', 'صالح'), song('b', 'Lord I Lift')];
+  assert.equal(editor.findDuplicateTitle(songs, ' صالح ').id, 'a');
+  assert.equal(editor.findDuplicateTitle(songs, 'lord i lift').id, 'b');
+  assert.equal(editor.findDuplicateTitle(songs, 'صالحح'), null);
+  assert.equal(editor.findDuplicateTitle(songs, ''), null);
+});
+
+test('5 add-song dialog: duplicate warns, Go back preserves, draft-only create', async () => {
+  modalRoot.replaceChildren();
+  const library = { songs: [song('a', 'صالح')] };
+  let dirtyCalls = 0;
+  let opened = null;
+  const ctx = {
+    library,
+    markDirty: () => { dirtyCalls += 1; },
+    openSong: (id, opts) => { opened = { id, opts }; },
+  };
+  const done = editor.addSongDialog(ctx);
+  await tick();
+  let titleInput = modalRoot.querySelectorAll('input')[0];
+  titleInput.value = 'صالح';
+  modalRoot.querySelector('.btn-primary').click();
+  await tick();
+  // Duplicate confirm dialog.
+  assert.match(modalRoot.textContent, /already exists/);
+  const goBack = modalRoot.querySelectorAll('button').find((b) => b.textContent === 'Go back');
+  goBack.click();
+  await tick();
+  // Back in add dialog with title preserved; change it and add.
+  titleInput = modalRoot.querySelectorAll('input')[0];
+  assert.equal(titleInput.value, 'صالح');
+  titleInput.value = 'ترنيمة جديدة';
+  modalRoot.querySelector('.btn-primary').click();
+  await done;
+  assert.equal(library.songs.length, 1, 'song not in library before Done');
+  assert.equal(dirtyCalls, 0, 'markDirty not called before Done');
+  assert.equal(opened.opts.edit, true);
+  assert.equal(editor.pendingNewSong().title, 'ترنيمة جديدة');
+  editor.discardEditorDraft();
+});
+
+// ---------------------------------------------------------------------------
+// 6. Chord validation
+// ---------------------------------------------------------------------------
+
+test('6 chords: invalid rejected, lowercase/FM7/N.C. normalised', () => {
+  for (const bad of ['XYZ!!', 'H7', 'Axyz', 'A/H', '', '  ', 'A##', 'Am7x', 'N.Cx']) {
+    assert.equal(music.normalizeChord(bad), null, bad);
+    assert.equal(music.isValidChord(bad), false, bad);
+  }
+  assert.equal(music.normalizeChord('am'), 'Am');
+  assert.equal(music.normalizeChord('FM7'), 'Fmaj7');
+  assert.equal(music.normalizeChord('Fm7'), 'Fm7');
+  assert.equal(music.normalizeChord('fm7'), 'Fm7');
+  assert.equal(music.normalizeChord('N.C.'), 'N.C.');
+  assert.equal(music.normalizeChord('n.c'), 'N.C.');
+  assert.equal(music.normalizeChord('g/b'), 'G/B');
+  assert.equal(music.normalizeChord('ebm'), 'Ebm');
+  assert.equal(music.normalizeChord('C#m7b5'), 'C#m7b5');
+  assert.equal(music.normalizeChord('A7(#9)'), 'A7#9');
+});
+
+test('6 chords: every library token accepted (270), only FM7 respelled', () => {
+  const library = JSON.parse(read('data/library.json'));
+  const tokens = new Set();
+  for (const s of library.songs) {
+    for (const section of s.sections || []) {
+      for (const line of section.lines || []) {
+        for (const seg of line || []) for (const c of seg.chords || []) tokens.add(c);
+      }
+    }
+  }
+  assert.equal(tokens.size, 270);
+  for (const token of tokens) {
+    const normalized = music.normalizeChord(token);
+    assert.ok(normalized, `token rejected: ${token}`);
+    assert.equal(music.normalizeChord(normalized), normalized, `not idempotent: ${token}`);
+    if (token !== 'FM7') assert.equal(normalized, token, `token changed: ${token}`);
+  }
+  assert.equal(music.normalizeChord('FM7'), 'Fmaj7');
+});
+
+// ---------------------------------------------------------------------------
+// 7 + additional 2. Search ranking / multi-word
+// ---------------------------------------------------------------------------
+
+test('7 typo search: صالحح ranks صالح first; exact/partial/lyrics unchanged', () => {
+  const library = JSON.parse(read('data/library.json'));
+  const typo = search.searchSongs(library.songs, 'صالحح');
+  assert.equal(typo[0].song.title, 'صالح');
+  assert.equal(typo[0].rank, 4);
+  assert.ok(typo.slice(0, 5).every((r) => r.rank === 4));
+
+  const exact = search.searchSongs(library.songs, 'صالح');
+  assert.equal(exact[0].song.title, 'صالح');
+  assert.equal(exact[0].rank, 0);
+
+  const songs = [
+    song('1', 'صالح'),
+    song('2', 'الرب صالح'),
+    song('3', 'ترنيمة أخرى', {
+      sections: [{ label: '', lines: [[{ text: 'صالحح في الكلمات', chords: [] }]] }],
+    }),
+  ];
+  const results = search.searchSongs(songs, 'صالحح');
+  assert.deepEqual(results.map((r) => r.song.id), ['1', '2', '3'],
+    'fuzzy by distance+shorter title, lyrics last');
+  assert.equal(results[2].matchType, 'lyrics');
+});
+
+test('additional search: English + Arabic multi-word title and lyrics', () => {
+  const songs = [
+    song('en', 'Lord I Lift Your Name on High', { language: 'en' }),
+    song('split', 'English Chorus', {
+      language: 'en',
+      sections: [{ label: '', lines: [
+        [{ text: 'Lord', chords: [] }],
+        [{ text: 'I lift Your name', chords: [] }],
+      ] }],
+    }),
+    song('ar', 'الرب صالح'),
+    song('ar2', 'هللويا الرب صالح'),
+  ];
+  for (const q of ['Lord', 'Lord I Lift', 'lord i lift your', 'Lift Your', 'Lord Lift']) {
+    const results = search.searchSongs(songs, q);
+    assert.ok(results.length > 0, q);
+    assert.equal(results[0].song.id, 'en', q);
+  }
+  // Words split across lyric lines still match (the live failure mode).
+  const split = search.searchSongs(songs, 'Lord I Lift');
+  assert.ok(split.some((r) => r.song.id === 'split' && r.matchType === 'lyrics'));
+  // Arabic multi-word, in and out of order.
+  assert.equal(search.searchSongs(songs, 'الرب صالح')[0].song.id, 'ar');
+  assert.ok(search.searchSongs(songs, 'صالح الرب').some((r) => r.song.id === 'ar'));
+});
+
+// ---------------------------------------------------------------------------
+// 8. Note reachable from playlist list
+// ---------------------------------------------------------------------------
+
+test('8 note open button links to note page; tap-to-edit kept in app', () => {
+  const btn = editor.playlistNoteOpenButton({ id: 'local-9' }, 0);
+  assert.equal(btn.getAttribute('href'), '#/note?pl=local-9&i=0');
+  assert.match(btn.textContent, /Open/);
+  const app = read('js/app.js');
+  assert.match(app, /playlistNoteButton\(playlist, i, ctx\)/);
+  assert.match(app, /playlistNoteOpenButton\(playlist, i\)/);
+  // Note page has Full screen (stage) even for a note-only playlist.
+  assert.match(app, /function noteViewEl/);
+  assert.match(app, /openStage\(\{\s*\n?\s*note: item/);
+});
+
+// ---------------------------------------------------------------------------
+// 9. Editor guards
+// ---------------------------------------------------------------------------
+
+test('9 empty title blocked/reverted on Done (draftTitleIssue)', () => {
+  const session = editor.createDraftSession(song('a', 'صالح'));
+  assert.equal(editor.draftTitleIssue(session), null);
+  session.draft.title = '   ';
+  assert.deepEqual(editor.draftTitleIssue(session), { revertTitle: 'صالح' });
+  session.pendingDelete = true;
+  assert.equal(editor.draftTitleIssue(session), null, 'deleting needs no title');
+  const app = read('js/app.js');
+  assert.match(app, /draftTitleIssue\(editorDraftSession\(\)\)/);
+  assert.match(app, /Title can’t be empty/);
+});
+
+test('9 guards present: last section, empty +line, review auto-ready, delete word, beforeunload', () => {
+  const ed = read('js/editor.js');
+  assert.match(ed, /disabled: song\.sections\.length <= 1/);
+  assert.match(ed, /if \(song\.sections\.length <= 1\) return;/);
+  assert.equal((ed.match(/text !== null && text\.trim\(\)/g) || []).length, 2,
+    'both +line paths ignore empty text');
+  // Delete-reason (✕) auto-ready matches tick behaviour: two sites.
+  assert.equal((ed.match(/no reasons left -> ready|Same as ticking/g) || []).length >= 1, true);
+  assert.match(ed, /Delete word \+ chords/);
+  assert.match(ed, /deleting the word deletes them too/);
+  const app = read('js/app.js');
+  assert.match(app, /addEventListener\('beforeunload'/);
+  assert.match(app, /hasUnsavedEditorChanges\(\)/);
+});
+
+// ---------------------------------------------------------------------------
+// 10. Inside-playlist search hint + key chip
+// ---------------------------------------------------------------------------
+
+test('10 picker: capped hint, normalised key chip hidden when empty', () => {
+  const ed = read('js/editor.js');
+  assert.match(ed, /Showing first \$\{results\.length\} — type to search/);
+  assert.match(ed, /Showing first \$\{results\.length\} of \$\{all\.length\}/);
+  assert.match(ed, /!parseKey\(song\.originalKey \|\| ''\)/);
+  assert.match(ed, /normalizeKey\(song\.originalKey\)/);
+});
+
+// ---------------------------------------------------------------------------
+// 11 + additional 1/3/4/5. SW, prefs, README, search clear, aria, layout
+// ---------------------------------------------------------------------------
+
+test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
+  const sw = read('sw.js');
+  assert.match(sw, /CACHE_VERSION = 'v34'/);
+  assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
+  assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
+  assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
+  assert.match(sw, /SKIP_WAITING/);
+  const app = read('js/app.js');
+  assert.match(app, /updateViaCache: 'none'/);
+  assert.match(app, /visibilitychange/);
+  assert.match(app, /reg\.update\(\)/);
+  assert.match(app, /controllerchange/);
+  assert.match(app, /tarneema\.swReloadAt/, 'reload loop guard');
+  assert.match(app, /hasUnsavedEditorChanges\(\)/, 'no reload over dirty draft');
+});
+
+test('11 prefs clamped on load/save', async () => {
+  const store = await freshStore();
+  const prefs = store.normalizePrefs({
+    theme: 'neon', lyricSize: 9999, chordSize: -5, stageZoom: 'abc',
+    chordColor: 'red;evil', wakeLock: 'yes', showChords: false,
+  });
+  assert.deepEqual(prefs, {
+    theme: 'dark', lyricSize: 34, chordSize: 11, stageZoom: 100,
+    chordColor: '', wakeLock: false, showChords: false,
+  });
+  assert.equal(store.normalizePrefs({ stageZoom: 9999 }).stageZoom, 250);
+  assert.equal(store.normalizePrefs({ chordColor: '#F5B041' }).chordColor, '#F5B041');
+  assert.equal(store.normalizePrefs(null).showChords, true);
+});
+
+test('11 README: playlists device-only, not shared/synced', () => {
+  const readme = read('README.md');
+  assert.match(readme, /Playlists \(this device only\)/);
+  assert.match(readme, /not shared or synced/);
+  assert.doesNotMatch(readme, /playlists are shared\/public/);
+  assert.doesNotMatch(readme, /playlist created on your phone appears/);
+});
+
+test('additional: search clear button + placeholder', () => {
+  const app = read('js/app.js');
+  assert.match(app, /placeholder: 'Search title or lyrics…'/);
+  assert.match(app, /search-clear-btn/);
+  assert.match(app, /'aria-label': 'Clear search'/);
+  assert.match(app, /clearSearchBtn\.hidden = !searchInput\.value/);
+  const css = read('css/app.css');
+  assert.match(css, /\.search-clear-btn\[hidden\] \{ display: none; \}/);
+  assert.match(css, /-webkit-search-cancel-button/);
+});
+
+test('additional aria: semitone grammar, spoken keys, card title', () => {
+  assert.equal(music.spokenKey('F#m'), 'F sharp minor');
+  assert.equal(music.spokenKey('Bb'), 'B flat major');
+  assert.equal(music.spokenKey('Am'), 'A minor');
+  assert.equal(music.spokenKey('C'), 'C major');
+  const app = read('js/app.js');
+  assert.match(app, /'aria-label': spokenKey\(k\)/);
+  assert.equal((app.match(/Open song: \$\{song\.title/g) || []).length, 2,
+    'library + playlist card links include the title');
+  // Playlist pill: +1 semitone (singular), tap-reset Original kept.
+  const playlist = { id: 'local-1', name: 'P', items: [{ songId: 's', transpose: 1 }] };
+  let persisted = 0;
+  const ctx = { persistLocalPlaylists: () => { persisted += 1; }, rerender() {}, localPlaylists: [playlist] };
+  const pill = editor.playlistKeyPill(playlist, 0, song('s', 'T', { originalKey: 'F#m' }), ctx);
+  const valueBtn = pill.querySelectorAll('button')[1];
+  assert.match(valueBtn.getAttribute('aria-label'), /\+1 semitone\./);
+  assert.match(valueBtn.getAttribute('aria-label'), /F sharp minor|G minor/);
+  valueBtn.click(); // tap key resets to Original
+  assert.equal(playlist.items[0].transpose, 0);
+  assert.equal(persisted, 1);
+  // Save-key offer behaviour kept in app.
+  assert.match(app, /Save key \$\{currentKeyOf\(song, songView\.transpose\)\} to my playlist/);
+});
+
+test('additional layout: Save key own row, Prev/Next cannot oval', () => {
+  const css = read('css/app.css');
+  assert.match(css, /\.playlist-save-key \{[^}]*flex: 1 1 100%/);
+  assert.match(css, /\.playlist-nav-btn \{[^}]*min-width: 0/);
+  assert.match(css, /\.playlist-position \{[^}]*text-overflow: ellipsis/);
+  const app = read('js/app.js');
+  assert.match(app, /class: 'btn btn-small playlist-save-key'/);
+});
+
+test('markDirty paths: only Done/commit and explicit save flows', () => {
+  const ed = read('js/editor.js');
+  // Editor never calls markDirty (draft-only); add-song included.
+  assert.doesNotMatch(ed, /ctx\.markDirty\(\)/);
+  assert.doesNotMatch(ed, /library\.songs\.push/);
+  const app = read('js/app.js');
+  // Done editing is the song-edit save point.
+  assert.match(app, /const \{ changed, pendingDelete, isNew, song \} = commitEditorDraft\(\)/);
+});

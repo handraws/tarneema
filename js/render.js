@@ -3,7 +3,14 @@
 // [chord row / word], so chords stay glued to their word when lines wrap.
 
 import { h } from './ui.js';
-import { transposeChord, transposeKey, isFlatKey } from './music.js';
+import {
+  transposeChord,
+  transposeKey,
+  isFlatKey,
+  normalizeTranspose,
+  stepTranspose,
+  spokenKey,
+} from './music.js';
 
 const ARABIC_RE = /[\u0600-\u06FF]/;
 
@@ -16,12 +23,12 @@ export function songDirection(song) {
 }
 
 export function currentKeyOf(song, transpose) {
-  return transposeKey(song.originalKey || 'C', transpose || 0);
+  return transposeKey(song.originalKey || 'C', normalizeTranspose(transpose));
 }
 
 /** Pill sub-label: 'Original' at 0, '+1 · Reset' / '-2 · Reset' otherwise. */
 export function transposeLabel(transpose) {
-  const t = transpose || 0;
+  const t = normalizeTranspose(transpose);
   if (!t) return 'Original';
   return `${t > 0 ? '+' : ''}${t} · Reset`;
 }
@@ -48,8 +55,13 @@ export function splitLineWords(line) {
   return (line || []).flatMap((segment) => splitSegmentWords(segment));
 }
 
-/** The − Key + pill. Tapping the key resets transposition to the original. */
-export function transposePill(song, transpose, { onChange, compact = false } = {}) {
+/**
+ * The − Key + pill. Tapping the key resets transposition to the original.
+ * Stepping wraps within -6..+6 (same as the playlist key pill), so the
+ * offset can never run away to +13, -27, …
+ */
+export function transposePill(song, rawTranspose, { onChange, compact = false } = {}) {
+  const transpose = normalizeTranspose(rawTranspose);
   const key = currentKeyOf(song, transpose);
   return h(
     'div',
@@ -60,7 +72,7 @@ export function transposePill(song, transpose, { onChange, compact = false } = {
         type: 'button',
         class: 'pill-btn',
         'aria-label': 'Transpose down a semitone',
-        onclick: () => onChange && onChange(transpose - 1),
+        onclick: () => onChange && onChange(stepTranspose(transpose, -1)),
       },
       '−',
     ),
@@ -70,7 +82,7 @@ export function transposePill(song, transpose, { onChange, compact = false } = {
         type: 'button',
         class: 'pill-key',
         title: transpose ? 'Tap to reset to the original key' : 'Original key',
-        'aria-label': `Key ${key}${transpose ? '. Tap to reset.' : ''}`,
+        'aria-label': `Key ${spokenKey(key)}${transpose ? `, ${transpose > 0 ? '+' : ''}${transpose} semitone${Math.abs(transpose) === 1 ? '' : 's'}. Tap to reset.` : ', original key'}`,
         onclick: () => onChange && onChange(0),
       },
       h('span', { class: 'pill-key-name' }, key),
@@ -82,7 +94,7 @@ export function transposePill(song, transpose, { onChange, compact = false } = {
         type: 'button',
         class: 'pill-btn',
         'aria-label': 'Transpose up a semitone',
-        onclick: () => onChange && onChange(transpose + 1),
+        onclick: () => onChange && onChange(stepTranspose(transpose, 1)),
       },
       '+',
     ),
@@ -256,7 +268,7 @@ function groupColumnUnits(units) {
  * with dir=ltr the first column is on the left.
  */
 export function renderSections(song, opts = {}) {
-  const transpose = opts.transpose || 0;
+  const transpose = normalizeTranspose(opts.transpose);
   const preferFlats = isFlatKey(currentKeyOf(song, transpose));
   const twoColumn = opts.columns === 2 && !opts.editing;
   const dir = songDirection(song);

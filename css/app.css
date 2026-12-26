@@ -1135,3 +1135,52 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
   font-size: clamp(1.6rem, calc(var(--lyric-size) * 1.6), 3rem);
   line-height: 1.5; font-weight: 600;
 }
+
+/* ---------- QA fixes: search clear, playlist nav, note open ---------- */
+/* Search box with a clear (✕) button shown only while text is present.
+   The native WebKit search cancel button is hidden so there is exactly
+   one clear control. */
+.search-wrap { position: relative; }
+.search-wrap .search-input { padding-inline-end: 2.9rem; }
+.search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.search-clear-btn {
+  position: absolute; inset-inline-end: 0.45rem; top: 50%;
+  transform: translateY(-50%);
+  width: 38px; height: 38px; min-width: 38px; min-height: 38px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: none; border-radius: 999px; cursor: pointer;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--text); font: inherit; font-weight: 700; line-height: 1;
+  -webkit-tap-highlight-color: transparent;
+}
+.search-clear-btn[hidden] { display: none; }
+.search-clear-btn:hover, .search-clear-btn:active {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+/* Prev/Next strip: Prev, position and Next stay on one row and can
+   shrink/truncate; the "Save key…" button takes its own full row
+   underneath instead of squeezing Next into a tall oval. */
+.playlist-nav { flex-wrap: wrap; }
+.playlist-nav-btn {
+  flex: 0 1 auto; min-width: 0; max-width: 38%;
+  white-space: nowrap;
+}
+.playlist-nav-btn > span:first-child { white-space: nowrap; }
+.playlist-nav-label { min-width: 0; }
+.playlist-position {
+  flex: 1 1 0; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.playlist-save-key {
+  flex: 1 1 100%; order: 4;
+  white-space: nowrap; text-align: center;
+}
+
+/* Note row Open/preview button (tap note text to edit, Open to view). */
+.playlist-note-open-btn {
+  flex: none; min-height: 44px;
+  display: inline-flex; align-items: center;
+  text-decoration: none; white-space: nowrap;
+}
+.picker-cap-hint { padding: 0.35rem 0.2rem 0; }

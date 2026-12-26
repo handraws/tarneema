@@ -6,6 +6,7 @@
 
 import { h } from './ui.js';
 import { renderSections, transposePill, songDirection } from './render.js';
+import { normalizeTranspose } from './music.js';
 
 const MIN_ZOOM = 15;
 const MAX_ZOOM = 250;
@@ -79,7 +80,7 @@ export function fitZoomSearch(measure, min = MIN_ZOOM, max = MAX_ZOOM) {
 export function openStage(opts) {
   const { song, note, prefs, onPrefsChange, onTranspose, playlist } = opts;
   const isNote = !!note;
-  let transpose = opts.transpose || 0;
+  let transpose = normalizeTranspose(opts.transpose);
   let zoom = clampZoom(prefs.stageZoom || 100);
   let barsHidden = false;
   let lastFit = null; // { key, zoom, mode } — repeated Fit taps are a no-op
@@ -187,9 +188,9 @@ export function openStage(opts) {
             transposePill(song, transpose, {
               compact: true,
               onChange: (t) => {
-                transpose = t;
+                transpose = normalizeTranspose(t);
                 renderContent();
-                if (onTranspose) onTranspose(t);
+                if (onTranspose) onTranspose(transpose);
               },
             }),
           ]
