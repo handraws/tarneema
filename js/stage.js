@@ -71,12 +71,14 @@ export function fitZoomSearch(measure, min = MIN_ZOOM, max = MAX_ZOOM) {
 }
 
 /**
- * openStage({ song, transpose, prefs, onPrefsChange, onTranspose,
- *             playlist: { label, index, total, onPrev, onNext } | null })
+ * openStage({ song | note, transpose, prefs, onPrefsChange, onTranspose,
+ *             playlist: { hasPrev, hasNext, onPrev, onNext } | null })
+ * A playlist note opens as a text-only stage (no transpose/Fit/zoom).
  * Returns a close() function. Only one stage overlay at a time.
  */
 export function openStage(opts) {
-  const { song, prefs, onPrefsChange, onTranspose, playlist } = opts;
+  const { song, note, prefs, onPrefsChange, onTranspose, playlist } = opts;
+  const isNote = !!note;
   let transpose = opts.transpose || 0;
   let zoom = clampZoom(prefs.stageZoom || 100);
   let barsHidden = false;
@@ -91,7 +93,8 @@ export function openStage(opts) {
 
   const content = h('div', { class: 'stage-content' });
   const scroll = h('div', { class: 'stage-scroll' }, content);
-  const titleEl = h('div', { class: 'stage-title', dir: songDirection(song) }, song.title || '');
+  const titleEl = h('div', { class: 'stage-title', dir: isNote ? 'auto' : songDirection(song) },
+    isNote ? 'Note' : song.title || '');
   const zoomLabel = h('span', { class: 'stage-zoom-label', 'aria-live': 'off' }, `${zoom}%`);
   const slider = h('input', {
     type: 'range',
@@ -125,17 +128,21 @@ export function openStage(opts) {
           {
             type: 'button',
             class: 'stage-btn',
-            disabled: playlist.index <= 0,
+            disabled: playlist.hasPrev === false,
             onclick: () => playlist.onPrev && playlist.onPrev(),
           },
           '‹ Prev',
         )
       : null,
-    h('button', { type: 'button', class: 'stage-btn', 'aria-label': 'Zoom out', onclick: () => setZoom(zoom - 10) }, '−'),
-    slider,
-    h('button', { type: 'button', class: 'stage-btn', 'aria-label': 'Zoom in', onclick: () => setZoom(zoom + 10) }, '+'),
-    zoomLabel,
-    h('button', { type: 'button', class: 'stage-btn', onclick: fitWholeSong }, 'Fit'),
+    ...(isNote
+      ? [h('span', { class: 'stage-note-spacer' })]
+      : [
+          h('button', { type: 'button', class: 'stage-btn', 'aria-label': 'Zoom out', onclick: () => setZoom(zoom - 10) }, '−'),
+          slider,
+          h('button', { type: 'button', class: 'stage-btn', 'aria-label': 'Zoom in', onclick: () => setZoom(zoom + 10) }, '+'),
+          zoomLabel,
+          h('button', { type: 'button', class: 'stage-btn', onclick: fitWholeSong }, 'Fit'),
+        ]),
     wakeBtn,
     playlist
       ? h(
@@ -143,18 +150,27 @@ export function openStage(opts) {
           {
             type: 'button',
             class: 'stage-btn',
-            disabled: playlist.index >= playlist.total - 1,
+            disabled: playlist.hasNext === false,
             onclick: () => playlist.onNext && playlist.onNext(),
           },
           'Next ›',
         )
       : null,
   );
-  const overlay = h('div', { class: 'stage-overlay', role: 'dialog', 'aria-label': `Full screen: ${song.title || ''}` }, topBar, scroll, bottomBar);
+  const overlay = h('div', { class: 'stage-overlay', role: 'dialog', 'aria-label': isNote ? 'Full screen: Note' : `Full screen: ${song.title || ''}` }, topBar, scroll, bottomBar);
   root.append(overlay);
   document.body.classList.add('stage-open');
 
   function renderContent() {
+    if (isNote) {
+      content.classList.remove('stage-two-column');
+      content.replaceChildren(
+        h('div', { class: 'stage-note-text', dir: 'auto' }, note.text || ''),
+      );
+      pillSlot.replaceChildren();
+      applyZoom();
+      return;
+    }
     const chordsOn = prefs.showChords !== false;
     content.classList.toggle('stage-two-column', layoutMode === 'two');
     content.replaceChildren(
@@ -184,13 +200,15 @@ export function openStage(opts) {
 
   function applyZoom() {
     // Scale type via CSS variables; layout reflows so chords stay attached.
-    content.style.setProperty('--lyric-size', `${(prefs.lyricSize * zoom) / 100}px`);
+    // Notes ignore the song zoom (a Fit-shrunk zoom must not shrink a note).
+    content.style.setProperty('--lyric-size', `${isNote ? prefs.lyricSize : (prefs.lyricSize * zoom) / 100}px`);
     content.style.setProperty('--chord-size', `${(prefs.chordSize * zoom) / 100}px`);
     zoomLabel.textContent = `${zoom}%`;
     slider.value = zoom;
   }
 
   function setZoom(z, { persist = true } = {}) {
+    if (isNote) return;
     // Manual zoom never flips the layout back and forth.
     fitActive = false;
     zoom = clampZoom(z);
@@ -253,6 +271,7 @@ export function openStage(opts) {
   }
 
   function fitWholeSong({ force = false } = {}) {
+    if (isNote) return;
     // Fit the ENTIRE song on one screen, stably, in one column unless
     // the song is too large to read that way (see decideLayout).
     // Stability: scrollbar-gutter:stable keeps width constant, the
@@ -286,7 +305,7 @@ export function openStage(opts) {
   // (keeping the user's zoom unless Fit was the last action, in which
   // case re-fit). Manual zoom alone never flips the layout.
   function refreshLayoutForViewport() {
-    if (closed) return;
+    if (closed || isNote) return;
     if (fitActive) {
       fitWholeSong({ force: true });
       return;

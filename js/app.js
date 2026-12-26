@@ -2,6 +2,7 @@
 // Routing is hash-based so it works on GitHub Pages with no rewrites:
 //   #/                      library
 //   #/song/:id?t=2&pl=:pid&i=0
+//   #/note?pl=:pid&i=1     (a playlist note, as a stop between songs)
 //   #/playlists
 //   #/playlist/:id          (local-… My playlist on this device only)
 
@@ -30,7 +31,7 @@ import {
   isPlaylistNote,
   playlistSongCount,
   playlistSongNumber,
-  adjacentPlaylistSongIndex,
+  adjacentPlaylistItemIndex,
 } from './store.js';
 import { configReady, validatePat, saveLibraryToGitHub } from './github.js';
 import {
@@ -142,6 +143,61 @@ function findPlaylist(id) {
   const local = localPlaylistById(id);
   return local ? { playlist: local, scope: 'local' } : null;
 }
+/** Label for a playlist stop: a note reads "Note", a song its title. */
+function playlistItemLabel(item) {
+  if (!item) return '';
+  if (isPlaylistNote(item)) return 'Note';
+  const song = songById(item.songId);
+  return song ? song.title || '(untitled)' : '(song no longer in library)';
+}
+
+function playlistItemHash(playlist, index) {
+  const item = playlist.items[index];
+  return isPlaylistNote(item)
+    ? `#/note?pl=${encodeURIComponent(playlist.id)}&i=${index}`
+    : `#/song/${encodeURIComponent(item.songId)}?pl=${encodeURIComponent(playlist.id)}&i=${index}`;
+}
+
+/** Move to a playlist stop (song or note), optionally staying in Full screen. */
+function goToPlaylistItem(playlist, targetIndex, { stage = false } = {}) {
+  if (!playlist || targetIndex < 0 || targetIndex >= playlist.items.length) return;
+  if (closeStage) {
+    closeStage();
+    closeStage = null;
+  }
+  stageReopen = stage;
+  location.hash = playlistItemHash(playlist, targetIndex);
+}
+
+/** Prev/Next strip shared by the song page and the note page. Buttons
+ *  name where they land (next/prev song title, or "Note"). */
+function playlistNavBar(playlist, index, positionText) {
+  const prevIndex = adjacentPlaylistItemIndex(playlist.items, index, -1);
+  const nextIndex = adjacentPlaylistItemIndex(playlist.items, index, 1);
+  const navBtn = (target, main, cls) =>
+    h(
+      'button',
+      {
+        type: 'button',
+        class: `btn playlist-nav-btn ${cls}`,
+        disabled: target < 0,
+        onclick: () => goToPlaylistItem(playlist, target),
+      },
+      h('span', {}, main),
+      target >= 0
+        ? h('span', { class: 'playlist-nav-label', dir: 'auto' },
+            playlistItemLabel(playlist.items[target]))
+        : null,
+    );
+  return h(
+    'div',
+    { class: 'playlist-nav' },
+    navBtn(prevIndex, '‹ Prev', 'playlist-nav-prev'),
+    h('span', { class: 'playlist-position', dir: 'auto' }, positionText),
+    navBtn(nextIndex, 'Next ›', 'playlist-nav-next'),
+  );
+}
+
 async function persistLocalPlaylists() {
   const ok = await saveLocalPlaylists(localPlaylists);
   if (!ok) {
@@ -582,7 +638,7 @@ function currentSongId() {
 function renderHeader() {
   const header = document.getElementById('app-header');
   const { parts } = currentRoute();
-  const section = parts[0] === 'playlists' || parts[0] === 'playlist' ? 'playlists' : 'library';
+  const section = ['playlists', 'playlist', 'note'].includes(parts[0]) ? 'playlists' : 'library';
   const admin = isAdmin();
   const closeSidebar = () => {
     if (!sidebarOpen) return;
@@ -1170,22 +1226,10 @@ function songViewEl(id, params) {
   const editing = isAdmin() && editingSongId === id;
   const dir = songDirection(song);
 
-  const prevIndex = playlist ? adjacentPlaylistSongIndex(playlist.items, index, -1) : -1;
-  const nextIndex = playlist ? adjacentPlaylistSongIndex(playlist.items, index, 1) : -1;
+  const prevIndex = playlist ? adjacentPlaylistItemIndex(playlist.items, index, -1) : -1;
+  const nextIndex = playlist ? adjacentPlaylistItemIndex(playlist.items, index, 1) : -1;
   const songNumber = playlist ? playlistSongNumber(playlist.items, index) : 0;
   const totalSongs = playlist ? playlistSongCount(playlist.items) : 0;
-  const goToPlaylistItem = (targetIndex, { stage = false } = {}) => {
-    if (!playlist || targetIndex < 0 || targetIndex >= playlist.items.length) return;
-    const next = playlist.items[targetIndex];
-    if (!next || isPlaylistNote(next)) return; // notes are never opened
-    if (closeStage) {
-      closeStage();
-      closeStage = null;
-    }
-    stageReopen = stage;
-    location.hash =
-      `#/song/${encodeURIComponent(next.songId)}?pl=${encodeURIComponent(playlist.id)}&i=${targetIndex}`;
-  };
 
   const songContainer = h('div', { class: 'song-container' });
   applyViewPrefs(songContainer);
@@ -1202,10 +1246,10 @@ function songViewEl(id, params) {
       },
       playlist: playlist
         ? {
-            index: songNumber - 1,
-            total: totalSongs,
-            onPrev: () => goToPlaylistItem(prevIndex, { stage: true }),
-            onNext: () => goToPlaylistItem(nextIndex, { stage: true }),
+            hasPrev: prevIndex >= 0,
+            hasNext: nextIndex >= 0,
+            onPrev: () => goToPlaylistItem(playlist, prevIndex, { stage: true }),
+            onNext: () => goToPlaylistItem(playlist, nextIndex, { stage: true }),
           }
         : null,
     });
@@ -1328,34 +1372,10 @@ function songViewEl(id, params) {
     );
   }
 
-  // Playlist Prev/Next.
+  // Playlist Prev/Next (notes are stops too).
   if (playlist && !editing) {
-    const bar = h(
-      'div',
-      { class: 'playlist-nav' },
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'btn',
-          disabled: prevIndex < 0,
-          onclick: () => goToPlaylistItem(prevIndex),
-        },
-        '‹ Prev',
-      ),
-      h('span', { class: 'playlist-position', dir: 'auto' },
-        `${playlist.name} · ${songNumber} of ${totalSongs}`),
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'btn',
-          disabled: nextIndex < 0,
-          onclick: () => goToPlaylistItem(nextIndex),
-        },
-        'Next ›',
-      ),
-    );
+    const bar = playlistNavBar(playlist, index,
+      `${playlist.name} · ${songNumber} of ${totalSongs}`);
     // Playing-key save: playlists are this-device only, so anyone can
     // save the playing key locally; it never syncs anywhere.
     if (showChords() && item && songView.transpose !== (item.transpose || 0)) {
@@ -1390,6 +1410,65 @@ function songViewEl(id, params) {
   if (stageReopen && !editing) {
     stageReopen = false;
     // Open after this view is in the DOM.
+    requestAnimationFrame(openStageHere);
+  }
+  return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Playlist note view (a stop between songs)
+// ---------------------------------------------------------------------------
+
+function noteViewEl(params) {
+  const wrap = h('div', { class: 'view note-view' });
+  const found = params.get('pl') ? findPlaylist(params.get('pl')) : null;
+  const playlist = found ? found.playlist : null;
+  const index = playlist ? Number(params.get('i') || 0) : -1;
+  const item = playlist ? playlist.items[index] : null;
+  if (!playlist || !isPlaylistNote(item)) {
+    stageReopen = false;
+    wrap.append(
+      h('p', { class: 'empty-note' }, 'Note not found.'),
+      h('a', { class: 'btn', href: playlist ? `#/playlist/${encodeURIComponent(playlist.id)}` : '#/playlists' },
+        playlist ? 'Back to playlist' : 'Back to playlists'),
+    );
+    return wrap;
+  }
+  const prevIndex = adjacentPlaylistItemIndex(playlist.items, index, -1);
+  const nextIndex = adjacentPlaylistItemIndex(playlist.items, index, 1);
+  const openStageHere = () => {
+    closeStage = openStage({
+      note: item,
+      prefs,
+      onPrefsChange: (partial) => updatePrefs(partial),
+      playlist: {
+        hasPrev: prevIndex >= 0,
+        hasNext: nextIndex >= 0,
+        onPrev: () => goToPlaylistItem(playlist, prevIndex, { stage: true }),
+        onNext: () => goToPlaylistItem(playlist, nextIndex, { stage: true }),
+      },
+    });
+  };
+  wrap.append(
+    h('div', { class: 'song-topbar' },
+      h('a', {
+        class: 'btn btn-small btn-ghost back-link',
+        href: `#/playlist/${encodeURIComponent(playlist.id)}`,
+      }, `‹ ${playlist.name}`)),
+    h('div', { class: 'song-controls' },
+      h('button', {
+        type: 'button',
+        class: 'btn btn-stage song-icon-btn',
+        'aria-label': 'Full screen',
+        title: 'Full screen',
+        onclick: openStageHere,
+      }, fullScreenIcon())),
+    playlistNavBar(playlist, index, `${playlist.name} · Note`),
+    h('div', { class: 'playlist-note-page' },
+      h('div', { class: 'playlist-note-page-text', dir: 'auto' }, item.text || '')),
+  );
+  if (stageReopen) {
+    stageReopen = false;
     requestAnimationFrame(openStageHere);
   }
   return wrap;
@@ -1536,7 +1615,7 @@ function render() {
   // back/forward cycles restore each time; sidebar/logo/search/filter
   // clear it (see clearListScroll call sites).
   let restoreY = null;
-  if (routeChanged && lastRouteKey.startsWith('song/')) {
+  if (routeChanged && (lastRouteKey.startsWith('song/') || lastRouteKey === 'note')) {
     const listKey =
       parts[0] === 'playlist' && parts[1]
         ? `playlist:${parts[1]}`
@@ -1555,6 +1634,7 @@ function render() {
   const main = document.getElementById('app');
   let view;
   if (parts[0] === 'song' && parts[1]) view = songViewEl(parts[1], params);
+  else if (parts[0] === 'note') view = noteViewEl(params);
   else if (parts[0] === 'playlists') view = playlistsView();
   else if (parts[0] === 'playlist' && parts[1]) view = playlistView(parts[1]);
   else view = libraryView();

@@ -148,6 +148,14 @@ export function playlistSongNumber(items, index) {
   return n;
 }
 
+/** Index of the next/previous playlist stop from `from`: notes are stops
+ *  too, so this is simply the neighbouring item. -1 at the true ends. */
+export function adjacentPlaylistItemIndex(items, from, direction) {
+  const list = Array.isArray(items) ? items : [];
+  const i = from + direction;
+  return i >= 0 && i < list.length ? i : -1;
+}
+
 /** Index of the next/previous song item from `from`, skipping notes. -1 if none. */
 export function adjacentPlaylistSongIndex(items, from, direction) {
   const list = Array.isArray(items) ? items : [];
