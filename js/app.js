@@ -558,7 +558,8 @@ function renderHeader() {
       ),
       h(
         'a',
-        { class: 'brand', href: '#/', onclick: () => closeSidebar() },
+        { class: 'brand', href: '#/', onclick: () => closeSidebar(), 'aria-label': 'Tarneema home' },
+        h('img', { class: 'brand-logo', src: 'icons/icon.svg', alt: '', 'aria-hidden': 'true', width: '38', height: '38' }),
         h('span', { class: 'brand-ar', lang: 'ar' }, 'ترنيمة'),
         h('span', { class: 'brand-en' }, 'Tarneema'),
       ),
@@ -605,6 +606,7 @@ function renderHeader() {
               h(
                 'span',
                 { class: 'brand' },
+                h('img', { class: 'brand-logo brand-logo-large', src: 'icons/icon.svg', alt: '', 'aria-hidden': 'true', width: '46', height: '46' }),
                 h('span', { class: 'brand-ar', lang: 'ar' }, 'ترنيمة'),
                 h('span', { class: 'brand-en' }, 'Tarneema'),
               ),
