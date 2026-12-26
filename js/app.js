@@ -715,7 +715,7 @@ function renderHeader() {
       admin && dirty && !localPreview()
         ? h(
             'button',
-            { type: 'button', class: 'btn btn-small btn-primary', disabled: saving, onclick: () => saveChanges() },
+            { type: 'button', class: 'btn btn-small btn-primary', disabled: saving, onclick: () => { resetEditorSelection(); render(); saveChanges(); } },
             saving ? 'Saving…' : 'Save',
           )
         : null,

@@ -18,6 +18,29 @@ import { searchSongs } from './search.js';
 import { isPlaylistNote, playlistSongCount } from './store.js';
 
 export const SECTION_PRESETS = ['مقطع 1', 'مقطع 2', 'مقطع 3', 'مقطع 4', 'قرار', 'جسر', 'مقدمة', 'خاتمة'];
+export const SECTION_PRESETS_EN = ['Verse 1', 'Verse 2', 'Verse 3', 'Verse 4', 'Chorus', 'Bridge', 'Intro', 'Outro'];
+
+/** Preset labels in the song's language. Pure so it can be unit-tested. */
+export function sectionPresetsFor(language) {
+  return String(language || '').toLowerCase().startsWith('en') ? SECTION_PRESETS_EN : SECTION_PRESETS;
+}
+
+/**
+ * Split a section at `lineIndex`: lines before it keep the existing
+ * section/label, that line onward move into a new section inserted
+ * immediately after. Line/segment/chord objects are moved as-is, so
+ * chords and anchoring are preserved exactly. Returns the new section,
+ * or null when there is nothing to split (first line / out of range).
+ * Pure (no DOM) so it can be unit-tested.
+ */
+export function splitSectionAtLine(song, sectionIndex, lineIndex, label = '') {
+  const section = song?.sections?.[sectionIndex];
+  if (!section || !Array.isArray(section.lines)) return null;
+  if (!Number.isInteger(lineIndex) || lineIndex <= 0 || lineIndex >= section.lines.length) return null;
+  const created = { label, lines: section.lines.splice(lineIndex) };
+  song.sections.splice(sectionIndex + 1, 0, created);
+  return created;
+}
 
 // Currently selected chord { s, l, seg, c } — tap a chord, then tap a word.
 let selected = null;
@@ -91,12 +114,12 @@ async function chordDialog(title, initial = '') {
  * قرار, جسر, مقدمة, خاتمة), no label, or custom text. Resolves to the new
  * label string, or null if cancelled. Does not add a line/section.
  */
-export async function sectionLabelDialog(currentLabel) {
+export async function sectionLabelDialog(currentLabel, language) {
   const custom = textInput({ value: currentLabel || '', placeholder: 'Custom label' });
   const body = h('div', { class: 'section-label-picker' });
   let closeModal = () => {};
   const presetRow = h('div', { class: 'preset-row section-label-presets' });
-  for (const preset of SECTION_PRESETS) {
+  for (const preset of sectionPresetsFor(language)) {
     presetRow.append(
       h('button', {
         type: 'button',
@@ -130,7 +153,7 @@ export async function sectionLabelDialog(currentLabel) {
 
 export function renderSongEditor(song, ctx) {
   ensureSongShape(song);
-  const wrap = h('div', { class: 'editor' });
+  const wrap = h('div', { class: selected ? 'editor editor-has-selected-chord' : 'editor' });
   const changed = () => {
     ctx.markDirty();
     ctx.rerender();
@@ -149,10 +172,9 @@ export function renderSongEditor(song, ctx) {
       h('span', { class: 'editor-toolbar-spacer' }),
       h(
         'button',
-        { type: 'button', class: 'btn btn-primary', disabled: !ctx.dirty, onclick: () => ctx.save() },
+        { type: 'button', class: 'btn btn-primary', disabled: !ctx.dirty, onclick: () => { selected = null; ctx.rerender(); ctx.save(); } },
         ctx.dirty ? 'Save changes' : 'Saved',
       ),
-      h('button', { type: 'button', class: 'btn', onclick: () => ctx.setEditing(false) }, 'Done'),
     ),
   );
   if (ctx.localPreview) {
@@ -343,14 +365,19 @@ export function renderSongEditor(song, ctx) {
     wrap.append(
       h(
         'div',
-        { class: 'selected-chord-bar' },
-        h('span', {}, 'Selected ', h('strong', { dir: 'ltr' }, chord), ' — tap a word to move it'),
-        h('span', { class: 'editor-toolbar-spacer' }),
+        { class: 'selected-chord-bar', role: 'toolbar', 'aria-label': `Selected chord ${chord}` },
+        h(
+          'span',
+          { class: 'selected-chord-label' },
+          'Selected ',
+          h('strong', { dir: 'ltr' }, chord),
+          h('span', { class: 'selected-chord-hint' }, ' — tap a word to move it'),
+        ),
         h(
           'button',
           {
             type: 'button',
-            class: 'btn btn-small',
+            class: 'btn btn-small selected-chord-btn',
             onclick: async () => {
               const next = await chordDialog('Edit chord', chord);
               if (next) {
@@ -365,7 +392,7 @@ export function renderSongEditor(song, ctx) {
           'button',
           {
             type: 'button',
-            class: 'btn btn-small btn-danger',
+            class: 'btn btn-small btn-danger selected-chord-btn',
             onclick: () => {
               segAt(selected.s, selected.l, selected.seg).chords.splice(selected.c, 1);
               selected = null;
@@ -378,7 +405,7 @@ export function renderSongEditor(song, ctx) {
           'button',
           {
             type: 'button',
-            class: 'btn btn-small btn-ghost',
+            class: 'btn btn-small btn-ghost selected-chord-btn',
             onclick: () => {
               selected = null;
               ctx.rerender();
@@ -491,7 +518,7 @@ export function renderSongEditor(song, ctx) {
             title: 'Change this section’s label',
             'aria-label': `Change section label (currently ${section.label || 'no label'})`,
             onclick: async () => {
-              const next = await sectionLabelDialog(section.label || '');
+              const next = await sectionLabelDialog(section.label || '', song.language);
               if (next !== null && next !== (section.label || '')) {
                 section.label = next;
                 selected = null;
@@ -575,6 +602,49 @@ export function renderSongEditor(song, ctx) {
         h(
           'div',
           { class: 'editor-line-controls', dir: 'ltr' },
+          l > 0
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn btn-small btn-ghost split-line-btn',
+                  title: 'Start a new section at this line',
+                  'aria-label': 'Split section here: start a new section at this line',
+                  onclick: async () => {
+                    const y = window.scrollY;
+                    const created = splitSectionAtLine(song, s, l);
+                    if (!created) return;
+                    selected = null;
+                    ctx.markDirty();
+                    ctx.rerender();
+                    // Keep the scroll position; nudge only if the new
+                    // section header landed off-screen.
+                    const revealNewSection = () => {
+                      window.scrollTo(0, y);
+                      const el = document.querySelectorAll('.editor-section')[s + 1];
+                      if (!el) return;
+                      const top = el.getBoundingClientRect().top;
+                      if (top < 72) window.scrollBy(0, top - 72);
+                      else if (top > window.innerHeight - 140) {
+                        window.scrollBy(0, top - (window.innerHeight - 180));
+                      }
+                    };
+                    revealNewSection();
+                    const label = await sectionLabelDialog('', song.language);
+                    // Cancel/close leaves the split in place with no
+                    // label (editable later via its Label button);
+                    // 'No label' in the picker does the same on purpose.
+                    if (label !== null) {
+                      created.label = label;
+                      ctx.markDirty();
+                      ctx.rerender();
+                    }
+                    revealNewSection();
+                  },
+                },
+                '✂ Split here',
+              )
+            : null,
           h(
             'button',
             {
@@ -702,7 +772,7 @@ export function renderSongEditor(song, ctx) {
     }
   };
   const presetRow = h('div', { class: 'preset-row' }, h('span', { class: 'hint' }, 'Add section:'));
-  for (const preset of SECTION_PRESETS) {
+  for (const preset of sectionPresetsFor(song.language)) {
     presetRow.append(
       h('button', { type: 'button', class: 'btn btn-small', onclick: () => addSection(preset) }, preset),
     );

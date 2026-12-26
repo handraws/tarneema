@@ -319,10 +319,33 @@ a.song-card:hover { border-color: var(--accent); }
 .review-reason-text { flex: 1; }
 .inline-form { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.6rem; }
 .inline-form .field-input { flex: 1; min-width: 180px; }
+/* Floating selected-chord actions: fixed to the bottom of the viewport
+   (above the safe area) so Edit/Delete/Deselect stay reachable however
+   far down the song you have scrolled. Only rendered while a chord is
+   selected. z-index sits below the sidebar (60) and modals (100). */
 .selected-chord-bar {
-  display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;
-  background: var(--surface-2); border: 1px solid var(--accent);
-  border-radius: var(--radius); padding: 0.55rem 0.8rem; margin-bottom: 1rem;
+  position: fixed; z-index: 55;
+  left: 50%; transform: translateX(-50%);
+  bottom: calc(0.7rem + env(safe-area-inset-bottom));
+  width: min(680px, calc(100vw - 1.2rem));
+  display: flex; align-items: center; justify-content: center;
+  gap: 0.45rem; flex-wrap: wrap;
+  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-2) 92%, transparent);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--accent);
+  border-radius: 999px; padding: 0.45rem 0.7rem;
+  box-shadow: var(--shadow);
+}
+.selected-chord-label { font-weight: 650; white-space: nowrap; }
+.selected-chord-btn { min-height: 44px; border-radius: 999px; padding-inline: 0.9rem; }
+/* Room to scroll the last lines clear of the floating bar. */
+.editor-has-selected-chord { padding-bottom: 7rem; }
+.split-line-btn { color: var(--accent); font-weight: 650; white-space: nowrap; }
+@media (max-width: 640px) {
+  .selected-chord-bar { border-radius: 22px; }
+  .selected-chord-hint { display: none; }
+  .selected-chord-btn { padding-inline: 0.7rem; }
 }
 .editor-section {
   border: 1px dashed var(--border); border-radius: var(--radius);
