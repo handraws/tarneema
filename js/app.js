@@ -472,7 +472,7 @@ function renderHeader() {
   const { parts } = currentRoute();
   const section = parts[0] === 'playlists' || parts[0] === 'playlist' ? 'playlists' : 'library';
   const admin = isAdmin();
-  header.replaceChildren(
+  header.replaceChildren(...[
     h(
       'a',
       { class: 'brand', href: '#/' },
@@ -522,7 +522,7 @@ function renderHeader() {
       { type: 'button', class: 'btn btn-small btn-ghost', onclick: () => adminDialog() },
       admin ? '🔓 Lock' : '🔒 Admin',
     ),
-  );
+  ].filter(Boolean));
 }
 
 // ---------------------------------------------------------------------------
@@ -837,7 +837,7 @@ function songViewEl(id, params) {
       ),
     ),
     h('h1', { class: 'song-title', dir }, song.title || '(untitled)'),
-    song.artist ? h('p', { class: 'song-artist', dir }, song.artist) : null,
+    ...(song.artist ? [h('p', { class: 'song-artist', dir }, song.artist)] : []),
   );
 
   const controls = h('div', { class: 'song-controls' });
