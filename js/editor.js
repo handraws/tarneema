@@ -1073,9 +1073,9 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
               ctx.rerender();
             },
           },
-          h('span', { dir: 'auto' }, song.title || '(untitled)'),
+          h('span', { class: 'picker-item-title', dir: 'auto' }, song.title || '(untitled)'),
           already
-            ? h('span', { class: 'hint' }, '✓ Already in playlist')
+            ? h('span', { class: 'hint picker-item-meta' }, '✓ Already in playlist')
             : h('span', { class: 'key-chip' }, song.originalKey || ''),
         );
       }),
@@ -1148,8 +1148,8 @@ export async function addToPlaylistDialog(song, ctx) {
               ctx.rerender();
             },
           },
-          h('span', { dir: 'auto' }, playlist.name),
-          h('span', { class: 'hint' }, already ? '✓ Already added' : `${playlist.items.length} song${playlist.items.length === 1 ? '' : 's'}`),
+          h('span', { class: 'picker-item-title', dir: 'auto' }, playlist.name),
+          h('span', { class: 'hint picker-item-meta' }, already ? '✓ Already added' : `${playlist.items.length} song${playlist.items.length === 1 ? '' : 's'}`),
         ),
       );
     }
@@ -1161,7 +1161,7 @@ export async function addToPlaylistDialog(song, ctx) {
           class: 'picker-item picker-create',
           onclick: () => createAndAdd(),
         },
-        h('span', {}, group.createLabel),
+        h('span', { class: 'picker-item-title' }, group.createLabel),
       ),
     );
     body.append(

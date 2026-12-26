@@ -532,3 +532,52 @@ a.song-card:hover { border-color: var(--accent); }
 /* ---------- Section label button / picker ---------- */
 .section-label-btn { font-weight: 700; }
 .section-label-presets { margin: 0.4rem 0 0.8rem; }
+
+/* ---------- Playlist item rows (title never squeezed) ---------- */
+/* Two-line layout at every width: title line gets the full card width,
+   controls row underneath. Previously title, key chip, dropdown and
+   reorder/remove buttons shared one flex row, so on a phone the Arabic
+   title collapsed into a narrow one-word-per-line column. */
+.playlist-item {
+  flex-direction: column; align-items: stretch; flex-wrap: nowrap;
+  gap: 0.55rem;
+}
+.playlist-item-head {
+  display: flex; align-items: flex-start; gap: 0.65rem;
+  width: 100%; min-width: 0;
+}
+.playlist-item-head .playlist-index { flex: none; padding-top: 0.15rem; }
+.playlist-item-link {
+  flex: 1 1 auto; min-width: 0; width: 100%;
+}
+.playlist-item-link[dir="rtl"] { text-align: right; align-items: flex-end; }
+.playlist-item-link[dir="ltr"] { text-align: left; align-items: flex-start; }
+.playlist-item-link .song-card-title,
+.playlist-item-link .song-card-artist {
+  max-width: 100%; overflow-wrap: break-word; word-break: normal;
+}
+.playlist-item-actions {
+  display: flex; align-items: center; flex-wrap: wrap;
+  gap: 0.45rem; width: 100%; min-width: 0;
+}
+.playlist-item-actions .key-chip { flex: none; }
+.playlist-item-controls {
+  display: inline-flex; align-items: center; flex-wrap: wrap;
+  gap: 0.35rem; min-width: 0;
+}
+.playlist-item-controls .btn { min-width: 40px; min-height: 40px; }
+.playlist-item-controls .key-select-small { min-height: 40px; max-width: 7.5em; }
+
+/* Picker rows (add-song search, add-to-playlist): title flexes with
+   min-width:0 so it wraps naturally; meta/chip never shrink it away. */
+.picker-item { min-width: 0; }
+.picker-item-title {
+  flex: 1 1 auto; min-width: 0; text-align: start;
+  overflow-wrap: break-word; word-break: normal;
+}
+.picker-item-meta { flex: none; white-space: nowrap; }
+.picker-item .key-chip { flex: none; }
+
+/* Playlist list cards: same protection for long playlist names. */
+.song-card-main { min-width: 0; }
+.song-card-title { overflow-wrap: break-word; word-break: normal; }

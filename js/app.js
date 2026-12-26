@@ -1309,9 +1309,11 @@ function playlistView(id) {
     const song = songById(item.songId);
     if (!song) {
       list.append(
-        h('div', { class: 'song-card song-card-missing' },
-          h('span', { class: 'song-card-main' },
-            h('span', { class: 'song-card-title' }, '(song no longer in library)')),
+        h('div', { class: 'song-card song-card-missing playlist-item' },
+          h('div', { class: 'playlist-item-head' },
+            h('span', { class: 'song-card-main' },
+              h('span', { class: 'song-card-title' }, '(song no longer in library)'))),
+          h('div', { class: 'playlist-item-actions' },
           h('button', {
             type: 'button',
             class: 'btn btn-small btn-ghost btn-danger-text',
@@ -1319,26 +1321,39 @@ function playlistView(id) {
               playlist.items.splice(i, 1);
               changed();
             },
-          }, 'Remove')),
+          }, 'Remove'))),
       );
       return;
     }
     const playingKey = transposeKey(song.originalKey || 'C', item.transpose || 0);
+    const dir = songDirection(song);
+    // Two-line row: the title gets the full card width on its own line
+    // (never squeezed beside the controls into one word per line);
+    // key chip + playing-key/reorder/remove controls sit underneath.
     const row = h(
       'div',
       { class: 'song-card playlist-item' },
-      h('span', { class: 'playlist-index' }, String(i + 1)),
       h(
-        'a',
-        {
-          class: 'song-card-main playlist-item-link',
-          href: `#/song/${encodeURIComponent(song.id)}?pl=${encodeURIComponent(playlist.id)}&i=${i}`,
-        },
-        h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
-        song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
+        'div',
+        { class: 'playlist-item-head' },
+        h('span', { class: 'playlist-index' }, String(i + 1)),
+        h(
+          'a',
+          {
+            class: 'song-card-main playlist-item-link',
+            href: `#/song/${encodeURIComponent(song.id)}?pl=${encodeURIComponent(playlist.id)}&i=${i}`,
+            dir,
+          },
+          h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
+          song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
+        ),
       ),
-      h('span', { class: 'key-chip', title: 'Playing key' }, playingKey),
-      playlistItemControls(playlist, i, song, ctx, scope),
+      h(
+        'div',
+        { class: 'playlist-item-actions' },
+        h('span', { class: 'key-chip', title: 'Playing key' }, playingKey),
+        playlistItemControls(playlist, i, song, ctx, scope),
+      ),
     );
     list.append(row);
   });
