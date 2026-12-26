@@ -554,7 +554,8 @@ a.song-card:hover { border-color: var(--accent); }
 .playlist-item-link[dir="ltr"] { text-align: left; align-items: flex-start; }
 .playlist-item-link .song-card-title,
 .playlist-item-link .song-card-artist {
-  max-width: 100%; overflow-wrap: break-word; word-break: normal;
+  width: 100%; max-width: 100%; text-align: inherit;
+  overflow-wrap: break-word; word-break: normal;
 }
 .playlist-item-actions {
   display: flex; align-items: center; flex-wrap: wrap;
