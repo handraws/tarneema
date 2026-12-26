@@ -452,3 +452,16 @@ a.song-card:hover { border-color: var(--accent); }
 .pill-key { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 0; line-height: 1.15; padding-block: 0.25rem; }
 .pill-key-name { font-size: 1.1rem; }
 .pill-key-sub { font-size: 0.68rem; font-weight: 650; color: var(--muted); white-space: nowrap; }
+
+/* Shared vs My (local) playlists */
+.playlists-section { margin-bottom: 2rem; }
+.playlists-section-title { font-size: 1.15rem; margin: 1.2rem 0 0.25rem; }
+.playlists-section-hint { margin: 0 0 0.8rem; }
+.playlists-empty { padding: 1rem 0; text-align: start; }
+.playlist-scope-note { margin: -0.5rem 0 0.8rem; }
+.picker-group { margin-top: 1rem; }
+.picker-group-title { font-size: 0.95rem; margin: 0 0 0.15rem; }
+.picker-group-hint { margin: 0 0 0.4rem; }
+.picker-group .picker-list { margin-top: 0.4rem; }
+.picker-empty { margin: 0.2rem 0; }
+.picker-create { color: var(--accent); font-weight: 650; }

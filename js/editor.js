@@ -1,5 +1,5 @@
-// Admin editing UI. Only rendered when admin is unlocked (see app.js);
-// viewers never see these controls.
+// Editing UI. Song editing is admin-only; playlist editing is split into
+// shared (admin, synced) and local "My playlists" (everyone, this device).
 //
 // ctx supplied by app.js: { library, dirty, localPreview, markDirty(),
 //   rerender(), navigate(hash), openSong(id, {edit}), setEditing(on), save() }
@@ -827,27 +827,102 @@ export async function addSongDialog(ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Playlists
+// Playlists — two scopes:
+//   'shared' : library.playlists in synced library.json. Admin edits sync to
+//              everyone; viewers only browse them.
+//   'local'  : "My playlists" on this device only (ctx.localPlaylists,
+//              persisted via ctx.persistLocalPlaylists). Everyone can edit;
+//              never committed to GitHub or merged into the shared library.
+//
+// ctx additions: isAdmin (bool), localPlaylists (array),
+//   persistLocalPlaylists() -> Promise, markDirty() for shared changes.
 // ---------------------------------------------------------------------------
 
-export async function newPlaylistDialog(ctx) {
-  const name = await promptText({ title: 'New playlist', label: 'Playlist name', placeholder: 'e.g. Sunday morning' });
-  if (!name || !name.trim()) return;
-  const playlist = { id: uid('playlist'), name: name.trim(), items: [] };
-  ctx.library.playlists.push(playlist);
-  ctx.markDirty();
-  ctx.navigate(`#/playlist/${encodeURIComponent(playlist.id)}`);
+export function playlistScopeLabel(scope) {
+  return scope === 'local' ? 'My playlists (this device)' : 'Shared playlists';
 }
 
-export function playlistAdminBar(playlist, ctx) {
-  const changed = () => {
+/**
+ * Picker targets for "Add to playlist": which groups a viewer/admin sees.
+ * Pure (no DOM) so it can be unit-tested.
+ */
+export function pickerTargets({ isAdmin = false, shared = [], local = [] } = {}) {
+  const groups = [];
+  if (isAdmin) {
+    groups.push({
+      scope: 'shared',
+      label: 'Shared playlists',
+      hint: 'Synced — everyone sees these',
+      playlists: shared,
+      createLabel: '+ New shared playlist',
+    });
+  }
+  groups.push({
+    scope: 'local',
+    label: 'My playlists (this device)',
+    hint: 'Only on this device — not shared or synced',
+    playlists: local,
+    createLabel: '+ New my playlist (this device)',
+  });
+  return groups;
+}
+
+/** Whether transposing inside a playlist may persist the playing key. */
+export function canSavePlayingKey(scope, isAdmin) {
+  return scope === 'local' || !!isAdmin;
+}
+
+function playlistChanged(ctx, scope) {
+  if (scope === 'local') {
+    // Local only: persist on this device; never mark the shared library
+    // dirty, so nothing here can trigger a GitHub save.
+    ctx.persistLocalPlaylists();
+  } else {
     ctx.markDirty();
+  }
+}
+
+function playlistList(ctx, scope) {
+  return scope === 'local' ? ctx.localPlaylists : ctx.library.playlists;
+}
+
+export async function newPlaylistDialog(ctx, scope = 'shared') {
+  const local = scope === 'local';
+  const name = await promptText({
+    title: local ? 'New my playlist' : 'New shared playlist',
+    label: 'Playlist name',
+    placeholder: 'e.g. Sunday morning',
+  });
+  if (!name || !name.trim()) return null;
+  const playlist = {
+    id: uid(local ? 'local-playlist' : 'playlist'),
+    name: name.trim(),
+    items: [],
+  };
+  playlistList(ctx, scope).push(playlist);
+  playlistChanged(ctx, scope);
+  ctx.navigate(`#/playlist/${encodeURIComponent(playlist.id)}`);
+  return playlist;
+}
+
+export function playlistBar(playlist, ctx, scope = 'shared') {
+  const local = scope === 'local';
+  const changed = () => {
+    playlistChanged(ctx, scope);
     ctx.rerender();
   };
   return h(
     'div',
     { class: 'editor-toolbar' },
-    h('span', { class: 'badge badge-editing' }, ctx.localPreview ? 'Editing · local preview' : 'Editing'),
+    h(
+      'span',
+      { class: local ? 'badge badge-local' : 'badge badge-editing' },
+      local
+        ? 'My playlist · this device only'
+        : ctx.localPreview
+          ? 'Shared playlist · local preview'
+          : 'Shared playlist · synced',
+    ),
     h(
       'button',
       {
@@ -865,15 +940,17 @@ export function playlistAdminBar(playlist, ctx) {
     ),
     h(
       'button',
-      { type: 'button', class: 'btn btn-small btn-primary', onclick: () => addSongToPlaylistDialog(playlist, ctx) },
+      { type: 'button', class: 'btn btn-small btn-primary', onclick: () => addSongToPlaylistDialog(playlist, ctx, scope) },
       '+ Add song',
     ),
     h('span', { class: 'editor-toolbar-spacer' }),
-    h(
-      'button',
-      { type: 'button', class: 'btn btn-small', disabled: !ctx.dirty, onclick: () => ctx.save() },
-      ctx.dirty ? 'Save changes' : 'Saved',
-    ),
+    local
+      ? h('span', { class: 'hint' }, 'Saved on this device')
+      : h(
+          'button',
+          { type: 'button', class: 'btn btn-small', disabled: !ctx.dirty, onclick: () => ctx.save() },
+          ctx.dirty ? 'Save changes' : 'Saved',
+        ),
     h(
       'button',
       {
@@ -882,13 +959,17 @@ export function playlistAdminBar(playlist, ctx) {
         onclick: async () => {
           const ok = await confirmDialog({
             title: 'Delete playlist?',
-            message: `Delete “${playlist.name}”? The songs themselves stay in the library.`,
+            message: local
+              ? `Delete “${playlist.name}” from this device? The songs themselves stay in the library.`
+              : `Delete “${playlist.name}”? The songs themselves stay in the library.`,
             confirmLabel: 'Delete playlist',
             danger: true,
           });
           if (ok) {
-            ctx.library.playlists = ctx.library.playlists.filter((p) => p.id !== playlist.id);
-            ctx.markDirty();
+            const list = playlistList(ctx, scope);
+            const at = list.findIndex((p) => String(p.id) === String(playlist.id));
+            if (at >= 0) list.splice(at, 1);
+            playlistChanged(ctx, scope);
             ctx.navigate('#/playlists');
           }
         },
@@ -898,11 +979,16 @@ export function playlistAdminBar(playlist, ctx) {
   );
 }
 
+// Backwards-compatible name (shared scope).
+export function playlistAdminBar(playlist, ctx) {
+  return playlistBar(playlist, ctx, 'shared');
+}
+
 /** Per-item controls: playing-key picker, reorder, remove. */
-export function playlistItemControls(playlist, index, song, ctx) {
+export function playlistItemControls(playlist, index, song, ctx, scope = 'shared') {
   const item = playlist.items[index];
   const changed = () => {
-    ctx.markDirty();
+    playlistChanged(ctx, scope);
     ctx.rerender();
   };
   const playingKey = transposeKey(song.originalKey || 'C', item.transpose || 0);
@@ -962,7 +1048,7 @@ export function playlistItemControls(playlist, index, song, ctx) {
   );
 }
 
-export async function addSongToPlaylistDialog(playlist, ctx) {
+export async function addSongToPlaylistDialog(playlist, ctx, scope = 'shared') {
   const search = textInput({ placeholder: 'Search title…' });
   const list = h('div', { class: 'picker-list' });
   let closeModal = () => {};
@@ -977,7 +1063,7 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
             class: 'picker-item',
             onclick: () => {
               playlist.items.push({ songId: song.id, transpose: 0 });
-              ctx.markDirty();
+              playlistChanged(ctx, scope);
               closeModal(null);
               ctx.rerender();
             },
@@ -993,7 +1079,13 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
   renderList();
   await openModal({
     title: `Add song to “${playlist.name}”`,
-    body: h('div', {}, field('Search', search), list),
+    body: h(
+      'div',
+      {},
+      scope === 'local' ? h('p', { class: 'hint' }, 'My playlist — saved only on this device.') : null,
+      field('Search', search),
+      list,
+    ),
     actions: [{ label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) }],
     onOpen: (close) => {
       closeModal = close;
@@ -1001,50 +1093,87 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
   });
 }
 
-/** "Add to playlist" from a song view (admin). */
+/**
+ * "Add to playlist" from library card / song page — available to everyone.
+ * Viewers get their local playlists; admin also gets shared playlists,
+ * clearly labelled so a band setlist doesn't land in local-only by mistake.
+ */
 export async function addToPlaylistDialog(song, ctx) {
-  if (!ctx.library.playlists.length) {
+  const groups = pickerTargets({
+    isAdmin: !!ctx.isAdmin,
+    shared: ctx.library.playlists,
+    local: ctx.localPlaylists || [],
+  });
+  let closeModal = () => {};
+
+  const createAndAdd = async (scope) => {
+    closeModal(null);
+    const local = scope === 'local';
     const name = await promptText({
-      title: 'No playlists yet',
-      label: 'New playlist name',
+      title: local ? 'New my playlist' : 'New shared playlist',
+      label: 'Playlist name',
       placeholder: 'e.g. Sunday morning',
     });
-    if (name && name.trim()) {
-      ctx.library.playlists.push({
-        id: uid('playlist'),
-        name: name.trim(),
-        items: [{ songId: song.id, transpose: 0 }],
-      });
-      ctx.markDirty();
-      ctx.rerender();
+    if (!name || !name.trim()) return;
+    playlistList(ctx, scope).push({
+      id: uid(local ? 'local-playlist' : 'playlist'),
+      name: name.trim(),
+      items: [{ songId: song.id, transpose: 0 }],
+    });
+    playlistChanged(ctx, scope);
+    ctx.rerender();
+  };
+
+  const body = h('div', {}, h('p', { class: 'hint' }, `Add “${song.title}” to:`));
+  for (const group of groups) {
+    const list = h('div', { class: 'picker-list' });
+    if (!group.playlists.length) {
+      list.append(h('p', { class: 'hint picker-empty' }, 'No playlists here yet.'));
     }
-    return;
-  }
-  let closeModal = () => {};
-  const list = h(
-    'div',
-    { class: 'picker-list' },
-    ...ctx.library.playlists.map((playlist) =>
+    for (const playlist of group.playlists) {
+      list.append(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'picker-item',
+            onclick: () => {
+              playlist.items.push({ songId: song.id, transpose: 0 });
+              playlistChanged(ctx, group.scope);
+              closeModal(null);
+              ctx.rerender();
+            },
+          },
+          h('span', { dir: 'auto' }, playlist.name),
+          h('span', { class: 'hint' }, `${playlist.items.length} songs`),
+        ),
+      );
+    }
+    list.append(
       h(
         'button',
         {
           type: 'button',
-          class: 'picker-item',
-          onclick: () => {
-            playlist.items.push({ songId: song.id, transpose: 0 });
-            ctx.markDirty();
-            closeModal(null);
-            ctx.rerender();
-          },
+          class: 'picker-item picker-create',
+          onclick: () => createAndAdd(group.scope),
         },
-        h('span', { dir: 'auto' }, playlist.name),
-        h('span', { class: 'hint' }, `${playlist.items.length} songs`),
+        h('span', {}, group.createLabel),
       ),
-    ),
-  );
+    );
+    body.append(
+      h(
+        'div',
+        { class: 'picker-group' },
+        h('h3', { class: 'picker-group-title' }, group.label),
+        h('p', { class: 'hint picker-group-hint' }, group.hint),
+        list,
+      ),
+    );
+  }
+
   await openModal({
     title: 'Add to playlist',
-    body: h('div', {}, h('p', { class: 'hint' }, `Add “${song.title}” to:`), list),
+    body,
     actions: [{ label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) }],
     onOpen: (close) => {
       closeModal = close;

@@ -3,7 +3,7 @@
 //   #/                      library
 //   #/song/:id?t=2&pl=:pid&i=0
 //   #/playlists
-//   #/playlist/:id
+//   #/playlist/:id          (shared id, or local-… for My playlists)
 
 import { h, openModal, confirmDialog, field } from './ui.js';
 import { renderSections, transposePill, songDirection, currentKeyOf } from './render.js';
@@ -24,15 +24,19 @@ import {
   clearQueue,
   idbGetLibrary,
   idbSetLibrary,
+  loadLocalPlaylists,
+  saveLocalPlaylists,
+  isLocalPlaylistId,
 } from './store.js';
 import { configReady, validatePat, saveLibraryToGitHub } from './github.js';
 import {
   renderSongEditor,
   addSongDialog,
   newPlaylistDialog,
-  playlistAdminBar,
+  playlistBar,
   playlistItemControls,
   addToPlaylistDialog,
+  canSavePlayingKey,
   resetEditorSelection,
 } from './editor.js';
 import { openStage } from './stage.js';
@@ -55,6 +59,7 @@ let stageReopen = false;
 let autoSaveTimer = null;
 let lastRouteKey = '';
 let sidebarOpen = false;
+let localPlaylists = []; // "My playlists" — this device only, never synced
 
 const libraryState = { query: '', key: '', status: '', limit: 200 };
 const songView = { key: '', transpose: 0, viewMenuOpen: false };
@@ -65,6 +70,33 @@ const isAdmin = () => (localPreview() ? isLocalAdmin() : !!getPat());
 const sameId = (a, b) => String(a) === String(b);
 const songById = (id) => library.songs.find((s) => sameId(s.id, id));
 const playlistById = (id) => library.playlists.find((p) => sameId(p.id, id));
+const localPlaylistById = (id) => localPlaylists.find((p) => sameId(p.id, id));
+/**
+ * Resolve a playlist route id to { playlist, scope }.
+ * Local ids are `local-…`; anything else is shared. Falls back to searching
+ * both lists so older/hand-typed links still land somewhere sensible.
+ */
+function findPlaylist(id) {
+  if (id === null || id === undefined || id === '') return null;
+  if (isLocalPlaylistId(id)) {
+    const local = localPlaylistById(id);
+    if (local) return { playlist: local, scope: 'local' };
+    const shared = playlistById(id);
+    return shared ? { playlist: shared, scope: 'shared' } : null;
+  }
+  const shared = playlistById(id);
+  if (shared) return { playlist: shared, scope: 'shared' };
+  const local = localPlaylistById(id);
+  return local ? { playlist: local, scope: 'local' } : null;
+}
+async function persistLocalPlaylists() {
+  const ok = await saveLocalPlaylists(localPlaylists);
+  if (!ok) {
+    saveStatus = 'Warning: could not save my playlists on this device';
+    renderHeader();
+  }
+  return ok;
+}
 
 function normalizeLibrary(data) {
   const lib = data && typeof data === 'object' ? data : {};
@@ -182,6 +214,13 @@ const ctx = {
     return localPreview();
   },
   markDirty,
+  get isAdmin() {
+    return isAdmin();
+  },
+  get localPlaylists() {
+    return localPlaylists;
+  },
+  persistLocalPlaylists,
   rerender: () => render(),
   rerenderHeader: () => renderHeader(),
   navigate: (hash) => {
@@ -228,6 +267,9 @@ async function loadAll() {
     if (fetched) fetched = normalizeLibrary(fetched);
   }
 
+  // My playlists live outside the shared library: library updates, admin
+  // saves and the offline queue never touch them.
+  localPlaylists = await loadLocalPlaylists();
   const overlay = localPreview() ? await loadOverlay() : null;
   const queue = !localPreview() ? await loadQueue() : null;
 
@@ -729,21 +771,20 @@ function libraryView() {
               ? h('span', { class: 'badge badge-review' }, '⚠ Needs review')
               : null,
             song.originalKey ? h('span', { class: 'key-chip' }, normalizeKey(song.originalKey)) : null,
-            // Playlists are Andrew's synced data, so (like every other
-            // playlist mutation) this is admin-only; viewers just browse.
-            isAdmin()
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'btn btn-small song-card-playlist-btn',
-                    'aria-label': `Add ${song.title || 'song'} to a playlist`,
-                    title: 'Add to playlist',
-                    onclick: () => addToPlaylistDialog(song, ctx),
-                  },
-                  '+ Playlist',
-                )
-              : null,
+            // Everyone can add to a playlist: viewers to their local
+            // "My playlists", admin also to shared playlists (picker
+            // labels which is which).
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-small song-card-playlist-btn',
+                'aria-label': `Add ${song.title || 'song'} to a playlist`,
+                title: 'Add to playlist',
+                onclick: () => addToPlaylistDialog(song, ctx),
+              },
+              '+ Playlist',
+            ),
           ),
         ),
       ),
@@ -886,13 +927,15 @@ function songViewEl(id, params) {
     return wrap;
   }
 
-  const playlist = params.get('pl') ? playlistById(params.get('pl')) : null;
+  const foundPlaylist = params.get('pl') ? findPlaylist(params.get('pl')) : null;
+  const playlist = foundPlaylist ? foundPlaylist.playlist : null;
+  const playlistScope = foundPlaylist ? foundPlaylist.scope : 'shared';
   const index = playlist ? Number(params.get('i') || 0) : -1;
   const item = playlist && playlist.items[index] && sameId(playlist.items[index].songId, id)
     ? playlist.items[index]
     : null;
 
-  const routeKey = `${id}|${playlist ? playlist.id : ''}|${index}`;
+  const routeKey = `${id}|${playlist ? `${playlistScope}:${playlist.id}` : ''}|${index}`;
   if (songView.key !== routeKey) {
     songView.key = routeKey;
     songView.viewMenuOpen = false;
@@ -1005,13 +1048,17 @@ function songViewEl(id, params) {
         },
         editing ? 'Done editing' : '✎ Edit',
       ),
-      h(
-        'button',
-        { type: 'button', class: 'btn', onclick: () => addToPlaylistDialog(song, ctx) },
-        'Playlist',
-      ),
     );
   }
+  // Playlist button for everyone: viewers add to My playlists (this
+  // device), admin can also add to shared playlists.
+  controls.append(
+    h(
+      'button',
+      { type: 'button', class: 'btn', onclick: () => addToPlaylistDialog(song, ctx) },
+      'Playlist',
+    ),
+  );
   wrap.append(controls);
 
   // Needs-review panel (only for needs-review songs), collapsed.
@@ -1045,7 +1092,7 @@ function songViewEl(id, params) {
         '‹ Prev',
       ),
       h('span', { class: 'playlist-position', dir: 'auto' },
-        `${playlist.name} · ${index + 1} of ${playlist.items.length}`),
+        `${playlist.name}${playlistScope === 'local' ? ' (this device)' : ''} · ${index + 1} of ${playlist.items.length}`),
       h(
         'button',
         {
@@ -1057,7 +1104,10 @@ function songViewEl(id, params) {
         'Next ›',
       ),
     );
-    if (isAdmin() && item && songView.transpose !== (item.transpose || 0)) {
+    // Playing-key save: local playlists save on this device for anyone;
+    // shared playlists only for admin. A viewer transposing inside a
+    // shared playlist is a temporary view change — never dirty, never saved.
+    if (canSavePlayingKey(playlistScope, isAdmin()) && item && songView.transpose !== (item.transpose || 0)) {
       bar.append(
         h(
           'button',
@@ -1066,11 +1116,14 @@ function songViewEl(id, params) {
             class: 'btn btn-small',
             onclick: () => {
               item.transpose = songView.transpose;
-              markDirty();
+              if (playlistScope === 'local') persistLocalPlaylists();
+              else markDirty();
               render();
             },
           },
-          `Save key ${currentKeyOf(song, songView.transpose)} to playlist`,
+          playlistScope === 'local'
+            ? `Save key ${currentKeyOf(song, songView.transpose)} to my playlist`
+            : `Save key ${currentKeyOf(song, songView.transpose)} to playlist`,
         ),
       );
     }
@@ -1096,55 +1149,108 @@ function songViewEl(id, params) {
 // Playlists views
 // ---------------------------------------------------------------------------
 
-function playlistsView() {
-  const wrap = h('div', { class: 'view playlists-view' });
-  wrap.append(h('h1', { class: 'view-title' }, 'Playlists'));
-  if (isAdmin()) {
-    wrap.append(
+function playlistCard(playlist, scope) {
+  return h(
+    'a',
+    { class: 'song-card', href: `#/playlist/${encodeURIComponent(playlist.id)}` },
+    h('span', { class: 'song-card-main' },
+      h('span', { class: 'song-card-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
+      h('span', { class: 'song-card-artist' },
+        `${playlist.items.length} songs${scope === 'local' ? ' · this device only' : ''}`)),
+    h('span', { class: 'song-card-meta' }, '›'),
+  );
+}
+
+function playlistsSection({ title, hint, playlists, scope, canCreate, createLabel, emptyText }) {
+  const section = h(
+    'section',
+    { class: 'playlists-section', 'aria-label': title },
+    h('h2', { class: 'playlists-section-title' }, title),
+    h('p', { class: 'hint playlists-section-hint' }, hint),
+  );
+  if (canCreate) {
+    section.append(
       h(
         'div',
         { class: 'library-controls' },
-        h('button', { type: 'button', class: 'btn btn-primary', onclick: () => newPlaylistDialog(ctx) },
-          '+ New playlist'),
+        h(
+          'button',
+          { type: 'button', class: 'btn btn-primary', onclick: () => newPlaylistDialog(ctx, scope) },
+          createLabel,
+        ),
       ),
     );
   }
-  if (!library.playlists.length) {
-    wrap.append(h('p', { class: 'empty-note' }, 'No playlists yet.'));
+  if (!playlists.length) {
+    section.append(h('p', { class: 'empty-note playlists-empty' }, emptyText));
+  } else {
+    const list = h('div', { class: 'song-list' });
+    for (const playlist of playlists) list.append(playlistCard(playlist, scope));
+    section.append(list);
   }
-  const list = h('div', { class: 'song-list' });
-  for (const playlist of library.playlists) {
-    list.append(
-      h(
-        'a',
-        { class: 'song-card', href: `#/playlist/${encodeURIComponent(playlist.id)}` },
-        h('span', { class: 'song-card-main' },
-          h('span', { class: 'song-card-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
-          h('span', { class: 'song-card-artist' }, `${playlist.items.length} songs`)),
-        h('span', { class: 'song-card-meta' }, '›'),
-      ),
-    );
-  }
-  wrap.append(list);
+  return section;
+}
+
+function playlistsView() {
+  const wrap = h('div', { class: 'view playlists-view' });
+  wrap.append(h('h1', { class: 'view-title' }, 'Playlists'));
+  wrap.append(
+    playlistsSection({
+      title: 'Shared playlists',
+      hint: isAdmin()
+        ? 'Synced playlists — changes you make here are seen by everyone.'
+        : 'Playlists shared by the library owner. You can open and play them, but not change them.',
+      playlists: library.playlists,
+      scope: 'shared',
+      canCreate: isAdmin(),
+      createLabel: '+ New shared playlist',
+      emptyText: 'No shared playlists yet.',
+    }),
+    playlistsSection({
+      title: 'My playlists (this device)',
+      hint: 'Your own playlists, saved only on this device. They work offline and never change the shared library.',
+      playlists: localPlaylists,
+      scope: 'local',
+      canCreate: true,
+      createLabel: '+ New my playlist',
+      emptyText: 'No playlists on this device yet — create one, or use + Playlist on any song.',
+    }),
+  );
   return wrap;
 }
 
 function playlistView(id) {
-  const playlist = playlistById(id);
+  const found = findPlaylist(id);
   const wrap = h('div', { class: 'view playlist-view' });
-  if (!playlist) {
+  if (!found) {
     wrap.append(
       h('p', { class: 'empty-note' }, 'Playlist not found.'),
       h('a', { class: 'btn', href: '#/playlists' }, 'Back to playlists'),
     );
     return wrap;
   }
+  const { playlist, scope } = found;
+  const editable = scope === 'local' || isAdmin();
+  const changed = () => {
+    if (scope === 'local') persistLocalPlaylists();
+    else markDirty();
+    render();
+  };
   wrap.append(
     h('div', { class: 'song-topbar' },
       h('a', { class: 'btn btn-small btn-ghost back-link', href: '#/playlists' }, '‹ Playlists')),
     h('h1', { class: 'view-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
+    h(
+      'p',
+      { class: 'hint playlist-scope-note' },
+      scope === 'local'
+        ? 'My playlist — saved only on this device, works offline.'
+        : editable
+          ? 'Shared playlist — changes sync to everyone.'
+          : 'Shared playlist — view only.',
+    ),
   );
-  if (isAdmin()) wrap.append(playlistAdminBar(playlist, ctx));
+  if (editable) wrap.append(playlistBar(playlist, ctx, scope));
   if (!playlist.items.length) {
     wrap.append(h('p', { class: 'empty-note' }, 'This playlist is empty.'));
   }
@@ -1156,14 +1262,13 @@ function playlistView(id) {
         h('div', { class: 'song-card song-card-missing' },
           h('span', { class: 'song-card-main' },
             h('span', { class: 'song-card-title' }, '(song no longer in library)')),
-          isAdmin()
+          editable
             ? h('button', {
                 type: 'button',
                 class: 'btn btn-small btn-ghost btn-danger-text',
                 onclick: () => {
                   playlist.items.splice(i, 1);
-                  markDirty();
-                  render();
+                  changed();
                 },
               }, 'Remove')
             : null),
@@ -1185,7 +1290,7 @@ function playlistView(id) {
         song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
       ),
       h('span', { class: 'key-chip', title: 'Playing key' }, playingKey),
-      isAdmin() ? playlistItemControls(playlist, i, song, ctx) : null,
+      editable ? playlistItemControls(playlist, i, song, ctx, scope) : null,
     );
     list.append(row);
   });

@@ -10,6 +10,7 @@ const KEYS = {
   localAdmin: PREFIX + 'localAdmin',
   overlay: PREFIX + 'overlayLibrary',
   queue: PREFIX + 'queuedLibrary',
+  localPlaylists: PREFIX + 'localPlaylists',
 };
 
 function readJSON(key, fallback) {
@@ -111,6 +112,60 @@ export async function saveQueue(entry) {
 export async function clearQueue() {
   await idbSet('queuedLibrary', null);
   writeJSON(KEYS.queue, null);
+}
+
+// ---- My playlists (this device only) ---------------------------------------
+// Viewer-local playlists: created by anyone, stored only on this device in
+// IndexedDB (localStorage mirror/fallback), never merged into library.json
+// and never committed to GitHub. IDs are always `local-…` so they can never
+// collide with shared playlist IDs in routes.
+
+export function isLocalPlaylistId(id) {
+  return String(id ?? '').startsWith('local-');
+}
+
+/** Sanitise persisted local playlists into [{ id, name, items:[{songId, transpose}] }]. */
+export function normalizeLocalPlaylists(data) {
+  const raw = Array.isArray(data) ? data : [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    let id = String(entry.id ?? '').trim();
+    if (!id) continue;
+    if (!isLocalPlaylistId(id)) id = `local-${id}`;
+    if (seen.has(id)) {
+      let n = 2;
+      while (seen.has(`${id}-${n}`)) n += 1;
+      id = `${id}-${n}`;
+    }
+    seen.add(id);
+    const rawItems = Array.isArray(entry.items) ? entry.items : entry.entries || entry.songs || [];
+    const items = [...rawItems]
+      .filter((item) => item && typeof item === 'object' && item.songId !== undefined && item.songId !== null)
+      .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+      .map((item) => ({
+        songId: item.songId,
+        transpose: Number(item.transpose ?? item.transposeOffset ?? 0) || 0,
+      }));
+    out.push({ id, name: String(entry.name ?? '').trim() || '(untitled playlist)', items });
+  }
+  return out;
+}
+
+export async function loadLocalPlaylists() {
+  const fromDb = await idbGet('localPlaylists');
+  if (Array.isArray(fromDb)) return normalizeLocalPlaylists(fromDb);
+  return normalizeLocalPlaylists(readJSON(KEYS.localPlaylists, []));
+}
+
+export async function saveLocalPlaylists(playlists) {
+  const clean = normalizeLocalPlaylists(playlists);
+  // Mirror to localStorage (small) so they survive even if IndexedDB is
+  // unavailable/evicted; IndexedDB remains the primary store.
+  const localOk = writeJSON(KEYS.localPlaylists, clean);
+  const dbOk = await idbSet('localPlaylists', clean);
+  return dbOk || localOk;
 }
 
 // ---- IndexedDB library snapshot ---------------------------------------------
