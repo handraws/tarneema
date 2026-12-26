@@ -920,7 +920,6 @@ function libraryView() {
           },
           h('span', { class: 'tap-strip-text' },
           h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
-          song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
           // Needs-review badge: admin only, tucked under the title so the
           // key/playlist cluster stays clean for everyone.
           isAdmin() && song.status === 'needs-review'
@@ -933,9 +932,7 @@ function libraryView() {
                 h('span', { class: 'match-label' }, 'Lyrics match'),
                 h('span', { class: 'match-snippet', dir: 'auto' }, snippet || ''),
               )
-            : matchType === 'artist'
-              ? h('span', { class: 'match-note' }, h('span', { class: 'match-label' }, 'Artist match'))
-              : null,
+            : null,
           ),
           h('span', { class: 'tap-strip-chevron', 'aria-hidden': 'true' }, rtl ? '‹' : '›'),
         );
@@ -1170,7 +1167,6 @@ function songViewEl(id, params) {
       ),
     ),
     h('h1', { class: 'song-title', dir }, song.title || '(untitled)'),
-    ...(song.artist ? [h('p', { class: 'song-artist', dir }, song.artist)] : []),
   );
 
   const controls = h('div', { class: 'song-controls' });
@@ -1350,7 +1346,7 @@ function playlistCard(playlist) {
     { class: 'song-card', href: `#/playlist/${encodeURIComponent(playlist.id)}` },
     h('span', { class: 'song-card-main' },
       h('span', { class: 'song-card-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
-      h('span', { class: 'song-card-artist' },
+      h('span', { class: 'song-card-sub' },
         `${playlist.items.length} song${playlist.items.length === 1 ? '' : 's'}`)),
     h('span', { class: 'song-card-meta' }, '›'),
   );
@@ -1441,7 +1437,6 @@ function playlistView(id) {
         h('span', { class: 'playlist-index', 'aria-hidden': 'true' }, String(i + 1)),
         h('span', { class: 'tap-strip-text' },
           h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
-          song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
         ),
       ),
       playlistDragHandle(playlist, i, ctx),

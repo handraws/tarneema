@@ -152,7 +152,7 @@ button { font: inherit; color: inherit; }
 a.song-card:hover { border-color: var(--accent); }
 .song-card-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.1rem; }
 .song-card-title { font-weight: 650; font-size: 1.05rem; overflow-wrap: anywhere; }
-.song-card-artist { color: var(--muted); font-size: 0.88rem; }
+.song-card-sub { color: var(--muted); font-size: 0.88rem; }
 .song-card-meta { display: inline-flex; align-items: center; gap: 0.5rem; }
 .match-note { display: flex; flex-direction: column; gap: 0.05rem; margin-top: 0.2rem; }
 .match-label {
@@ -166,8 +166,7 @@ a.song-card:hover { border-color: var(--accent); }
 .song-topbar { display: flex; align-items: center; }
 .back-link { padding-inline: 0.4rem; }
 .song-title { font-size: 1.9rem; margin: 0.3rem 0 0.1rem; line-height: 1.25; }
-.song-title[dir="rtl"], .song-artist[dir="rtl"] { text-align: right; }
-.song-artist { color: var(--muted); margin: 0 0 0.6rem; }
+.song-title[dir="rtl"] { text-align: right; }
 .song-controls {
   display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
   margin: 0.8rem 0 1rem;
@@ -584,8 +583,7 @@ a.song-card:hover { border-color: var(--accent); }
 }
 .playlist-item-link[dir="rtl"] { text-align: right; align-items: flex-end; }
 .playlist-item-link[dir="ltr"] { text-align: left; align-items: flex-start; }
-.playlist-item-link .song-card-title,
-.playlist-item-link .song-card-artist {
+.playlist-item-link .song-card-title {
   width: 100%; max-width: 100%; text-align: inherit;
   overflow-wrap: break-word; word-break: normal;
 }
@@ -676,8 +674,7 @@ a.song-card:hover { border-color: var(--accent); }
   flex: 1 1 auto; min-width: 0;
   display: flex; flex-direction: column; gap: 0.15rem;
 }
-.tap-strip-text .song-card-title,
-.tap-strip-text .song-card-artist {
+.tap-strip-text .song-card-title {
   width: 100%; max-width: 100%; text-align: start;
   overflow-wrap: break-word; word-break: normal;
 }
@@ -801,7 +798,6 @@ a.song-card:hover { border-color: var(--accent); }
   }
   .playlist-item-link .playlist-index { min-width: 1.1em; font-size: 0.85rem; }
   .playlist-item-link .song-card-title { font-size: 0.98rem; line-height: 1.25; }
-  .playlist-item-link .song-card-artist { font-size: 0.8rem; }
   .playlist-item-title { padding-inline: 0.2rem; }
   .key-pill-arrow { min-width: 28px; min-height: 40px; font-size: 1.15rem; }
   .key-pill-value { min-width: 2.75em; min-height: 40px; padding: 0.1rem 0.05rem; }

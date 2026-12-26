@@ -171,11 +171,6 @@ export function renderSongEditor(song, ctx) {
     ctx.markDirty();
     ctx.rerenderHeader();
   });
-  const artistInput = textInput({ value: song.artist || '' });
-  artistInput.addEventListener('change', () => {
-    song.artist = artistInput.value.trim();
-    ctx.markDirty();
-  });
   const langOptions = [
     { value: 'ar', label: 'Arabic (RTL)' },
     { value: 'en', label: 'English (LTR)' },
@@ -235,7 +230,6 @@ export function renderSongEditor(song, ctx) {
       'div',
       { class: 'editor-fields' },
       field('Title', titleInput),
-      field('Artist', artistInput),
       field('Language', langSelect),
       field('Original key (transposes all chords)', keySelect),
       field('Status', statusSelect),
@@ -810,7 +804,6 @@ function attachChordDrag(container, onDrop) {
 
 export async function addSongDialog(ctx) {
   const title = textInput({ placeholder: 'Song title' });
-  const artist = textInput({ placeholder: 'Artist (optional)' });
   const key = selectInput(ALL_KEYS, 'Am');
   const lang = selectInput(
     [
@@ -829,7 +822,6 @@ export async function addSongDialog(ctx) {
     'div',
     {},
     field('Title', title),
-    field('Artist', artist),
     h('div', { class: 'editor-fields' }, field('Original key', key), field('Language', lang)),
     field('Lyrics (first section)', paste),
   );
@@ -856,7 +848,7 @@ export async function addSongDialog(ctx) {
   const song = {
     id: uid('song'),
     title: title.value.trim(),
-    artist: artist.value.trim(),
+    artist: '',
     originalKey: key.value,
     language: lang.value,
     status: 'ready',

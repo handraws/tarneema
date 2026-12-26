@@ -91,8 +91,8 @@ function lyricsSnippet(song, queryNorm, queryTokens) {
  * Search songs by title first:
  *   rank 0 exact title, 1 title starts with query, 2 title contains query,
  *   3 all query tokens appear in title, 4 fuzzy (edit distance) title,
- *   5 artist match, 6 lyrics match (labelled, with snippet).
- * Returns [{ song, rank, matchType: 'title'|'artist'|'lyrics', snippet? }]
+ *   5 lyrics match (labelled, with snippet).
+ * Returns [{ song, rank, matchType: 'title'|'lyrics', snippet? }]
  * sorted by rank, then title. Empty query returns every song in title order.
  */
 export function searchSongs(songs, query) {
@@ -113,13 +113,10 @@ export function searchSongs(songs, query) {
     else if (title.includes(q)) rank = 2;
     else if (qTokens.every((t) => title.includes(t))) rank = 3;
     else if (fuzzyTokenMatch(qTokens, tokens(title))) rank = 4;
-    else if (song.artist && normalizeText(song.artist).includes(q)) {
-      rank = 5;
-      matchType = 'artist';
-    } else {
+    else {
       snippet = lyricsSnippet(song, q, qTokens);
       if (snippet) {
-        rank = 6;
+        rank = 5;
         matchType = 'lyrics';
       }
     }
