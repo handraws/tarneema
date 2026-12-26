@@ -46,6 +46,7 @@ import {
   playlistNoteButton,
   addToPlaylistDialog,
   resetEditorSelection,
+  resetEditorHistory,
 } from './editor.js';
 import { openStage } from './stage.js';
 
@@ -354,6 +355,7 @@ const ctx = {
     else if (parts[0] === 'playlist' && parts[1]) saveListScroll(`playlist:${parts[1]}`);
     editingSongId = edit ? id : null;
     resetEditorSelection();
+    resetEditorHistory();
     const target = `#/song/${encodeURIComponent(id)}`;
     if (location.hash === target) render();
     else location.hash = target;
@@ -361,6 +363,7 @@ const ctx = {
   setEditing: (on) => {
     editingSongId = on ? currentSongId() : null;
     resetEditorSelection();
+    resetEditorHistory();
     render();
   },
   save: () => saveChanges(),
@@ -509,6 +512,7 @@ async function adminDialog() {
     setPat('');
     setLocalAdmin(false);
     editingSongId = null;
+    resetEditorHistory();
     saveStatus = '';
     render();
     return;

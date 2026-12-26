@@ -42,6 +42,92 @@ export function splitSectionAtLine(song, sectionIndex, lineIndex, label = '') {
   return created;
 }
 
+/**
+ * Merge section `sectionIndex` into the previous section: its lines are
+ * appended to the previous section (keeping the previous label; the
+ * merged section's label is discarded), reversing a split. Line/
+ * segment/chord objects move as-is. Returns the previous section, or
+ * null for the first section / out of range. Pure so it can be tested.
+ */
+export function mergeSectionWithPrevious(song, sectionIndex) {
+  const sections = song?.sections;
+  if (!Array.isArray(sections)) return null;
+  if (!Number.isInteger(sectionIndex) || sectionIndex <= 0 || sectionIndex >= sections.length) return null;
+  const previous = sections[sectionIndex - 1];
+  const [merged] = sections.splice(sectionIndex, 1);
+  previous.lines = [...(previous.lines || []), ...(merged.lines || [])];
+  return previous;
+}
+
+// ---------------------------------------------------------------------------
+// Undo history for one editing session.
+//
+// Nearly every editor mutation funnels through `changed()` in
+// renderSongEditor (the exceptions — title, split, delete song — hook in
+// explicitly), so snapshots are taken centrally there: `baseline` always
+// holds the song as it was before the next mutation, and committing a
+// mutation pushes that baseline onto the stack. Undo pops it back.
+// History survives Save/autosave within the session; leaving/re-entering
+// editing (or opening another song) resets it via resetEditorHistory().
+// ---------------------------------------------------------------------------
+
+export const UNDO_LIMIT = 50;
+
+const cloneSong = (song) => JSON.parse(JSON.stringify(song));
+
+/** Pure history state so it can be unit-tested. */
+export function createUndoHistory(song, limit = UNDO_LIMIT) {
+  return { limit, stack: [], baseline: cloneSong(song) };
+}
+
+/**
+ * Record a committed mutation: the pre-mutation baseline becomes an
+ * undo step (skipped when nothing actually changed), and the current
+ * song becomes the new baseline.
+ */
+export function historyCommit(history, song) {
+  if (!history) return false;
+  const current = cloneSong(song);
+  if (JSON.stringify(current) === JSON.stringify(history.baseline)) return false;
+  history.stack.push(history.baseline);
+  while (history.stack.length > history.limit) history.stack.shift();
+  history.baseline = current;
+  return true;
+}
+
+/** Pop the previous state, or null when there is nothing to undo. */
+export function historyUndo(history) {
+  if (!history || !history.stack.length) return null;
+  const previous = history.stack.pop();
+  history.baseline = cloneSong(previous);
+  return cloneSong(previous);
+}
+
+let undoHistory = null;
+let undoSongId = null;
+let activeUndo = null;
+let undoKeyHandlerInstalled = false;
+
+export function resetEditorHistory() {
+  undoHistory = null;
+  undoSongId = null;
+  activeUndo = null;
+}
+
+function installUndoKeyHandler() {
+  if (undoKeyHandlerInstalled || typeof document === 'undefined') return;
+  undoKeyHandlerInstalled = true;
+  document.addEventListener('keydown', (e) => {
+    if (!activeUndo) return;
+    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== 'z') return;
+    // Let native text undo work while typing; never undo behind a modal.
+    if (e.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+    if (document.querySelector('.modal-backdrop')) return;
+    e.preventDefault();
+    activeUndo();
+  });
+}
+
 // Currently selected chord { s, l, seg, c } — tap a chord, then tap a word.
 let selected = null;
 let suppressChordClickUntil = 0;
@@ -153,11 +239,40 @@ export async function sectionLabelDialog(currentLabel, language) {
 
 export function renderSongEditor(song, ctx) {
   ensureSongShape(song);
+  // Fresh history when entering editing or switching songs; the baseline
+  // is taken after ensureSongShape so undo never reverts its word-level
+  // normalisation.
+  if (!undoHistory || String(undoSongId) !== String(song.id)) {
+    undoHistory = createUndoHistory(song);
+    undoSongId = song.id;
+  }
+  installUndoKeyHandler();
   const wrap = h('div', { class: selected ? 'editor editor-has-selected-chord' : 'editor' });
+  // Central snapshot hook: every mutation that calls changed() becomes
+  // one undo step. Mutations that bypass changed() (title, split) call
+  // commitChange() themselves once the mutation is complete.
+  const commitChange = () => historyCommit(undoHistory, song);
   const changed = () => {
+    commitChange();
     ctx.markDirty();
     ctx.rerender();
   };
+  const doUndo = () => {
+    // Only while this song's editor is actually on screen.
+    if (!location.hash.startsWith(`#/song/${encodeURIComponent(song.id)}`)) return;
+    const previous = historyUndo(undoHistory);
+    if (!previous) return;
+    const y = window.scrollY;
+    // Restore in place so library references to this song stay valid.
+    for (const key of Object.keys(song)) delete song[key];
+    Object.assign(song, previous);
+    selected = null;
+    ctx.markDirty(); // autosave persists the undone state like any edit
+    ctx.rerender();
+    window.scrollTo(0, y);
+    requestAnimationFrame(() => window.scrollTo(0, y));
+  };
+  activeUndo = doUndo;
   const segAt = (s, l, seg) => song.sections[s]?.lines[l]?.[seg];
   if (selected && !segAt(selected.s, selected.l, selected.seg)?.chords[selected.c]) {
     selected = null;
@@ -170,6 +285,18 @@ export function renderSongEditor(song, ctx) {
       { class: 'editor-toolbar' },
       h('span', { class: 'badge badge-editing' }, ctx.localPreview ? 'Editing · local preview' : 'Editing'),
       h('span', { class: 'editor-toolbar-spacer' }),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn undo-btn',
+          disabled: !undoHistory.stack.length,
+          title: 'Undo last edit (Ctrl+Z)',
+          'aria-label': 'Undo last edit',
+          onclick: doUndo,
+        },
+        '↩ Undo',
+      ),
       h(
         'button',
         { type: 'button', class: 'btn btn-primary', disabled: !ctx.dirty, onclick: () => { selected = null; ctx.rerender(); ctx.save(); } },
@@ -191,8 +318,12 @@ export function renderSongEditor(song, ctx) {
   const titleInput = textInput({ value: song.title || '' });
   titleInput.addEventListener('change', () => {
     song.title = titleInput.value.trim();
+    commitChange();
     ctx.markDirty();
     ctx.rerenderHeader();
+    // No full rerender here (keeps focus), so refresh the Undo pill state.
+    const undoBtn = wrap.querySelector('.undo-btn');
+    if (undoBtn) undoBtn.disabled = !undoHistory.stack.length;
   });
   const langOptions = [
     { value: 'ar', label: 'Arabic (RTL)' },
@@ -530,6 +661,26 @@ export function renderSongEditor(song, ctx) {
           ' ✎',
         ),
         h('span', { class: 'editor-toolbar-spacer' }),
+        s > 0
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-small btn-ghost merge-section-btn',
+                title: 'Merge with previous section',
+                'aria-label': 'Merge with previous section',
+                onclick: () => {
+                  const y = window.scrollY;
+                  if (!mergeSectionWithPrevious(song, s)) return;
+                  selected = null;
+                  changed(); // one undo step; keeps previous label
+                  window.scrollTo(0, y);
+                  requestAnimationFrame(() => window.scrollTo(0, y));
+                },
+              },
+              '⤴ Merge ↑',
+            )
+          : null,
         h(
           'button',
           {
@@ -634,9 +785,13 @@ export function renderSongEditor(song, ctx) {
                     // Cancel/close leaves the split in place with no
                     // label (editable later via its Label button);
                     // 'No label' in the picker does the same on purpose.
+                    // Either way split+label commit as ONE undo step:
+                    // the history baseline is still the pre-split song.
                     if (label !== null) {
                       created.label = label;
-                      ctx.markDirty();
+                      changed();
+                    } else {
+                      commitChange();
                       ctx.rerender();
                     }
                     revealNewSection();
@@ -801,6 +956,7 @@ export function renderSongEditor(song, ctx) {
             });
             if (ok) {
               ctx.library.songs = ctx.library.songs.filter((x) => x.id !== song.id);
+              resetEditorHistory(); // song deletion itself is not undoable
               ctx.markDirty();
               ctx.navigate('#/');
             }

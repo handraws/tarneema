@@ -299,6 +299,8 @@ a.song-card:hover { border-color: var(--accent); }
   margin: 0.8rem 0;
 }
 .editor-toolbar-spacer { flex: 1; }
+.undo-btn { min-height: 40px; }
+.merge-section-btn { color: var(--accent); font-weight: 650; }
 .local-preview-note {
   background: var(--warn-bg); color: var(--warn-text);
   border-radius: var(--radius); padding: 0.6rem 0.85rem; font-size: 0.92rem;
