@@ -190,14 +190,22 @@ a.song-card:hover { border-color: var(--accent); }
 .transpose-pill.compact .pill-btn, .transpose-pill.compact .pill-key { min-height: 38px; min-width: 38px; }
 
 .view-menu-wrap { position: relative; }
-.view-menu {
-  position: absolute; top: calc(100% + 6px); inset-inline-start: 0; z-index: 30;
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); box-shadow: var(--shadow);
-  padding: 0.9rem; width: min(320px, 86vw);
-  display: flex; flex-direction: column; gap: 0.8rem;
+.view-menu-backdrop {
+  position: fixed; inset: 0; z-index: 79;
+  background: rgba(8, 6, 14, 0.45);
 }
-.view-menu-row { display: flex; align-items: center; gap: 0.7rem; font-size: 0.92rem; }
+.view-menu {
+  /* Centred panel: never overflows the phone viewport. */
+  position: fixed; z-index: 80;
+  left: 50%; top: 50%; transform: translate(-50%, -50%);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 16px; box-shadow: var(--shadow);
+  padding: 1rem; width: min(340px, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem); overflow: auto;
+  display: flex; flex-direction: column; gap: 0.85rem;
+}
+.view-menu-row { display: flex; align-items: center; gap: 0.7rem; font-size: 0.92rem; flex-wrap: wrap; }
+.view-menu-row input[type="range"] { min-width: 0; }
 .view-menu-row > span:first-child { width: 6.2em; color: var(--muted); flex: none; }
 .view-menu-row input[type="range"] { flex: 1; accent-color: var(--accent); }
 .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
@@ -397,7 +405,7 @@ a.song-card:hover { border-color: var(--accent); }
 .stage-slider { flex: 1; min-width: 90px; accent-color: var(--accent); }
 .stage-zoom-label { min-width: 3.4em; text-align: center; font-variant-numeric: tabular-nums; color: var(--muted); }
 .stage-scroll {
-  flex: 1; overflow: auto; -webkit-overflow-scrolling: touch;
+  flex: 1; overflow: auto; scrollbar-gutter: stable; -webkit-overflow-scrolling: touch;
   touch-action: pan-x pan-y; /* we handle two-pointer pinch ourselves */
   padding: 1.2rem 1.1rem 2.5rem;
 }
@@ -467,3 +475,35 @@ a.song-card:hover { border-color: var(--accent); }
 .picker-group .picker-list { margin-top: 0.4rem; }
 .picker-empty { margin: 0.2rem 0; }
 .picker-create { color: var(--accent); font-weight: 650; }
+
+/* ---------- Multi-key filter ---------- */
+.filter-btn { flex: none; }
+.filter-btn-active { border-color: var(--accent); color: var(--accent); }
+.keys-panel {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 0.75rem 0.85rem;
+  display: flex; flex-direction: column; gap: 0.6rem;
+}
+.keys-panel-hint { margin: 0; }
+.keys-chips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.key-filter-chip {
+  min-width: 3em; min-height: 38px; padding: 0.3rem 0.7rem;
+  border-radius: 999px; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text);
+  font-weight: 650; cursor: pointer; direction: ltr;
+}
+.key-filter-chip.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.keys-clear { align-self: flex-start; }
+
+/* ---------- Song cards (cleaner) ---------- */
+.song-card { gap: 0.65rem; padding: 0.7rem 0.85rem; }
+.song-card-main { gap: 0.15rem; }
+.song-card-rtl .song-card-main { text-align: right; align-items: flex-end; }
+.song-card-meta { flex: none; gap: 0.45rem; }
+.song-card-badge { align-self: flex-start; }
+.song-card-rtl .song-card-badge { align-self: flex-end; }
+.song-card .key-chip { min-width: 2.6em; }
+
+/* ---------- Section label button / picker ---------- */
+.section-label-btn { font-weight: 700; }
+.section-label-presets { margin: 0.4rem 0 0.8rem; }

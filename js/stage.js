@@ -15,14 +15,36 @@ const clampZoom = (z) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(z)));
  * Zoom (%) that fits content of contentH x contentW (measured at
  * currentZoom) into availH x availW. Pure, so it can be unit-tested with
  * long-song dimensions. Floor is MIN_ZOOM (15%) so very long songs fit.
+ * Kept for compatibility; Fit itself uses fitZoomSearch below.
  */
 export function computeFitZoom(currentZoom, contentH, availH, contentW, availW) {
   if (!currentZoom || !contentH || !availH) return clampZoom(currentZoom || 100);
   let ratio = availH / contentH;
-  // Width only constrains on real overflow (a block normally fills the
-  // available width, which must not cap scaling a short song up).
   if (contentW && availW && contentW > availW) ratio = Math.min(ratio, availW / contentW);
   return clampZoom(currentZoom * ratio);
+}
+
+/**
+ * Largest integer zoom in [min, max] for which measure(zoom) returns true
+ * (content fits), assuming fit is monotonic in zoom. Pure + deterministic:
+ * same measure function -> same answer every time, so repeated Fit taps
+ * are idempotent. measure() is called with candidate zooms only; callers
+ * apply the returned zoom once at the end (no visible oscillation).
+ */
+export function fitZoomSearch(measure, min = MIN_ZOOM, max = MAX_ZOOM) {
+  let lo = min;
+  let hi = max;
+  let ans = min;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (measure(mid)) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
 }
 
 /**
@@ -35,6 +57,7 @@ export function openStage(opts) {
   let transpose = opts.transpose || 0;
   let zoom = clampZoom(prefs.stageZoom || 100);
   let barsHidden = false;
+  let lastFit = null; // { key, zoom } — makes repeated Fit taps a no-op
   let wakeLockSentinel = null;
   let closed = false;
 
@@ -136,27 +159,37 @@ export function openStage(opts) {
   }
 
   function fitWholeSong() {
-    // Scale so the ENTIRE song fits one screen. Font-size scaling reflows
-    // wrapping, so measure -> rescale -> re-measure until it truly fits
-    // (or hits the 15% floor). Bars stay visible, so fit within the
-    // scroll area between them, minus its top padding.
+    // Fit the ENTIRE song on one screen, stably. The old measure->rescale
+    // loop oscillated: font scaling reflows wrapping, and the scrollbar
+    // appearing/disappearing changed the available width, so every tap
+    // landed on a different zoom and the screen shook.
+    // Fix: (1) scrollbar-gutter:stable in CSS keeps width constant;
+    // (2) binary-search the largest fitting zoom, measuring synchronously
+    // with no paint in between, then apply the final zoom once;
+    // (3) cache the result per song/transpose/viewport — tapping Fit
+    // again at the fitted zoom is a no-op.
+    const fitKey = [
+      song.id, transpose, scroll.clientWidth, scroll.clientHeight, barsHidden,
+      prefs.lyricSize, prefs.chordSize,
+    ].join('|');
+    if (lastFit && lastFit.key === fitKey && zoom === lastFit.zoom) return;
     const style = getComputedStyle(scroll);
     const padTop = parseFloat(style.paddingTop) || 0;
-    const padLeft = parseFloat(style.paddingLeft) || 0;
-    const padRight = parseFloat(style.paddingRight) || 0;
     const availH = scroll.clientHeight - padTop - 8;
-    const availW = scroll.clientWidth - padLeft - padRight;
-    if (availH <= 0 || availW <= 0) return;
-    for (let i = 0; i < 8; i += 1) {
-      const contentH = content.scrollHeight;
-      const contentW = content.scrollWidth;
-      if (!contentH) return;
-      const next = computeFitZoom(zoom, contentH, availH, contentW, availW);
-      if (next === zoom) break;
-      zoom = next;
-      applyZoom(); // synchronous reflow; next loop re-measures
-      if (zoom === MIN_ZOOM && content.scrollHeight > availH) break;
-    }
+    if (availH <= 0) return;
+    scroll.scrollTop = 0;
+    scroll.scrollLeft = 0;
+    const fitsAt = (z) => {
+      zoom = z;
+      applyZoom(); // synchronous layout; not painted until we return
+      const hgt = content.getBoundingClientRect().height;
+      const widthOverflow = content.scrollWidth > content.clientWidth + 1;
+      return hgt <= availH + 1 && !widthOverflow;
+    };
+    const fitted = fitZoomSearch(fitsAt);
+    zoom = fitted;
+    applyZoom();
+    lastFit = { key: fitKey, zoom: fitted };
     if (onPrefsChange) onPrefsChange({ stageZoom: zoom });
     scroll.scrollTop = 0;
     scroll.scrollLeft = 0;
