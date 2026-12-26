@@ -416,11 +416,11 @@ a.song-card:hover { border-color: var(--accent); }
 /* ---------- Sidebar / drawer ---------- */
 .menu-btn { font-size: 1.25rem; min-width: 44px; min-height: 44px; color: var(--text); }
 .sidebar-backdrop {
-  position: fixed; inset: 0; z-index: 60;
+  position: fixed; inset: 0; height: 100dvh; z-index: 60;
   background: rgba(8, 6, 14, 0.55);
 }
 .sidebar {
-  position: fixed; top: 0; bottom: 0; inset-inline-start: 0; z-index: 61;
+  position: fixed; top: 0; bottom: 0; height: 100dvh; inset-inline-start: 0; z-index: 61;
   width: min(300px, 84vw);
   background: var(--surface); color: var(--text);
   border-inline-end: 1px solid var(--border);

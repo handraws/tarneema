@@ -574,6 +574,18 @@ function renderHeader() {
             saving ? 'Saving…' : 'Save',
           )
         : null,
+    ].filter(Boolean),
+  );
+  // Sidebar renders into a body-level root, NOT inside the header: the
+  // header's backdrop-filter makes it the containing block for fixed
+  // descendants, which clipped the drawer to the header's height.
+  let sidebarRoot = document.getElementById('sidebar-root');
+  if (!sidebarRoot) {
+    sidebarRoot = h('div', { id: 'sidebar-root' });
+    document.body.append(sidebarRoot);
+  }
+  sidebarRoot.replaceChildren(
+    ...[
       sidebarOpen
         ? h('div', { class: 'sidebar-backdrop', onclick: () => closeSidebar() })
         : null,
