@@ -1307,7 +1307,6 @@ function playlistsView() {
   const wrap = h('div', { class: 'view playlists-view' });
   wrap.append(
     h('h1', { class: 'view-title' }, 'Playlists'),
-    h('h2', { class: 'playlists-section-title' }, 'My playlists'),
     h('p', { class: 'hint playlists-section-hint' },
       'Your own playlists, saved only on this device. They work offline and are not shared or synced.'),
     h(
