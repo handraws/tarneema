@@ -155,19 +155,29 @@ export function openStage(opts) {
   document.body.classList.add('stage-open');
 
   function renderContent() {
+    const chordsOn = prefs.showChords !== false;
     content.classList.toggle('stage-two-column', layoutMode === 'two');
     content.replaceChildren(
-      renderSections(song, { transpose, columns: layoutMode === 'two' ? 2 : 1 }),
-    );
-    pillSlot.replaceChildren(
-      transposePill(song, transpose, {
-        compact: true,
-        onChange: (t) => {
-          transpose = t;
-          renderContent();
-          if (onTranspose) onTranspose(t);
-        },
+      renderSections(song, {
+        transpose,
+        columns: layoutMode === 'two' ? 2 : 1,
+        showChords: chordsOn,
       }),
+    );
+    // Vocalist mode: no key/transpose pill in Full screen either.
+    pillSlot.replaceChildren(
+      ...(chordsOn
+        ? [
+            transposePill(song, transpose, {
+              compact: true,
+              onChange: (t) => {
+                transpose = t;
+                renderContent();
+                if (onTranspose) onTranspose(t);
+              },
+            }),
+          ]
+        : []),
     );
     applyZoom();
   }
@@ -251,7 +261,7 @@ export function openStage(opts) {
     // per song/transpose/viewport — tapping Fit again is a no-op.
     const fitKey = [
       song.id, transpose, scroll.clientWidth, scroll.clientHeight, barsHidden,
-      prefs.lyricSize, prefs.chordSize,
+      prefs.lyricSize, prefs.chordSize, prefs.showChords !== false,
     ].join('|');
     if (!force && lastFit && lastFit.key === fitKey && zoom === lastFit.zoom && layoutMode === lastFit.mode) {
       fitActive = true;

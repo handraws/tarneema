@@ -275,6 +275,9 @@ a.song-card:hover { border-color: var(--accent); }
 }
 .segment-word { line-height: 1.5; overflow-wrap: anywhere; }
 .segment-empty { min-height: 1em; }
+/* Lyrics-only (Show Chords off): no chord row, tighter clean lines. */
+.song-line-lyrics-only { row-gap: 0.15em; margin-bottom: 0.35em; }
+.song-sections.lyrics-only .song-section { margin-bottom: 1.2em; }
 
 /* ---------- Playlists ---------- */
 .playlist-item { flex-wrap: wrap; }
@@ -474,7 +477,26 @@ a.song-card:hover { border-color: var(--accent); }
 .sidebar-link.active { background: var(--surface-2); color: var(--accent); }
 .sidebar-settings { margin-top: 1.2rem; border-top: 1px solid var(--border); padding-top: 0.9rem; }
 .sidebar-heading { font-size: 0.85rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 0 0 0.6rem; }
-.sidebar-setting-row { display: flex; align-items: center; justify-content: space-between; gap: 0.7rem; flex-wrap: wrap; }
+.sidebar-setting-row { display: flex; align-items: center; justify-content: space-between; gap: 0.7rem; flex-wrap: wrap; margin-top: 0.6rem; }
+/* Show Chords toggle switch (Settings) */
+.toggle-switch {
+  display: inline-flex; align-items: center; gap: 0.5rem;
+  background: transparent; border: 0; padding: 0.25rem; cursor: pointer;
+  color: var(--text); font: inherit; font-weight: 600;
+}
+.toggle-track {
+  display: inline-flex; align-items: center; flex: none;
+  width: 48px; height: 28px; border-radius: 999px; padding: 3px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  transition: background 0.15s ease;
+}
+.toggle-knob {
+  width: 20px; height: 20px; border-radius: 50%;
+  background: var(--muted); transition: transform 0.15s ease, background 0.15s ease;
+}
+.toggle-switch.toggle-on .toggle-track { background: var(--accent); border-color: var(--accent); }
+.toggle-switch.toggle-on .toggle-knob { transform: translateX(20px); background: var(--accent-text); }
+.toggle-state { min-width: 1.8em; text-align: start; }
 .sidebar-status { margin-top: 0.7rem; }
 .sidebar-spacer { flex: 1; }
 .sidebar-admin { width: 100%; min-height: 48px; }

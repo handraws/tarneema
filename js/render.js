@@ -92,8 +92,9 @@ export function transposePill(song, transpose, { onChange, compact = false } = {
 /**
  * Render one line of segments.
  * opts: { transpose, preferFlats, editing, selected, sectionIndex, lineIndex,
- *         onChordTap(s,l,seg,chord,event), onSegmentTap(s,l,seg,event),
- *         onAddChord(s,l,seg) }
+ *         showChords (default true; false = lyrics only, no chord row —
+ *         editing always shows chords), onChordTap(s,l,seg,chord,event),
+ *         onSegmentTap(s,l,seg,event), onAddChord(s,l,seg) }
  */
 export function renderLine(line, opts = {}) {
   const {
@@ -107,7 +108,10 @@ export function renderLine(line, opts = {}) {
     onSegmentTap,
     onAddChord,
   } = opts;
-  const row = h('div', { class: 'song-line' });
+  // Lyrics-only (vocalist) mode drops the chord row entirely so lines
+  // collapse to clean lyric lines. The editor always shows chords.
+  const showChords = editing || opts.showChords !== false;
+  const row = h('div', { class: `song-line${showChords ? '' : ' song-line-lyrics-only'}` });
   // Display: one segment per word. Editing lines are pre-split by the
   // editor so segment indices map 1:1 onto the stored data.
   const segments = editing ? line || [] : splitLineWords(line || []);
@@ -166,7 +170,7 @@ export function renderLine(line, opts = {}) {
         ),
       );
     }
-    seg.append(chordRow);
+    if (showChords) seg.append(chordRow);
     const word = h(
       editing ? 'button' : 'span',
       {
@@ -256,8 +260,9 @@ export function renderSections(song, opts = {}) {
   const preferFlats = isFlatKey(currentKeyOf(song, transpose));
   const twoColumn = opts.columns === 2 && !opts.editing;
   const dir = songDirection(song);
+  const lyricsOnly = !opts.editing && opts.showChords === false;
   const wrap = h('div', {
-    class: `song-sections${twoColumn ? ' two-column' : ' single-column'}`,
+    class: `song-sections${twoColumn ? ' two-column' : ' single-column'}${lyricsOnly ? ' lyrics-only' : ''}`,
     dir,
     lang: dir === 'rtl' ? 'ar' : 'en',
   });

@@ -66,6 +66,8 @@ const songView = { key: '', transpose: 0, viewMenuOpen: false };
 
 const localPreview = () => !configReady(config);
 const isAdmin = () => (localPreview() ? isLocalAdmin() : !!getPat());
+// Vocalist mode: Show Chords off hides chords AND every key surface.
+const showChords = () => prefs.showChords !== false;
 // IDs may be numbers or strings depending on the export; compare loosely.
 const sameId = (a, b) => String(a) === String(b);
 const songById = (id) => library.songs.find((s) => sameId(s.id, id));
@@ -215,6 +217,9 @@ const ctx = {
   markDirty,
   get isAdmin() {
     return isAdmin();
+  },
+  get showChords() {
+    return showChords();
   },
   get localPlaylists() {
     return localPlaylists;
@@ -655,6 +660,34 @@ function renderHeader() {
                   ),
                 ),
               ),
+              h(
+                'div',
+                { class: 'sidebar-setting-row' },
+                h('span', { id: 'show-chords-label' }, 'Show Chords'),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: `toggle-switch${showChords() ? ' toggle-on' : ''}`,
+                    role: 'switch',
+                    'aria-checked': String(showChords()),
+                    'aria-labelledby': 'show-chords-label',
+                    onclick: () => {
+                      const next = !showChords();
+                      updatePrefs({ showChords: next });
+                      if (!next) {
+                        // No silent restriction: drop any active key filter.
+                        libraryState.keys = [];
+                        libraryState.keysOpen = false;
+                      }
+                      render(); // applies immediately, sidebar stays open
+                    },
+                  },
+                  h('span', { class: 'toggle-track', 'aria-hidden': 'true' },
+                    h('span', { class: 'toggle-knob' })),
+                  h('span', { class: 'toggle-state' }, showChords() ? 'On' : 'Off'),
+                ),
+              ),
               saveStatus ? h('p', { class: 'hint sidebar-status', 'aria-live': 'polite' }, saveStatus) : null,
               !navigator.onLine ? h('p', { class: 'hint' }, 'Offline — library available from cache.') : null,
             ),
@@ -688,6 +721,12 @@ function statusLabel(status) {
 }
 
 function libraryView() {
+  const chordsOn = showChords();
+  if (!chordsOn) {
+    // Vocalist mode: no Keys filter, and never silently filter by key.
+    libraryState.keys = [];
+    libraryState.keysOpen = false;
+  }
   const wrap = h('div', { class: 'view library-view' });
   if (loadError) wrap.append(h('p', { class: 'banner banner-warn' }, loadError));
   if (overlayApplied && localPreview()) {
@@ -714,7 +753,7 @@ function libraryView() {
   );
   // Multi-key filter: toggle chips; selected keys match as a union
   // (Em + G shows songs in Em OR G). No selection = all keys.
-  const keysBtn = h(
+  const keysBtn = chordsOn ? h(
     'button',
     {
       type: 'button',
@@ -731,9 +770,9 @@ function libraryView() {
       },
     },
     libraryState.keys.length ? `Keys: ${libraryState.keys.join(', ')}` : 'Keys',
-  );
-  keysBtn.classList.add('keys-btn');
-  const keysPanel = libraryState.keysOpen
+  ) : null;
+  if (keysBtn) keysBtn.classList.add('keys-btn');
+  const keysPanel = chordsOn && libraryState.keysOpen
     ? h(
         'div',
         { class: 'keys-panel', role: 'group', 'aria-label': 'Filter by keys (multiple allowed)' },
@@ -820,7 +859,7 @@ function libraryView() {
 
   const renderList = () => {
     let results = searchSongs(library.songs, libraryState.query);
-    if (libraryState.keys.length) {
+    if (chordsOn && libraryState.keys.length) {
       results = results.filter(({ song }) => libraryState.keys.includes(normalizeKey(song.originalKey || '')));
     }
     if (isAdmin() && libraryState.status) {
@@ -863,7 +902,7 @@ function libraryView() {
           ),
           h('span', { class: 'tap-strip-chevron', 'aria-hidden': 'true' }, rtl ? '‹' : '›'),
         );
-        const keyChip = song.originalKey
+        const keyChip = chordsOn && song.originalKey
           ? h('span', { class: 'key-chip', title: 'Original key' }, normalizeKey(song.originalKey))
           : null;
         const playlistBtn = h(
@@ -1000,8 +1039,13 @@ function viewMenu(songContainer) {
       ),
     ),
     h('label', { class: 'view-menu-row' }, h('span', {}, 'Lyric size'), lyricRange),
-    h('label', { class: 'view-menu-row' }, h('span', {}, 'Chord size'), chordRange),
-    h('div', { class: 'view-menu-row' }, h('span', {}, 'Chord colour'), swatches, customColor),
+    // Chord size/colour only matter when chords are shown.
+    ...(showChords()
+      ? [
+          h('label', { class: 'view-menu-row' }, h('span', {}, 'Chord size'), chordRange),
+          h('div', { class: 'view-menu-row' }, h('span', {}, 'Chord colour'), swatches, customColor),
+        ]
+      : []),
   );
 }
 
@@ -1093,7 +1137,7 @@ function songViewEl(id, params) {
   );
 
   const controls = h('div', { class: 'song-controls' });
-  if (!editing) {
+  if (!editing && showChords()) {
     controls.append(
       transposePill(song, songView.transpose, {
         onChange: (t) => {
@@ -1206,7 +1250,7 @@ function songViewEl(id, params) {
     );
     // Playing-key save: playlists are this-device only, so anyone can
     // save the playing key locally; it never syncs anywhere.
-    if (item && songView.transpose !== (item.transpose || 0)) {
+    if (showChords() && item && songView.transpose !== (item.transpose || 0)) {
       bar.append(
         h(
           'button',
@@ -1229,7 +1273,9 @@ function songViewEl(id, params) {
   if (editing) {
     songContainer.append(renderSongEditor(song, ctx));
   } else {
-    songContainer.append(renderSections(song, { transpose: songView.transpose }));
+    songContainer.append(
+      renderSections(song, { transpose: songView.transpose, showChords: showChords() }),
+    );
   }
   wrap.append(songContainer);
 
@@ -1362,7 +1408,7 @@ function playlistView(id) {
       h(
         'div',
         { class: 'playlist-item-actions' },
-        h('span', { class: 'key-chip', title: 'Playing key' }, playingKey),
+        showChords() ? h('span', { class: 'key-chip', title: 'Playing key' }, playingKey) : null,
         playlistItemControls(playlist, i, song, ctx, scope),
       ),
     );

@@ -40,10 +40,14 @@ export const DEFAULT_PREFS = {
   chordColor: '', // '' = theme default, else a CSS colour
   stageZoom: 100, // percent, 35..250
   wakeLock: false, // keep screen awake in stage mode
+  showChords: true, // false = lyrics-only vocalist mode (keys hidden too)
 };
 
 export function loadPrefs() {
-  return { ...DEFAULT_PREFS, ...readJSON(KEYS.prefs, {}) };
+  const prefs = { ...DEFAULT_PREFS, ...readJSON(KEYS.prefs, {}) };
+  // Old saved prefs have no showChords field -> default true (above).
+  prefs.showChords = prefs.showChords !== false;
+  return prefs;
 }
 export function savePrefs(prefs) {
   writeJSON(KEYS.prefs, prefs);

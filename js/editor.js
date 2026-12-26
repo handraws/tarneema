@@ -1021,7 +1021,10 @@ export function playlistItemControls(playlist, index, song, ctx) {
   return h(
     'span',
     { class: 'playlist-item-controls' },
-    h('label', { class: 'playing-key-label' }, 'Key ', keySelect),
+    // Vocalist mode (Show Chords off): no key picker, reorder/remove stay.
+    ctx.showChords === false
+      ? null
+      : h('label', { class: 'playing-key-label' }, 'Key ', keySelect),
     h(
       'button',
       {
@@ -1092,7 +1095,9 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
           h('span', { class: 'picker-item-title', dir: 'auto' }, song.title || '(untitled)'),
           already
             ? h('span', { class: 'hint picker-item-meta' }, '✓ Already in playlist')
-            : h('span', { class: 'key-chip' }, song.originalKey || ''),
+            : ctx.showChords === false
+              ? null
+              : h('span', { class: 'key-chip' }, song.originalKey || ''),
         );
       }),
     );
