@@ -8,7 +8,7 @@
 // - Navigations: network-first, falling back to the cached shell offline.
 // - Cross-origin (GitHub API) requests are never intercepted.
 
-const CACHE_VERSION = 'v21';
+const CACHE_VERSION = 'v22';
 const CACHE = `tarneema-${CACHE_VERSION}`;
 
 const SHELL = [

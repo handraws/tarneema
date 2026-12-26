@@ -730,7 +730,7 @@ a.song-card:hover { border-color: var(--accent); }
 .playlist-menu-item-danger { color: var(--danger); }
 
 /* ---------- Playlist row: one clean line ----------
-   [⠿ drag] [number + title strip] [‹ key ›] [✕]
+   [✕] [‹ key ›] [number + title strip] [⠿ drag]
    No controls row underneath, no key dropdown. */
 .playlist-item {
   flex-direction: row; align-items: center; flex-wrap: nowrap;

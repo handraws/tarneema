@@ -1365,19 +1365,20 @@ function playlistView(id) {
     if (!song) {
       list.append(
         h('div', { class: 'song-card song-card-missing playlist-item' },
-          playlistDragHandle(playlist, i, ctx),
+          playlistRemoveButton(playlist, i, ctx),
           h('span', { class: 'song-card-main playlist-item-title' },
             h('span', { class: 'song-card-title' }, '(song no longer in library)')),
-          playlistRemoveButton(playlist, i, ctx)),
+          playlistDragHandle(playlist, i, ctx)),
       );
       return;
     }
     const dir = songDirection(song);
-    // One clean line: drag dots, tappable title, ‹ key › pill, remove.
+    // One clean line: remove, ‹ key › pill, tappable title, drag dots.
     const row = h(
       'div',
       { class: 'song-card playlist-item' },
-      playlistDragHandle(playlist, i, ctx),
+      playlistRemoveButton(playlist, i, ctx),
+      showChords() ? playlistKeyPill(playlist, i, song, ctx) : null,
       h(
         'a',
         {
@@ -1392,8 +1393,7 @@ function playlistView(id) {
           song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
         ),
       ),
-      showChords() ? playlistKeyPill(playlist, i, song, ctx) : null,
-      playlistRemoveButton(playlist, i, ctx),
+      playlistDragHandle(playlist, i, ctx),
     );
     list.append(row);
   });
