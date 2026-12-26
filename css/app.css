@@ -426,7 +426,13 @@ a.song-card:hover { border-color: var(--accent); }
 }
 .preset-row { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; margin: 1rem 0; }
 .editor-danger { margin-top: 2rem; border-top: 1px solid var(--border); padding-top: 1rem; }
-.picker-list { display: flex; flex-direction: column; gap: 0.4rem; max-height: 46vh; overflow: auto; margin-top: 0.7rem; }
+.picker-list {
+  display: flex; flex-direction: column; gap: 0.4rem;
+  /* Shrink with the visible viewport too, so search + results + the
+     Cancel button all stay above the keyboard. */
+  max-height: min(46vh, calc(var(--modal-vv-height, 100dvh) * 0.46));
+  overflow: auto; margin-top: 0.7rem;
+}
 .picker-item {
   display: flex; align-items: center; justify-content: space-between; gap: 0.8rem;
   background: var(--surface-2); border: 1px solid var(--border);
@@ -437,23 +443,60 @@ a.song-card:hover { border-color: var(--accent); }
 .picker-item:disabled:hover { border-color: var(--border); }
 
 /* ---------- Modal ---------- */
+/* The backdrop is pinned to the *visual* viewport (ui.js sets the
+   --modal-vv-* properties from visualViewport on resize/scroll), not
+   the layout viewport: on Android the keyboard overlays the layout
+   viewport, so inset:0/100dvh would centre the sheet partly behind
+   the keyboard and hide its buttons. Without JS values it falls back
+   to the full dynamic viewport, i.e. the old behaviour. */
 .modal-backdrop {
-  position: fixed; inset: 0; z-index: 100;
+  position: fixed; z-index: 100;
+  top: var(--modal-vv-top, 0px);
+  left: var(--modal-vv-left, 0px);
+  width: var(--modal-vv-width, 100vw);
+  height: var(--modal-vv-height, 100dvh);
   background: rgba(8, 6, 14, 0.62);
   display: flex; align-items: center; justify-content: center;
   padding: 1rem;
+}
+/* Keyboard open: use the whole visible strip, sheet anchored to its
+   bottom edge just above the keyboard instead of floating centred. */
+.modal-backdrop[data-keyboard-open="true"] {
+  align-items: flex-end;
+  padding: 0.75rem;
 }
 .modal {
   background: var(--surface); color: var(--text);
   border: 1px solid var(--border); border-radius: 16px;
   box-shadow: var(--shadow);
-  width: min(520px, 100%); max-height: 90dvh; overflow: auto;
+  width: min(520px, 100%);
+  /* Never taller than the visible strip the backdrop occupies. */
+  max-height: min(90dvh, 100%);
+  overflow: hidden;
   padding: 1.1rem;
   display: flex; flex-direction: column; gap: 0.85rem;
 }
-.modal-title { margin: 0; font-size: 1.2rem; }
+.modal-title { margin: 0; font-size: 1.2rem; flex: none; }
 .modal-message { margin: 0; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 0.55rem; flex-wrap: wrap; }
+/* Only the body scrolls; title + actions stay put above the keyboard. */
+.modal-body {
+  flex: 1 1 auto; min-height: 0;
+  overflow-y: auto; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scroll-padding-block: 0.75rem;
+}
+.modal-body input, .modal-body textarea, .modal-body select {
+  scroll-margin-block: 0.75rem;
+}
+/* Tall textareas (notes, pasted lyrics) shrink with the visible area
+   instead of pushing the field's own top off-screen. */
+.modal-body textarea {
+  max-height: min(40dvh, calc(var(--modal-vv-height, 100dvh) * 0.45));
+}
+.modal-actions {
+  display: flex; justify-content: flex-end; gap: 0.55rem; flex-wrap: wrap;
+  flex: none; position: sticky; bottom: 0;
+}
 .form-error { color: var(--danger); min-height: 1.2em; margin: 0; font-size: 0.92rem; }
 
 /* ---------- Stage mode ---------- */

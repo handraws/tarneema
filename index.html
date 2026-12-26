@@ -2,7 +2,11 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- interactive-widget=resizes-content: Android Chrome shrinks the
+     layout viewport for the keyboard instead of overlaying it, so
+     dvh-based sizing stays honest. iPad Safari ignores it; ui.js
+     tracks visualViewport there (and as a belt-and-braces on Android). -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Tarneema ترنيمة</title>
 <meta name="description" content="Worship song chords and lyrics, offline.">
 <meta name="theme-color" content="#121018">

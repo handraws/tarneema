@@ -25,6 +25,99 @@ export function uid(prefix = 'id') {
 }
 
 let openModalCount = 0;
+const openModalBackdrops = new Set();
+let modalViewportListenersInstalled = false;
+let modalRevealFrame = 0;
+
+function positiveNumber(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function finiteNumber(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * The part of the screen a modal may actually use. On Android the
+ * on-screen keyboard overlays the layout viewport, so 100dvh still
+ * includes the area hidden behind the keyboard; visualViewport is the
+ * visible remainder. iPad Safari also shrinks/offsets visualViewport.
+ * Pure so the keyboard geometry can be unit-tested without a browser.
+ */
+export function modalViewportBox(viewport, fallback = {}) {
+  const fallbackWidth = positiveNumber(fallback.width, 0);
+  const fallbackHeight = positiveNumber(fallback.height, 0);
+  const width = positiveNumber(viewport?.width, fallbackWidth);
+  const height = positiveNumber(viewport?.height, fallbackHeight);
+  return {
+    width,
+    height,
+    offsetTop: Math.max(0, finiteNumber(viewport?.offsetTop)),
+    offsetLeft: Math.max(0, finiteNumber(viewport?.offsetLeft)),
+    // A browser that resizes the layout viewport for the keyboard
+    // (interactive-widget=resizes-content) reports fallbackHeight ==
+    // height, so this stays false there; the box is still correct.
+    keyboardOpen: fallbackHeight > 0 && fallbackHeight - height > 80,
+  };
+}
+
+/** Pin one backdrop to the visual viewport via CSS custom properties. */
+export function applyModalViewport(backdrop, viewport, fallback) {
+  const box = modalViewportBox(viewport, fallback);
+  if (backdrop?.style?.setProperty) {
+    if (box.width) backdrop.style.setProperty('--modal-vv-width', `${box.width}px`);
+    if (box.height) backdrop.style.setProperty('--modal-vv-height', `${box.height}px`);
+    backdrop.style.setProperty('--modal-vv-top', `${box.offsetTop}px`);
+    backdrop.style.setProperty('--modal-vv-left', `${box.offsetLeft}px`);
+  }
+  if (backdrop?.dataset) backdrop.dataset.keyboardOpen = box.keyboardOpen ? 'true' : 'false';
+  return box;
+}
+
+function revealFocusedModalField() {
+  const active = document.activeElement;
+  if (!active || typeof active.scrollIntoView !== 'function') return;
+  if (!active.closest?.('.modal')) return;
+  if (!active.matches?.('input, textarea, select, [contenteditable="true"]')) return;
+  // 'nearest' only scrolls the modal body when the field is actually
+  // outside it, so this is safe to run on every keyboard resize frame.
+  active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function scheduleModalFieldReveal() {
+  if (typeof requestAnimationFrame !== 'function') {
+    revealFocusedModalField();
+    return;
+  }
+  if (modalRevealFrame) return;
+  modalRevealFrame = requestAnimationFrame(() => {
+    modalRevealFrame = 0;
+    revealFocusedModalField();
+  });
+}
+
+/** Re-pin every open modal to the current visual viewport. */
+export function updateModalViewports() {
+  const viewport = globalThis.visualViewport || null;
+  const fallback = {
+    width: globalThis.innerWidth,
+    height: globalThis.innerHeight,
+  };
+  for (const backdrop of openModalBackdrops) applyModalViewport(backdrop, viewport, fallback);
+  if (openModalBackdrops.size) scheduleModalFieldReveal();
+}
+
+function installModalViewportListeners() {
+  if (modalViewportListenersInstalled) return;
+  modalViewportListenersInstalled = true;
+  // Keyboard open/close and iPad split-view changes arrive here.
+  globalThis.visualViewport?.addEventListener?.('resize', updateModalViewports);
+  globalThis.visualViewport?.addEventListener?.('scroll', updateModalViewports);
+  globalThis.addEventListener?.('resize', updateModalViewports);
+  globalThis.addEventListener?.('orientationchange', updateModalViewports);
+}
 
 /**
  * Modal dialog. `body` is a DOM node; `actions` is
@@ -47,6 +140,7 @@ export function openModal({ title, body, actions = [], onOpen }) {
     const close = (result) => {
       if (settled) return;
       settled = true;
+      openModalBackdrops.delete(backdrop);
       backdrop.remove();
       openModalCount = Math.max(0, openModalCount - 1);
       document.removeEventListener('keydown', onKey, true);
@@ -65,7 +159,12 @@ export function openModal({ title, body, actions = [], onOpen }) {
     });
 
     if (title) dialog.append(h('h2', { class: 'modal-title' }, title));
-    if (body) dialog.append(body);
+    if (body) {
+      // The body is the only scrolling part of the sheet. Title and
+      // action buttons sit outside it, so they stay visible above the
+      // keyboard however far the fields scroll.
+      dialog.append(h('div', { class: 'modal-body' }, body));
+    }
     if (actions.length) {
       const bar = h('div', { class: 'modal-actions' });
       for (const action of actions) {
@@ -86,8 +185,14 @@ export function openModal({ title, body, actions = [], onOpen }) {
       }
       dialog.append(bar);
     }
+    dialog.addEventListener('focusin', scheduleModalFieldReveal);
     backdrop.append(dialog);
     root.append(backdrop);
+    openModalBackdrops.add(backdrop);
+    installModalViewportListeners();
+    // Size to the visible viewport before focusing, so the keyboard
+    // resize that follows only has to shrink an already-correct sheet.
+    updateModalViewports();
     openModalCount += 1;
     if (onOpen) onOpen(close);
     const first = dialog.querySelector('input, textarea, select, button');

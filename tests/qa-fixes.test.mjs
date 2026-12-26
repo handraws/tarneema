@@ -24,7 +24,11 @@ class FakeElement {
     this.parentNode = null;
     this.attributes = {};
     this.dataset = {};
-    this.style = { setProperty() {}, removeProperty() {} };
+    this.style = {
+      _props: {},
+      setProperty(name, value) { this._props[name] = String(value); },
+      removeProperty(name) { delete this._props[name]; },
+    };
     this.listeners = {};
     this.value = '';
     this.hidden = false;
@@ -129,6 +133,7 @@ class FakeElement {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   getBoundingClientRect() { return this._rect || { top: 0, bottom: 50, height: 50, left: 0, right: 100, width: 100 }; }
+  scrollIntoView(opts) { this._scrolledIntoView = opts; }
   setPointerCapture() {}
   releasePointerCapture() {}
 }
@@ -149,6 +154,7 @@ globalThis.document = {
 };
 globalThis.window = {
   scrollY: 0,
+  innerWidth: 400,
   innerHeight: 800,
   addEventListener() {},
   removeEventListener() {},
@@ -204,6 +210,7 @@ installStorage();
 const music = await import('../js/music.js');
 const search = await import('../js/search.js');
 const editor = await import('../js/editor.js');
+const ui = await import('../js/ui.js');
 const render = await import('../js/render.js');
 let storeSeq = 0;
 const freshStore = () => import(`../js/store.js?case=${++storeSeq}`);
@@ -654,7 +661,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v40'/);
+  assert.match(sw, /CACHE_VERSION = 'v42'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -1000,4 +1007,91 @@ test('duplicates: shipped data + admin-only wiring', () => {
   const sw = read('sw.js');
   assert.match(sw, /js\/duplicates\.js/);
   assert.match(sw, /data\/duplicates\.json/);
+});
+
+test('modal keyboard: sheet pinned to visual viewport, actions outside scroll body', async () => {
+  // Geometry: Android keyboard overlays layout viewport (844 tall),
+  // visual viewport is the 430px strip above it.
+  assert.deepEqual(
+    ui.modalViewportBox(
+      { width: 390, height: 430, offsetTop: 0, offsetLeft: 0 },
+      { width: 390, height: 844 },
+    ),
+    { width: 390, height: 430, offsetTop: 0, offsetLeft: 0, keyboardOpen: true },
+  );
+  // iPad Safari: shrunk + offset visual viewport.
+  const ipad = ui.modalViewportBox(
+    { width: 820, height: 620, offsetTop: 140, offsetLeft: 0 },
+    { width: 820, height: 1180 },
+  );
+  assert.equal(ipad.offsetTop, 140);
+  assert.equal(ipad.keyboardOpen, true);
+  // No keyboard / resizes-content browser: full height, not flagged.
+  assert.equal(ui.modalViewportBox(
+    { width: 390, height: 844, offsetTop: 0, offsetLeft: 0 },
+    { width: 390, height: 844 },
+  ).keyboardOpen, false);
+  // Missing/garbage viewport falls back to layout size.
+  assert.deepEqual(ui.modalViewportBox(null, { width: 390, height: 844 }),
+    { width: 390, height: 844, offsetTop: 0, offsetLeft: 0, keyboardOpen: false });
+  assert.equal(ui.modalViewportBox({ width: 'x', height: -5 }, { width: 390, height: 844 }).height, 844);
+
+  // Live modal: backdrop gets the CSS vars, body scrolls, actions don't.
+  modalRoot.replaceChildren();
+  globalThis.innerWidth = 390;
+  globalThis.innerHeight = 844;
+  globalThis.visualViewport = {
+    width: 390, height: 844, offsetTop: 0, offsetLeft: 0,
+    addEventListener() {}, removeEventListener() {},
+  };
+  try {
+    const pending = ui.promptText({ title: 'Add chord', label: 'Chord' });
+    const backdrop = modalRoot.children[0];
+    assert.equal(backdrop.style._props['--modal-vv-height'], '844px');
+    assert.equal(backdrop.dataset.keyboardOpen, 'false');
+    const dialog = backdrop.children[0];
+    const bodyWrap = dialog.querySelector('.modal-body');
+    assert.ok(bodyWrap, 'body wrapped in scroll region');
+    const input = dialog.querySelector('input');
+    assert.equal(input.closest('.modal-body'), bodyWrap, 'input inside scroll body');
+    const actions = dialog.querySelector('.modal-actions');
+    assert.equal(actions.parentNode, dialog, 'actions outside scroll body: always visible');
+    assert.equal(dialog.children[dialog.children.length - 1], actions, 'actions pinned last');
+
+    // Keyboard opens: visual viewport shrinks, sheet follows it down.
+    globalThis.visualViewport.height = 430;
+    ui.updateModalViewports();
+    assert.equal(backdrop.style._props['--modal-vv-height'], '430px');
+    assert.equal(backdrop.dataset.keyboardOpen, 'true');
+
+    // Enter still submits (chord dialog shares this pattern).
+    input.value = 'G/B';
+    input.dispatch('keydown', { key: 'Enter' });
+    assert.equal(await pending, 'G/B');
+    assert.equal(modalRoot.children.length, 0, 'modal closed after Enter');
+  } finally {
+    delete globalThis.visualViewport;
+    delete globalThis.innerWidth;
+    delete globalThis.innerHeight;
+    modalRoot.replaceChildren();
+  }
+
+  // CSS contract: backdrop sized by visual viewport, body-only scroll,
+  // sticky actions, picker/textarea shrink with the visible strip.
+  const css = read('css/app.css');
+  assert.match(css, /height: var\(--modal-vv-height, 100dvh\)/);
+  assert.match(css, /top: var\(--modal-vv-top, 0px\)/);
+  assert.match(css, /\.modal-backdrop\[data-keyboard-open="true"\]/);
+  assert.match(css, /\.modal \{[^}]*max-height: min\(90dvh, 100%\)/);
+  assert.match(css, /\.modal-body \{[^}]*overflow-y: auto/);
+  assert.match(css, /\.modal-actions \{[^}]*position: sticky; bottom: 0/);
+  assert.match(css, /\.picker-list \{[^}]*var\(--modal-vv-height/);
+  const index = read('index.html');
+  assert.match(index, /interactive-widget=resizes-content/);
+  const uiSrc = read('js/ui.js');
+  assert.match(uiSrc, /visualViewport\?\.addEventListener\?\.\('resize', updateModalViewports\)/);
+  assert.match(uiSrc, /scrollIntoView\(\{ block: 'nearest'/);
+  // Chord dialog Enter-to-save kept.
+  const ed = read('js/editor.js');
+  assert.match(ed, /async function chordDialog[\s\S]*?e\.key === 'Enter'[\s\S]*?btn-primary/);
 });
