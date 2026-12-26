@@ -1055,13 +1055,16 @@ export async function addSongToPlaylistDialog(playlist, ctx, scope = 'shared') {
   const renderList = () => {
     const results = searchSongs(ctx.library.songs, search.value).slice(0, 30);
     list.replaceChildren(
-      ...results.map(({ song }) =>
-        h(
+      ...results.map(({ song }) => {
+        const already = playlist.items.some((item) => String(item.songId) === String(song.id));
+        return h(
           'button',
           {
             type: 'button',
             class: 'picker-item',
+            disabled: already,
             onclick: () => {
+              if (already) return;
               playlist.items.push({ songId: song.id, transpose: 0 });
               playlistChanged(ctx, scope);
               closeModal(null);
@@ -1069,9 +1072,11 @@ export async function addSongToPlaylistDialog(playlist, ctx, scope = 'shared') {
             },
           },
           h('span', { dir: 'auto' }, song.title || '(untitled)'),
-          h('span', { class: 'key-chip' }, song.originalKey || ''),
-        ),
-      ),
+          already
+            ? h('span', { class: 'hint' }, '✓ Already in playlist')
+            : h('span', { class: 'key-chip' }, song.originalKey || ''),
+        );
+      }),
     );
     if (!results.length) list.append(h('p', { class: 'hint' }, 'No songs match.'));
   };
@@ -1131,13 +1136,16 @@ export async function addToPlaylistDialog(song, ctx) {
       list.append(h('p', { class: 'hint picker-empty' }, 'No playlists here yet.'));
     }
     for (const playlist of group.playlists) {
+      const already = playlist.items.some((item) => String(item.songId) === String(song.id));
       list.append(
         h(
           'button',
           {
             type: 'button',
             class: 'picker-item',
+            disabled: already,
             onclick: () => {
+              if (already) return;
               playlist.items.push({ songId: song.id, transpose: 0 });
               playlistChanged(ctx, group.scope);
               closeModal(null);
@@ -1145,7 +1153,7 @@ export async function addToPlaylistDialog(song, ctx) {
             },
           },
           h('span', { dir: 'auto' }, playlist.name),
-          h('span', { class: 'hint' }, `${playlist.items.length} songs`),
+          h('span', { class: 'hint' }, already ? '✓ Already added' : `${playlist.items.length} songs`),
         ),
       );
     }

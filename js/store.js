@@ -147,7 +147,8 @@ export function normalizeLocalPlaylists(data) {
       .map((item) => ({
         songId: item.songId,
         transpose: Number(item.transpose ?? item.transposeOffset ?? 0) || 0,
-      }));
+      }))
+      .filter((item, i, arr) => arr.findIndex((x) => String(x.songId) === String(item.songId)) === i);
     out.push({ id, name: String(entry.name ?? '').trim() || '(untitled playlist)', items });
   }
   return out;

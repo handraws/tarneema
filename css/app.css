@@ -344,6 +344,8 @@ a.song-card:hover { border-color: var(--accent); }
   border-radius: 10px; padding: 0.6rem 0.8rem; cursor: pointer; text-align: start;
 }
 .picker-item:hover { border-color: var(--accent); }
+.picker-item:disabled { opacity: 0.55; cursor: default; }
+.picker-item:disabled:hover { border-color: var(--border); }
 
 /* ---------- Modal ---------- */
 .modal-backdrop {

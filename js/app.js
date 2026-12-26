@@ -113,6 +113,14 @@ function normalizeLibrary(data) {
           transpose: entry.transpose ?? entry.transposeOffset ?? 0,
         }));
     }
+    // A song appears at most once per playlist (keep first + its key).
+    const seenSongs = new Set();
+    playlist.items = playlist.items.filter((item) => {
+      const k = String(item.songId);
+      if (seenSongs.has(k)) return false;
+      seenSongs.add(k);
+      return true;
+    });
   }
   // Spread first so unknown fields from the export survive a save round-trip.
   return {
