@@ -34,6 +34,7 @@ import {
   addSongDialog,
   newPlaylistDialog,
   playlistBar,
+  playlistMenu,
   playlistItemControls,
   addToPlaylistDialog,
   resetEditorSelection,
@@ -1303,9 +1304,9 @@ function playlistView(id) {
   wrap.append(
     h('div', { class: 'song-topbar' },
       h('a', { class: 'btn btn-small btn-ghost back-link', href: '#/playlists' }, '‹ Playlists')),
-    h('h1', { class: 'view-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
-    h('p', { class: 'hint playlist-scope-note' },
-      'My playlist — saved only on this device, works offline.'),
+    h('div', { class: 'playlist-title-row' },
+      h('h1', { class: 'view-title playlist-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
+      playlistMenu(playlist, ctx)),
   );
   wrap.append(playlistBar(playlist, ctx, scope));
   if (!playlist.items.length) {

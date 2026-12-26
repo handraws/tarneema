@@ -930,60 +930,76 @@ export async function newPlaylistDialog(ctx) {
 }
 
 export function playlistBar(playlist, ctx) {
-  const changed = () => {
-    playlistChanged(ctx);
-    ctx.rerender();
-  };
   return h(
     'div',
     { class: 'editor-toolbar' },
-    h('span', { class: 'badge badge-local' }, 'My playlist · this device only'),
-    h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn btn-small',
-        onclick: async () => {
-          const name = await promptText({ title: 'Rename playlist', label: 'Playlist name', value: playlist.name });
-          if (name && name.trim()) {
-            playlist.name = name.trim();
-            changed();
-          }
-        },
-      },
-      'Rename',
-    ),
     h(
       'button',
       { type: 'button', class: 'btn btn-small btn-primary', onclick: () => addSongToPlaylistDialog(playlist, ctx) },
       '+ Add song',
     ),
-    h('span', { class: 'editor-toolbar-spacer' }),
-    h('span', { class: 'hint' }, 'Saved on this device'),
-    h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn btn-small btn-danger',
-        onclick: async () => {
-          const ok = await confirmDialog({
-            title: 'Delete playlist?',
-            message: `Delete “${playlist.name}” from this device? The songs themselves stay in the library.`,
-            confirmLabel: 'Delete playlist',
-            danger: true,
-          });
-          if (ok) {
-            const list = playlistList(ctx);
-            const at = list.findIndex((p) => String(p.id) === String(playlist.id));
-            if (at >= 0) list.splice(at, 1);
-            playlistChanged(ctx);
-            ctx.navigate('#/playlists');
-          }
-        },
-      },
-      'Delete playlist',
-    ),
   );
+}
+
+/** ⋮ menu next to the playlist name: Rename / Delete playlist. */
+export function playlistMenu(playlist, ctx) {
+  const menu = h('div', { class: 'playlist-menu', role: 'menu', hidden: true });
+  const close = () => {
+    menu.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onOutside, true);
+    document.removeEventListener('keydown', onKey, true);
+  };
+  const onOutside = (e) => { if (!wrap.contains(e.target)) close(); };
+  const onKey = (e) => { if (e.key === 'Escape') { close(); toggle.focus(); } };
+  const item = (label, danger, onclick) => h('button', {
+    type: 'button',
+    class: `playlist-menu-item${danger ? ' playlist-menu-item-danger' : ''}`,
+    role: 'menuitem',
+    onclick: async () => { close(); await onclick(); },
+  }, label);
+  menu.append(
+    item('Rename', false, async () => {
+      const name = await promptText({ title: 'Rename playlist', label: 'Playlist name', value: playlist.name });
+      if (name && name.trim()) {
+        playlist.name = name.trim();
+        playlistChanged(ctx);
+        ctx.rerender();
+      }
+    }),
+    item('Delete playlist', true, async () => {
+      const ok = await confirmDialog({
+        title: 'Delete playlist?',
+        message: `Delete “${playlist.name}” from this device? The songs themselves stay in the library.`,
+        confirmLabel: 'Delete playlist',
+        danger: true,
+      });
+      if (ok) {
+        const list = playlistList(ctx);
+        const at = list.findIndex((p) => String(p.id) === String(playlist.id));
+        if (at >= 0) list.splice(at, 1);
+        playlistChanged(ctx);
+        ctx.navigate('#/playlists');
+      }
+    }),
+  );
+  const toggle = h('button', {
+    type: 'button',
+    class: 'btn btn-ghost playlist-menu-toggle',
+    'aria-label': 'Playlist options',
+    'aria-haspopup': 'menu',
+    'aria-expanded': 'false',
+    onclick: () => {
+      if (menu.hidden) {
+        menu.hidden = false;
+        toggle.setAttribute('aria-expanded', 'true');
+        document.addEventListener('pointerdown', onOutside, true);
+        document.addEventListener('keydown', onKey, true);
+      } else close();
+    },
+  }, '⋮');
+  const wrap = h('div', { class: 'playlist-menu-wrap' }, toggle, menu);
+  return wrap;
 }
 
 /** Per-item controls: playing-key picker, reorder, remove. */
@@ -1089,7 +1105,6 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
     body: h(
       'div',
       {},
-      h('p', { class: 'hint' }, 'My playlist — saved only on this device.'),
       field('Search', search),
       list,
     ),
