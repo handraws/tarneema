@@ -752,7 +752,16 @@ a.song-card:hover { border-color: var(--accent); }
   min-height: 44px; -webkit-tap-highlight-color: transparent;
 }
 .key-pill-arrow { min-width: 38px; font-size: 1.3rem; line-height: 1; }
-.key-pill-value { min-width: 2.6em; padding: 0 0.15rem; font-size: 1rem; }
+.key-pill-value {
+  min-width: 3.1em; padding: 0.15rem 0.15rem; font-size: 1rem;
+  flex-direction: column; gap: 0; line-height: 1.12;
+}
+.key-pill-name { font-size: 1rem; }
+.key-pill-sub {
+  font-size: 0.62rem; font-weight: 700; letter-spacing: 0.01em;
+  color: color-mix(in srgb, var(--accent) 72%, var(--muted));
+  white-space: nowrap;
+}
 .key-pill-arrow:hover, .key-pill-value:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 .key-pill-arrow:active, .key-pill-value:active { background: color-mix(in srgb, var(--accent) 34%, transparent); }
 .playlist-remove-btn {
@@ -766,9 +775,29 @@ a.song-card:hover { border-color: var(--accent); }
 }
 .playlist-remove-btn:hover { border-color: var(--danger); }
 .playlist-remove-btn:active { background: color-mix(in srgb, var(--danger) 22%, var(--danger-bg)); }
-@media (max-width: 420px) {
-  .playlist-item { gap: 0.25rem; padding: 0.4rem 0.35rem; }
-  .playlist-item-link { padding: 0.5rem 0.55rem; gap: 0.45rem; }
-  .key-pill-arrow { min-width: 34px; }
-  .key-pill-value { min-width: 2.3em; }
+/* Phone: slimmer playlist rows (iPad/desktop above unchanged).
+   Narrower handle/pill/remove give the title noticeably more width,
+   so Arabic titles wrap less and more songs fit per screen. */
+@media (max-width: 640px) {
+  .song-list:has(> .playlist-item) { gap: 0.35rem; }
+  .playlist-item { gap: 0.15rem; padding: 0.3rem 0.25rem; }
+  .playlist-item .playlist-drag-handle {
+    min-width: 32px; min-height: 44px; padding: 0.3rem 0.15rem;
+  }
+  .playlist-item .drag-dots { grid-template-columns: repeat(2, 4px); gap: 3px; }
+  .playlist-item .drag-dot { width: 4px; height: 4px; }
+  .playlist-item-link {
+    padding: 0.4rem 0.5rem; gap: 0.4rem; min-height: 44px;
+  }
+  .playlist-item-link .playlist-index { min-width: 1.1em; font-size: 0.85rem; }
+  .playlist-item-link .song-card-title { font-size: 0.98rem; line-height: 1.25; }
+  .playlist-item-link .song-card-artist { font-size: 0.8rem; }
+  .playlist-item-title { padding-inline: 0.2rem; }
+  .key-pill-arrow { min-width: 28px; min-height: 40px; font-size: 1.15rem; }
+  .key-pill-value { min-width: 2.75em; min-height: 40px; padding: 0.1rem 0.05rem; }
+  .key-pill-name { font-size: 0.95rem; }
+  .key-pill-sub { font-size: 0.58rem; }
+  .playlist-remove-btn {
+    min-width: 40px; min-height: 40px; font-size: 1.05rem; border-radius: 10px;
+  }
 }

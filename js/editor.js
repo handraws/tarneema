@@ -1204,19 +1204,23 @@ export function stepTranspose(transpose, delta) {
 export function playlistKeyPill(playlist, index, song, ctx) {
   const item = playlist.items[index];
   const changed = () => { playlistChanged(ctx); ctx.rerender(); };
-  const playingKey = transposeKey(song.originalKey || 'C', item.transpose || 0);
+  const transpose = item.transpose || 0;
+  const playingKey = transposeKey(song.originalKey || 'C', transpose);
+  const offsetLabel = transpose === 0 ? 'Original' : (transpose > 0 ? `+${transpose}` : `${transpose}`);
   const step = (delta) => () => {
     item.transpose = stepTranspose(item.transpose || 0, delta);
     changed();
   };
-  return h('span', { class: 'playlist-key-pill', role: 'group', 'aria-label': `Playing key ${playingKey}` },
+  return h('span', { class: 'playlist-key-pill', role: 'group', 'aria-label': `Playing key ${playingKey}, ${offsetLabel}` },
     h('button', { type: 'button', class: 'key-pill-arrow', 'aria-label': 'Lower key', title: 'Lower key', onclick: step(-1) }, '‹'),
     h('button', {
       type: 'button', class: 'key-pill-value',
-      'aria-label': `Playing key ${playingKey}. Tap to reset to original key ${normalizeKey(song.originalKey || 'C')}`,
+      'aria-label': `Playing key ${playingKey}, ${transpose === 0 ? 'original key' : `${offsetLabel} semitones`}. Tap to reset to original key ${normalizeKey(song.originalKey || 'C')}`,
       title: 'Tap to reset to original key',
       onclick: () => { if (item.transpose) { item.transpose = 0; changed(); } },
-    }, playingKey),
+    },
+      h('span', { class: 'key-pill-name' }, playingKey),
+      h('span', { class: 'key-pill-sub' }, offsetLabel)),
     h('button', { type: 'button', class: 'key-pill-arrow', 'aria-label': 'Raise key', title: 'Raise key', onclick: step(1) }, '›'),
   );
 }
