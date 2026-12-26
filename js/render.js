@@ -154,8 +154,13 @@ export function renderLine(line, opts = {}) {
               type: 'button',
               class: `chord chord-editable${isSelected ? ' chord-selected' : ''}`,
               dataset: { s: sectionIndex, l: lineIndex, seg: segIndex, c: chordIndex },
-              'aria-label': `Chord ${label}. Tap to select, then tap a word to move it.`,
-              onclick: (e) => onChordTap && onChordTap(sectionIndex, lineIndex, segIndex, chordIndex, e),
+              'aria-label': isSelected
+                ? `Chord ${label}, selected. Tap again to edit it, tap a word to move it, or tap another chord to swap.`
+                : `Chord ${label}. Tap to select, then tap a word to move it or another chord to swap.`,
+              onclick: (e) => {
+                e.stopPropagation();
+                if (onChordTap) onChordTap(sectionIndex, lineIndex, segIndex, chordIndex, e);
+              },
             },
             label,
           ),

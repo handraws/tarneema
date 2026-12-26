@@ -654,7 +654,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v36'/);
+  assert.match(sw, /CACHE_VERSION = 'v37'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -775,4 +775,54 @@ test('editor help: collapsed by default, toggle expands and persists', () => {
   assert.equal(body.hidden, true);
   const third = editor.editorInstructions();
   assert.equal(third.querySelector('.editor-instructions-body').hidden, true, 'collapse persisted too');
+});
+
+test('chord swap: same-line pair, cross-section, multi-chord slot, undo', () => {
+  const mk = () => ({
+    id: 'swap', title: 'Swap', language: 'ar', originalKey: 'Em',
+    sections: [
+      { label: 'مقطع 1', lines: [[
+        { text: 'أول', chords: ['Em'] },
+        { text: 'آخر', chords: ['B7'] },
+        { text: 'نهاية', chords: ['G'] },
+      ]] },
+      { label: 'قرار', lines: [[
+        { text: 'قرار', chords: ['Am', 'C'] },
+        { text: 'ثاني', chords: ['D'] },
+      ]] },
+    ],
+  });
+  // Same line: line ends B7 then G -> tap G, tap B7 -> G then B7.
+  let s = mk();
+  assert.equal(editor.swapChords(s, { s: 0, l: 0, seg: 2, c: 0 }, { s: 0, l: 0, seg: 1, c: 0 }), true);
+  assert.deepEqual(s.sections[0].lines[0].map((x) => x.chords), [['Em'], ['G'], ['B7']]);
+  // Cross-section.
+  s = mk();
+  assert.equal(editor.swapChords(s, { s: 0, l: 0, seg: 0, c: 0 }, { s: 1, l: 0, seg: 1, c: 0 }), true);
+  assert.deepEqual(s.sections[0].lines[0][0].chords, ['D']);
+  assert.deepEqual(s.sections[1].lines[0][1].chords, ['Em']);
+  // Multi-chord segment: exact slot only, sibling chord untouched.
+  s = mk();
+  assert.equal(editor.swapChords(s, { s: 1, l: 0, seg: 0, c: 1 }, { s: 1, l: 0, seg: 1, c: 0 }), true);
+  assert.deepEqual(s.sections[1].lines[0][0].chords, ['Am', 'D']);
+  assert.deepEqual(s.sections[1].lines[0][1].chords, ['C']);
+  // Same slot / out of range: no-op.
+  s = mk();
+  assert.equal(editor.swapChords(s, { s: 0, l: 0, seg: 1, c: 0 }, { s: 0, l: 0, seg: 1, c: 0 }), false);
+  assert.equal(editor.swapChords(s, { s: 0, l: 0, seg: 9, c: 0 }, { s: 0, l: 0, seg: 1, c: 0 }), false);
+  assert.deepEqual(s.sections[0].lines[0].map((x) => x.chords), [['Em'], ['B7'], ['G']]);
+  // Undo: one history commit restores pre-swap state in one step.
+  s = mk();
+  const history = editor.createUndoHistory(s);
+  editor.swapChords(s, { s: 0, l: 0, seg: 2, c: 0 }, { s: 0, l: 0, seg: 1, c: 0 });
+  assert.equal(editor.historyCommit(history, s), true);
+  assert.equal(history.stack.length, 1, 'swap is a single undo step');
+  const restored = editor.historyUndo(history);
+  assert.deepEqual(restored.sections[0].lines[0].map((x) => x.chords), [['Em'], ['B7'], ['G']]);
+  // Handler wiring: swap deselects, tap-selected edits, help mentions swap.
+  const ed = read('js/editor.js');
+  assert.match(ed, /swapChords\(song, selected, \{ s, l, seg, c \}\)/);
+  assert.match(ed, /selected = null;\s*\n\s*changed\(\);\s*\n\s*return;/, 'deselect after swap');
+  assert.match(ed, /tap another chord to swap/);
+  assert.match(ed, /Tap the selected chord again to edit it/);
 });

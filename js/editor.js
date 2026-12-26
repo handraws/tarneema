@@ -58,6 +58,26 @@ export function splitSectionAtLine(song, sectionIndex, lineIndex, label = '') {
 }
 
 /**
+ * Swap two chords' anchor slots: each chord text moves to the other's
+ * segment/chord-index, so multi-chord segments swap the exact slot and
+ * everything else (lyrics, other chords) stays put. Positions are
+ * { s, l, seg, c }. Returns false for the same slot or out-of-range
+ * positions. Pure (no DOM) so it can be unit-tested.
+ */
+export function swapChords(song, a, b) {
+  if (!song || !a || !b) return false;
+  if (a.s === b.s && a.l === b.l && a.seg === b.seg && a.c === b.c) return false;
+  const segA = song.sections?.[a.s]?.lines?.[a.l]?.[a.seg];
+  const segB = song.sections?.[b.s]?.lines?.[b.l]?.[b.seg];
+  if (!segA || !segB) return false;
+  if (!Array.isArray(segA.chords) || !Array.isArray(segB.chords)) return false;
+  if (a.c < 0 || a.c >= segA.chords.length) return false;
+  if (b.c < 0 || b.c >= segB.chords.length) return false;
+  [segA.chords[a.c], segB.chords[b.c]] = [segB.chords[b.c], segA.chords[a.c]];
+  return true;
+}
+
+/**
  * Merge section `sectionIndex` into the previous section: its lines are
  * appended to the previous section (keeping the previous label; the
  * merged section's label is discarded), reversing a split. Line/
@@ -429,7 +449,8 @@ export function editorInstructions() {
     h(
       'ul',
       { class: 'editor-instructions-list' },
-      row('Chords', 'tap a chord to select it, then tap a word to move it there (or drag it). ' +
+      row('Chords', 'tap a chord to select it, then tap a word to move it there (or drag it), ' +
+        'or tap another chord to swap the two. Tap the selected chord again to edit it. ' +
         'Edit chord / Delete chord / Deselect float at the bottom while a chord is selected. ' +
         'Use + above a word to add a chord. Editing is in the original key.'),
       row('Lyrics', 'tap a word to edit it (Save, Add word after, or Delete word).'),
@@ -738,7 +759,7 @@ export function renderSongEditor(librarySong, ctx) {
           { class: 'selected-chord-label' },
           'Selected ',
           h('strong', { dir: 'ltr' }, chord),
-          h('span', { class: 'selected-chord-hint' }, ' — tap a word to move it'),
+          h('span', { class: 'selected-chord-hint' }, ' — tap a word to move it, or another chord to swap'),
         ),
         h(
           'button',
@@ -808,13 +829,33 @@ export function renderSongEditor(librarySong, ctx) {
     return true;
   };
 
-  const onChordTap = (s, l, seg, c) => {
+  const onChordTap = async (s, l, seg, c, e) => {
+    // A chord tap never falls through to the word/segment handlers.
+    e?.stopPropagation?.();
     if (Date.now() < suppressChordClickUntil) return;
     if (selected && selected.s === s && selected.l === l && selected.seg === seg && selected.c === c) {
-      selected = null;
-    } else {
-      selected = { s, l, seg, c };
+      // Tap the selected chord again: edit it (same as Edit chord pill).
+      const chord = segAt(s, l, seg)?.chords[c];
+      if (chord === undefined) return;
+      const next = await chordDialog('Edit chord', chord);
+      if (next && next !== chord) {
+        segAt(s, l, seg).chords[c] = next;
+        changed();
+      }
+      return;
     }
+    if (selected) {
+      // Tap a different chord: swap the two anchor slots, then deselect.
+      // One changed() call = one undo step, draft-only until Done editing.
+      if (swapChords(song, selected, { s, l, seg, c })) {
+        selected = null;
+        changed();
+        return;
+      }
+      // Stale selection (chord gone): fall through and select this one.
+      selected = null;
+    }
+    selected = { s, l, seg, c };
     ctx.rerender();
   };
 
