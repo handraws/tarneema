@@ -5,6 +5,7 @@
 //   #/note?pl=:pid&i=1     (a playlist note, as a stop between songs)
 //   #/playlists
 //   #/playlist/:id          (local-… My playlist on this device only)
+//   #/duplicates            (admin only — duplicate-song review queue)
 
 import { h, openModal, confirmDialog, field } from './ui.js';
 import { renderSections, transposePill, songDirection, currentKeyOf } from './render.js';
@@ -59,6 +60,7 @@ import {
   draftTitleIssue,
 } from './editor.js';
 import { openStage } from './stage.js';
+import { duplicatesView, visibleDuplicateGroups } from './duplicates.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -80,6 +82,8 @@ let autoSaveTimer = null;
 let lastRouteKey = '';
 let sidebarOpen = false;
 let localPlaylists = []; // "My playlists" — this device only, never synced
+let duplicateGroups = []; // audit groups from data/duplicates.json (admin screen)
+let duplicatesLoaded = false;
 
 const libraryState = { query: '', keys: [], keysOpen: false, status: '', limit: 200 };
 const songView = { key: '', transpose: 0, viewMenuOpen: false };
@@ -260,6 +264,10 @@ function normalizeLibrary(data) {
     updatedAt: lib.updatedAt ?? null,
     songs: Array.isArray(lib.songs) ? lib.songs : [],
     playlists,
+    // Resolved duplicate-group keys sync with the library (admin decisions).
+    duplicatesResolved: Array.isArray(lib.duplicatesResolved)
+      ? lib.duplicatesResolved.map(String)
+      : [],
   };
 }
 
@@ -511,6 +519,16 @@ async function loadAll() {
     fetched = await idbGetLibrary();
     if (fetched) fetched = normalizeLibrary(fetched);
   }
+
+  // Duplicate-review groups (admin screen data; best-effort so a deploy
+  // without the file still loads — the screen just shows none).
+  try {
+    const dupData = await fetchJSON('data/duplicates.json');
+    duplicateGroups = Array.isArray(dupData?.groups) ? dupData.groups : [];
+  } catch {
+    duplicateGroups = [];
+  }
+  duplicatesLoaded = true;
 
   // My playlists live outside the shared library: library updates, admin
   // saves and the offline queue never touch them.
@@ -777,7 +795,11 @@ function currentSongId() {
 function renderHeader() {
   const header = document.getElementById('app-header');
   const { parts } = currentRoute();
-  const section = ['playlists', 'playlist', 'note'].includes(parts[0]) ? 'playlists' : 'library';
+  const section = ['playlists', 'playlist', 'note'].includes(parts[0])
+    ? 'playlists'
+    : parts[0] === 'duplicates'
+      ? 'duplicates'
+      : 'library';
   const admin = isAdmin();
   const closeSidebar = () => {
     if (!sidebarOpen) return;
@@ -903,6 +925,17 @@ function renderHeader() {
               { class: 'sidebar-nav', 'aria-label': 'Main' },
               navItem('#/', 'Library', section === 'library'),
               navItem('#/playlists', 'Playlists', section === 'playlists'),
+              // Duplicates review is admin-only: public viewers never
+              // see the entry (or the screen — see routing).
+              admin
+                ? navItem(
+                    '#/duplicates',
+                    duplicatesLoaded
+                      ? `Duplicates (${visibleDuplicateGroups(duplicateGroups, library.songs, library.duplicatesResolved).length})`
+                      : 'Duplicates',
+                    section === 'duplicates',
+                  )
+                : null,
             ),
             h(
               'div',
@@ -1849,7 +1882,20 @@ function render() {
   else if (parts[0] === 'note') view = noteViewEl(params);
   else if (parts[0] === 'playlists') view = playlistsView();
   else if (parts[0] === 'playlist' && parts[1]) view = playlistView(parts[1]);
-  else view = libraryView();
+  else if (parts[0] === 'duplicates' && isAdmin()) {
+    view = duplicatesView({
+      library,
+      localPlaylists,
+      persistLocalPlaylists,
+      markDirty,
+      // Decisions sync immediately, like Done editing (offline queues,
+      // failure keeps the header Save for retry).
+      saveNow: () => { if (dirty) void saveChanges(); },
+      rerender: () => render(),
+      groups: duplicateGroups,
+      groupsLoaded: duplicatesLoaded,
+    });
+  } else view = libraryView();
   main.replaceChildren(view);
   if (routeChanged) {
     lastRouteKey = routeKey;

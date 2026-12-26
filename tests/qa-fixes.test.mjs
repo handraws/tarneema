@@ -515,7 +515,7 @@ test('6 chords: invalid rejected, lowercase/FM7/N.C. normalised', () => {
   assert.equal(music.normalizeChord('A7(#9)'), 'A7#9');
 });
 
-test('6 chords: every library token accepted (270), only FM7 respelled', () => {
+test('6 chords: every library token accepted (272), only FM7 respelled', () => {
   const library = JSON.parse(read('data/library.json'));
   const tokens = new Set();
   for (const s of library.songs) {
@@ -525,7 +525,7 @@ test('6 chords: every library token accepted (270), only FM7 respelled', () => {
       }
     }
   }
-  assert.equal(tokens.size, 270);
+  assert.equal(tokens.size, 272);
   for (const token of tokens) {
     const normalized = music.normalizeChord(token);
     assert.ok(normalized, `token rejected: ${token}`);
@@ -654,7 +654,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v39'/);
+  assert.match(sw, /CACHE_VERSION = 'v40'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -905,4 +905,99 @@ test('Done editing auto-saves: changed/delete/add sync, no-change does not', () 
   assert.match(app, /if \(saveAgain\) \{[\s\S]*?if \(dirty\) void saveChanges\(\);/);
   // Help text says Done saves/syncs straight away.
   assert.match(read('js/editor.js'), /saves and syncs everything straight away \(queued if offline\)/);
+});
+
+
+// ---------------------------------------------------------------------------
+// Duplicates review screen (admin only)
+// ---------------------------------------------------------------------------
+
+test('duplicates: visible groups filter resolved/missing, sort high first', async () => {
+  const dup = await import('../js/duplicates.js');
+  const songs = [1, 2, 3, 4, 5, 6].map((id) => ({ id, title: `S${id}`, sections: [] }));
+  const groups = [
+    { key: '5-6', confidence: 'decided', members: [5, 6], recommendedKeepId: 5, maxJaccard: 1 },
+    { key: '3-4', confidence: 'low', members: [3, 4], recommendedKeepId: 3, maxJaccard: 0.2 },
+    { key: '1-2', confidence: 'high', members: [1, 2], recommendedKeepId: 2, maxJaccard: 0.95 },
+    { key: '2-3-99', confidence: 'medium', members: [2, 3, 99], recommendedKeepId: 2, maxJaccard: 0.8 },
+    { key: '4-6', confidence: 'high', members: [4, 6], recommendedKeepId: 4, maxJaccard: 0.9 },
+  ];
+  const visible = dup.visibleDuplicateGroups(groups, songs, ['4-6']);
+  assert.deepEqual(visible.map((g) => g.key), ['1-2', '2-3-99', '3-4', '5-6'],
+    'high first, decided last, resolved hidden');
+  assert.deepEqual(visible[1].members, [2, 3], 'missing member trimmed, group stays');
+  // Deleting down to one member resolves the group by itself.
+  const after = dup.visibleDuplicateGroups(groups, songs.filter((s) => s.id !== 2), []);
+  assert.ok(!after.some((g) => g.key === '1-2'));
+  assert.equal(dup.duplicateGroupKey([690, 529]), '529-690');
+});
+
+test('duplicates: playlist remap replaces, dedupes, keeps notes + playing key', async () => {
+  const dup = await import('../js/duplicates.js');
+  const playlists = [
+    { id: 'local-a', items: [{ songId: 10, transpose: 1 }, { type: 'note', id: 'n1', text: 'x' }] },
+    { id: 'local-b', items: [{ songId: 20, transpose: 0 }, { songId: 10, transpose: 2 }] },
+    { id: 'local-c', items: [{ songId: 30, transpose: 0 }] },
+  ];
+  // Loser key Am, keeper Em: adjust -5 so playing key is unchanged.
+  const remaps = dup.remapPlaylists(playlists, 10, 20, -5);
+  assert.deepEqual(playlists[0].items[0], { songId: 20, transpose: -4 });
+  assert.equal(playlists[0].items[1].type, 'note', 'notes untouched');
+  assert.deepEqual(playlists[1].items, [{ songId: 20, transpose: 0 }],
+    'keeper already present: loser entry dropped, keeper position/key kept');
+  assert.deepEqual(playlists[2].items, [{ songId: 30, transpose: 0 }]);
+  dup.undoRemaps(playlists, remaps);
+  assert.deepEqual(playlists[0].items[0], { songId: 10, transpose: 1 });
+  assert.deepEqual(playlists[1].items, [{ songId: 20, transpose: 0 }, { songId: 10, transpose: 2 }]);
+});
+
+test('duplicates: keep-one deletes + resolves, undo restores everything', async () => {
+  const dup = await import('../js/duplicates.js');
+  const library = {
+    songs: [
+      { id: 1, title: 'A', originalKey: 'Am', sections: [] },
+      { id: 2, title: 'B', originalKey: 'Em', sections: [] },
+      { id: 3, title: 'C', originalKey: 'G', sections: [] },
+    ],
+    playlists: [{ id: 'shared', items: [{ songId: 1, transpose: 0 }] }],
+    duplicatesResolved: [],
+  };
+  const localPlaylists = [{ id: 'local-a', items: [{ songId: 1, transpose: 0 }] }];
+  const record = dup.applyDeleteCopies({
+    library, localPlaylists, keeperId: 2, deleteIds: [1], resolveKey: '1-2',
+  });
+  assert.deepEqual(library.songs.map((s) => s.id), [2, 3]);
+  assert.deepEqual(library.duplicatesResolved, ['1-2']);
+  assert.equal(localPlaylists[0].items[0].songId, 2);
+  assert.equal(localPlaylists[0].items[0].transpose, 5, 'Am playing key kept over Em keeper (Em+5=Am)');
+  assert.equal(library.playlists[0].items[0].songId, 2, 'legacy shared list remapped too');
+  dup.undoDuplicateAction({ library, localPlaylists, record });
+  assert.deepEqual(library.songs.map((s) => s.id), [1, 2, 3], 'song restored in place');
+  assert.deepEqual(library.duplicatesResolved, []);
+  assert.deepEqual(localPlaylists[0].items[0], { songId: 1, transpose: 0 });
+
+  // Keep both: resolve + undo.
+  assert.equal(dup.resolveDuplicateGroup(library, '5-6'), true);
+  assert.equal(dup.resolveDuplicateGroup(library, '5-6'), false, 'no duplicate keys');
+  dup.undoDuplicateAction({ library, localPlaylists, record: { type: 'keep-both', resolvedKey: '5-6' } });
+  assert.deepEqual(library.duplicatesResolved, []);
+});
+
+test('duplicates: shipped data + admin-only wiring', () => {
+  const data = JSON.parse(read('data/duplicates.json'));
+  assert.equal(data.groups.length, 55);
+  for (const g of data.groups) {
+    assert.ok(g.members.length >= 2);
+    assert.ok(g.members.includes(g.recommendedKeepId), `keeper in group ${g.key}`);
+    assert.equal(g.key, [...g.members].sort((a, b) => a - b).join('-'));
+  }
+  const app = read('js/app.js');
+  assert.match(app, /parts\[0\] === 'duplicates' && isAdmin\(\)/, 'route admin-gated');
+  assert.match(app, /admin\s*\n?\s*\? navItem\(\s*\n?\s*'#\/duplicates'/, 'sidebar entry admin-only');
+  const dupSrc = read('js/duplicates.js');
+  assert.match(dupSrc, /left to review/);
+  assert.match(dupSrc, /Previously: keep both/);
+  const sw = read('sw.js');
+  assert.match(sw, /js\/duplicates\.js/);
+  assert.match(sw, /data\/duplicates\.json/);
 });

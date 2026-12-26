@@ -19,7 +19,7 @@
 //   an update finishes installing); install also skipWaiting()s, and
 //   activate claims clients, so updates apply without a manual reload.
 
-const CACHE_VERSION = 'v39';
+const CACHE_VERSION = 'v40';
 const CACHE = `tarneema-${CACHE_VERSION}`;
 
 const SHELL = [
@@ -35,6 +35,7 @@ const SHELL = [
   'js/music.js',
   'js/store.js',
   'js/github.js',
+  'js/duplicates.js',
   'manifest.webmanifest',
   'config.json',
   'icons/icon.svg',
@@ -58,6 +59,11 @@ self.addEventListener('install', (event) => {
         await cache.add(new Request('data/library.json', { cache: 'no-store' }));
       } catch {
         /* library not deployed yet — it will cache on first fetch */
+      }
+      try {
+        await cache.add(new Request('data/duplicates.json', { cache: 'no-store' }));
+      } catch {
+        /* duplicates data not deployed yet — admin screen shows none */
       }
       await self.skipWaiting();
     })(),
@@ -87,7 +93,7 @@ function isLibraryRequest(url) {
 }
 
 function isDataRequest(url) {
-  return isLibraryRequest(url) || url.pathname.endsWith('/config.json');
+  return isLibraryRequest(url) || url.pathname.endsWith('/config.json') || url.pathname.endsWith('/data/duplicates.json');
 }
 
 async function notifyLibraryUpdated() {

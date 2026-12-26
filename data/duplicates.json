@@ -1,0 +1,1313 @@
+{
+ "version": 1,
+ "generatedFrom": "chord-order-audit 2026-12-27",
+ "groups": [
+  {
+   "key": "529-690",
+   "confidence": "decided",
+   "members": [
+    529,
+    690
+   ],
+   "recommendedKeepId": 529,
+   "decidedKeepBothPairs": [
+    [
+     529,
+     690
+    ]
+   ],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line",
+    "title-containment"
+   ],
+   "maxJaccard": 1.0,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "529": "white-taranim",
+    "690": "white-taranim"
+   }
+  },
+  {
+   "key": "586-624",
+   "confidence": "decided",
+   "members": [
+    586,
+    624
+   ],
+   "recommendedKeepId": 586,
+   "decidedKeepBothPairs": [
+    [
+     586,
+     624
+    ]
+   ],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line"
+   ],
+   "maxJaccard": 1.0,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "586": "white-taranim",
+    "624": "white-taranim"
+   }
+  },
+  {
+   "key": "156-157",
+   "confidence": "high",
+   "members": [
+    156,
+    157
+   ],
+   "recommendedKeepId": 157,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85",
+    "title-containment"
+   ],
+   "maxJaccard": 1.0,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "156": "other",
+    "157": "other"
+   }
+  },
+  {
+   "key": "168-206",
+   "confidence": "high",
+   "members": [
+    168,
+    206
+   ],
+   "recommendedKeepId": 206,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line"
+   ],
+   "maxJaccard": 1.0,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "168": "other",
+    "206": "other"
+   }
+  },
+  {
+   "key": "444-635-1021",
+   "confidence": "high",
+   "members": [
+    444,
+    635,
+    1021
+   ],
+   "recommendedKeepId": 444,
+   "decidedKeepBothPairs": [
+    [
+     444,
+     635
+    ]
+   ],
+   "warnings": [
+    "decided-keep-both pair inside larger group; extra member(s) still need review, do not delete decided pair",
+    "id 1021 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 444 is not fullest by lines/chords (see [1021]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line",
+    "title-containment"
+   ],
+   "maxJaccard": 1.0,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "444": "white-taranim",
+    "635": "white-taranim",
+    "1021": "other"
+   }
+  },
+  {
+   "key": "521-838-1016",
+   "confidence": "high",
+   "members": [
+    521,
+    838,
+    1016
+   ],
+   "recommendedKeepId": 521,
+   "decidedKeepBothPairs": [
+    [
+     521,
+     1016
+    ]
+   ],
+   "warnings": [
+    "decided-keep-both pair inside larger group; extra member(s) still need review, do not delete decided pair",
+    "id 838 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line",
+    "title-containment"
+   ],
+   "maxJaccard": 1.0,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "521": "white-taranim",
+    "838": "other",
+    "1016": "white-taranim"
+   }
+  },
+  {
+   "key": "520-561",
+   "confidence": "high",
+   "members": [
+    520,
+    561
+   ],
+   "recommendedKeepId": 520,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "keeper 520 is not fullest by lines/chords (see [561]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "title-containment"
+   ],
+   "maxJaccard": 0.96,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "520": "white-taranim",
+    "561": "other"
+   }
+  },
+  {
+   "key": "1-324-1069",
+   "confidence": "high",
+   "members": [
+    1,
+    324,
+    1069
+   ],
+   "recommendedKeepId": 1069,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 324 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line",
+    "title-containment"
+   ],
+   "maxJaccard": 0.951,
+   "maxContainment": 0.983,
+   "sourceClassById": {
+    "1": "unknown",
+    "324": "other",
+    "1069": "my-chords"
+   }
+  },
+  {
+   "key": "44-134",
+   "confidence": "high",
+   "members": [
+    44,
+    134
+   ],
+   "recommendedKeepId": 44,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line",
+    "title-containment"
+   ],
+   "maxJaccard": 0.889,
+   "maxContainment": 0.941,
+   "sourceClassById": {
+    "44": "other",
+    "134": "other"
+   }
+  },
+  {
+   "key": "564-813",
+   "confidence": "high",
+   "members": [
+    564,
+    813
+   ],
+   "recommendedKeepId": 813,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85",
+    "title-spacing-variant"
+   ],
+   "maxJaccard": 0.868,
+   "maxContainment": 0.943,
+   "sourceClassById": {
+    "564": "black",
+    "813": "other"
+   }
+  },
+  {
+   "key": "148-937",
+   "confidence": "medium",
+   "members": [
+    148,
+    937
+   ],
+   "recommendedKeepId": 937,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "keeper 937 is not fullest by lines/chords (see [148]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.833,
+   "maxContainment": 0.926,
+   "sourceClassById": {
+    "148": "black",
+    "937": "other"
+   }
+  },
+  {
+   "key": "180-850",
+   "confidence": "medium",
+   "members": [
+    180,
+    850
+   ],
+   "recommendedKeepId": 180,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "keeper 180 is not fullest by lines/chords (see [850]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "title-containment"
+   ],
+   "maxJaccard": 0.831,
+   "maxContainment": 0.908,
+   "sourceClassById": {
+    "180": "other",
+    "850": "other"
+   }
+  },
+  {
+   "key": "873-991",
+   "confidence": "medium",
+   "members": [
+    873,
+    991
+   ],
+   "recommendedKeepId": 873,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.828,
+   "maxContainment": 0.914,
+   "sourceClassById": {
+    "873": "other",
+    "991": "other"
+   }
+  },
+  {
+   "key": "22-964",
+   "confidence": "medium",
+   "members": [
+    22,
+    964
+   ],
+   "recommendedKeepId": 22,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.82,
+   "maxContainment": 0.932,
+   "sourceClassById": {
+    "22": "other",
+    "964": "other"
+   }
+  },
+  {
+   "key": "128-1096",
+   "confidence": "medium",
+   "members": [
+    128,
+    1096
+   ],
+   "recommendedKeepId": 1096,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "keeper 1096 is not fullest by lines/chords (see [128]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line"
+   ],
+   "maxJaccard": 0.781,
+   "maxContainment": 0.893,
+   "sourceClassById": {
+    "128": "other",
+    "1096": "my-chords"
+   }
+  },
+  {
+   "key": "468-1000",
+   "confidence": "medium",
+   "members": [
+    468,
+    1000
+   ],
+   "recommendedKeepId": 1000,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line"
+   ],
+   "maxJaccard": 0.629,
+   "maxContainment": 0.957,
+   "sourceClassById": {
+    "468": "other",
+    "1000": "other"
+   }
+  },
+  {
+   "key": "13-48-61",
+   "confidence": "medium",
+   "members": [
+    13,
+    48,
+    61
+   ],
+   "recommendedKeepId": 48,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85",
+    "title-containment"
+   ],
+   "maxJaccard": 0.627,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "13": "other",
+    "48": "other",
+    "61": "other"
+   }
+  },
+  {
+   "key": "555-655",
+   "confidence": "medium",
+   "members": [
+    555,
+    655
+   ],
+   "recommendedKeepId": 555,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 555 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 655 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "same-first-line"
+   ],
+   "maxJaccard": 0.583,
+   "maxContainment": 0.824,
+   "sourceClassById": {
+    "555": "my-chords",
+    "655": "other"
+   }
+  },
+  {
+   "key": "176-1045",
+   "confidence": "medium",
+   "members": [
+    176,
+    1045
+   ],
+   "recommendedKeepId": 1045,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.556,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "176": "other",
+    "1045": "other"
+   }
+  },
+  {
+   "key": "70-71-72-533",
+   "confidence": "medium",
+   "members": [
+    70,
+    71,
+    72,
+    533
+   ],
+   "recommendedKeepId": 72,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 72 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 533 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "title-containment"
+   ],
+   "maxJaccard": 0.514,
+   "maxContainment": 0.857,
+   "sourceClassById": {
+    "70": "other",
+    "71": "white-taranim",
+    "72": "white-taranim",
+    "533": "other"
+   }
+  },
+  {
+   "key": "570-825",
+   "confidence": "medium",
+   "members": [
+    570,
+    825
+   ],
+   "recommendedKeepId": 570,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.5,
+   "maxContainment": 0.893,
+   "sourceClassById": {
+    "570": "other",
+    "825": "other"
+   }
+  },
+  {
+   "key": "313-409",
+   "confidence": "medium",
+   "members": [
+    313,
+    409
+   ],
+   "recommendedKeepId": 409,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.483,
+   "maxContainment": 0.933,
+   "sourceClassById": {
+    "313": "black",
+    "409": "other"
+   }
+  },
+  {
+   "key": "369-720",
+   "confidence": "medium",
+   "members": [
+    369,
+    720
+   ],
+   "recommendedKeepId": 369,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "keeper 369 is not fullest by lines/chords (see [720]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "title-containment"
+   ],
+   "maxJaccard": 0.436,
+   "maxContainment": 0.944,
+   "sourceClassById": {
+    "369": "white-taranim",
+    "720": "other"
+   }
+  },
+  {
+   "key": "552-557-671",
+   "confidence": "medium",
+   "members": [
+    552,
+    557,
+    671
+   ],
+   "recommendedKeepId": 552,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 671 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 552 is not fullest by lines/chords (see [557, 671]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "same-first-line",
+    "title-containment"
+   ],
+   "maxJaccard": 0.348,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "552": "white-taranim",
+    "557": "other",
+    "671": "other"
+   }
+  },
+  {
+   "key": "511-1200",
+   "confidence": "medium",
+   "members": [
+    511,
+    1200
+   ],
+   "recommendedKeepId": 1200,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "keeper 1200 is not fullest by lines/chords (see [511]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "lyric-similarity>0.85",
+    "title-containment"
+   ],
+   "maxJaccard": 0.345,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "511": "other",
+    "1200": "my-chords"
+   }
+  },
+  {
+   "key": "335-1017",
+   "confidence": "medium",
+   "members": [
+    335,
+    1017
+   ],
+   "recommendedKeepId": 335,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.325,
+   "maxContainment": 0.929,
+   "sourceClassById": {
+    "335": "other",
+    "1017": "black"
+   }
+  },
+  {
+   "key": "1018-1184",
+   "confidence": "medium",
+   "members": [
+    1018,
+    1184
+   ],
+   "recommendedKeepId": 1184,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.303,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "1018": "black",
+    "1184": "other"
+   }
+  },
+  {
+   "key": "256-448",
+   "confidence": "medium",
+   "members": [
+    256,
+    448
+   ],
+   "recommendedKeepId": 448,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.298,
+   "maxContainment": 0.933,
+   "sourceClassById": {
+    "256": "white-taranim",
+    "448": "my-chords"
+   }
+  },
+  {
+   "key": "7-347",
+   "confidence": "medium",
+   "members": [
+    7,
+    347
+   ],
+   "recommendedKeepId": 7,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.147,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "7": "white-taranim",
+    "347": "white-taranim"
+   }
+  },
+  {
+   "key": "700-1174",
+   "confidence": "medium",
+   "members": [
+    700,
+    1174
+   ],
+   "recommendedKeepId": 700,
+   "decidedKeepBothPairs": [],
+   "warnings": [],
+   "types": [
+    "lyric-similarity>0.85"
+   ],
+   "maxJaccard": 0.058,
+   "maxContainment": 1.0,
+   "sourceClassById": {
+    "700": "white-taranim",
+    "1174": "other"
+   }
+  },
+  {
+   "key": "567-1202",
+   "confidence": "medium",
+   "members": [
+    567,
+    1202
+   ],
+   "recommendedKeepId": 1202,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 567 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 1202 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "same-first-line"
+   ],
+   "maxJaccard": 0.054,
+   "maxContainment": 0.129,
+   "sourceClassById": {
+    "567": "other",
+    "1202": "my-chords"
+   }
+  },
+  {
+   "key": "191-1201",
+   "confidence": "low",
+   "members": [
+    191,
+    1201
+   ],
+   "recommendedKeepId": 1201,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 191 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 1201 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.606,
+   "maxContainment": 0.769,
+   "sourceClassById": {
+    "191": "other",
+    "1201": "other"
+   }
+  },
+  {
+   "key": "218-219-384-618-750-766",
+   "confidence": "low",
+   "members": [
+    218,
+    219,
+    384,
+    618,
+    750,
+    766
+   ],
+   "recommendedKeepId": 750,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 218 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 219 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 384 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 618 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 750 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 766 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 750 is not fullest by lines/chords (see [218]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.429,
+   "maxContainment": 0.818,
+   "sourceClassById": {
+    "218": "other",
+    "219": "other",
+    "384": "other",
+    "618": "other",
+    "750": "white-taranim",
+    "766": "white-taranim"
+   }
+  },
+  {
+   "key": "780-1109",
+   "confidence": "low",
+   "members": [
+    780,
+    1109
+   ],
+   "recommendedKeepId": 1109,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 780 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 1109 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.353,
+   "maxContainment": 0.667,
+   "sourceClassById": {
+    "780": "other",
+    "1109": "my-chords"
+   }
+  },
+  {
+   "key": "112-472-599-776-1171",
+   "confidence": "low",
+   "members": [
+    112,
+    472,
+    599,
+    776,
+    1171
+   ],
+   "recommendedKeepId": 1171,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 112 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 472 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 599 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 776 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 1171 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.158,
+   "maxContainment": 0.375,
+   "sourceClassById": {
+    "112": "white-taranim",
+    "472": "other",
+    "599": "white-taranim",
+    "776": "white-taranim",
+    "1171": "my-chords"
+   }
+  },
+  {
+   "key": "67-246-654",
+   "confidence": "low",
+   "members": [
+    67,
+    246,
+    654
+   ],
+   "recommendedKeepId": 67,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 67 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 246 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 654 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 67 is not fullest by lines/chords (see [654]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.143,
+   "maxContainment": 0.4,
+   "sourceClassById": {
+    "67": "white-taranim",
+    "246": "other",
+    "654": "other"
+   }
+  },
+  {
+   "key": "523-729",
+   "confidence": "low",
+   "members": [
+    523,
+    729
+   ],
+   "recommendedKeepId": 729,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 523 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 729 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.133,
+   "maxContainment": 0.256,
+   "sourceClassById": {
+    "523": "other",
+    "729": "other"
+   }
+  },
+  {
+   "key": "89-135",
+   "confidence": "low",
+   "members": [
+    89,
+    135
+   ],
+   "recommendedKeepId": 135,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 89 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 135 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 135 is not fullest by lines/chords (see [89]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.115,
+   "maxContainment": 0.222,
+   "sourceClassById": {
+    "89": "other",
+    "135": "white-taranim"
+   }
+  },
+  {
+   "key": "49-398-714",
+   "confidence": "low",
+   "members": [
+    49,
+    398,
+    714
+   ],
+   "recommendedKeepId": 714,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 49 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 398 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 714 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.114,
+   "maxContainment": 0.267,
+   "sourceClassById": {
+    "49": "other",
+    "398": "other",
+    "714": "other"
+   }
+  },
+  {
+   "key": "355-878",
+   "confidence": "low",
+   "members": [
+    355,
+    878
+   ],
+   "recommendedKeepId": 878,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 355 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 878 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 878 is not fullest by lines/chords (see [355]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.111,
+   "maxContainment": 0.375,
+   "sourceClassById": {
+    "355": "other",
+    "878": "other"
+   }
+  },
+  {
+   "key": "352-551-614",
+   "confidence": "low",
+   "members": [
+    352,
+    551,
+    614
+   ],
+   "recommendedKeepId": 551,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 352 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 551 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 614 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.1,
+   "maxContainment": 0.333,
+   "sourceClassById": {
+    "352": "other",
+    "551": "white-taranim",
+    "614": "other"
+   }
+  },
+  {
+   "key": "371-421",
+   "confidence": "low",
+   "members": [
+    371,
+    421
+   ],
+   "recommendedKeepId": 421,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 371 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 421 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.094,
+   "maxContainment": 0.208,
+   "sourceClassById": {
+    "371": "other",
+    "421": "white-taranim"
+   }
+  },
+  {
+   "key": "85-996",
+   "confidence": "low",
+   "members": [
+    85,
+    996
+   ],
+   "recommendedKeepId": 85,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 85 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 996 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 85 is not fullest by lines/chords (see [996]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.076,
+   "maxContainment": 0.17,
+   "sourceClassById": {
+    "85": "white-taranim",
+    "996": "other"
+   }
+  },
+  {
+   "key": "862-1049",
+   "confidence": "low",
+   "members": [
+    862,
+    1049
+   ],
+   "recommendedKeepId": 862,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 862 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 1049 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 862 is not fullest by lines/chords (see [1049]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.071,
+   "maxContainment": 0.14,
+   "sourceClassById": {
+    "862": "white-taranim",
+    "1049": "black"
+   }
+  },
+  {
+   "key": "681-724",
+   "confidence": "low",
+   "members": [
+    681,
+    724
+   ],
+   "recommendedKeepId": 681,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 681 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 724 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 681 is not fullest by lines/chords (see [724]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.069,
+   "maxContainment": 0.192,
+   "sourceClassById": {
+    "681": "white-taranim",
+    "724": "other"
+   }
+  },
+  {
+   "key": "543-988",
+   "confidence": "low",
+   "members": [
+    543,
+    988
+   ],
+   "recommendedKeepId": 988,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 543 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 988 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 988 is not fullest by lines/chords (see [543]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.069,
+   "maxContainment": 0.133,
+   "sourceClassById": {
+    "543": "black",
+    "988": "other"
+   }
+  },
+  {
+   "key": "266-745",
+   "confidence": "low",
+   "members": [
+    266,
+    745
+   ],
+   "recommendedKeepId": 266,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 266 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 745 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 266 is not fullest by lines/chords (see [745]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.066,
+   "maxContainment": 0.125,
+   "sourceClassById": {
+    "266": "white-taranim",
+    "745": "white-taranim"
+   }
+  },
+  {
+   "key": "143-651",
+   "confidence": "low",
+   "members": [
+    143,
+    651
+   ],
+   "recommendedKeepId": 143,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 143 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 651 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 143 is not fullest by lines/chords (see [651]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.063,
+   "maxContainment": 0.156,
+   "sourceClassById": {
+    "143": "white-taranim",
+    "651": "other"
+   }
+  },
+  {
+   "key": "142-786",
+   "confidence": "low",
+   "members": [
+    142,
+    786
+   ],
+   "recommendedKeepId": 142,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 142 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 786 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.061,
+   "maxContainment": 0.118,
+   "sourceClassById": {
+    "142": "white-taranim",
+    "786": "white-taranim"
+   }
+  },
+  {
+   "key": "348-349",
+   "confidence": "low",
+   "members": [
+    348,
+    349
+   ],
+   "recommendedKeepId": 348,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 348 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 349 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 348 is not fullest by lines/chords (see [349]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.059,
+   "maxContainment": 0.667,
+   "sourceClassById": {
+    "348": "white-taranim",
+    "349": "other"
+   }
+  },
+  {
+   "key": "41-1094",
+   "confidence": "low",
+   "members": [
+    41,
+    1094
+   ],
+   "recommendedKeepId": 1094,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 41 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 1094 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 1094 is not fullest by lines/chords (see [41]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.057,
+   "maxContainment": 0.171,
+   "sourceClassById": {
+    "41": "white-taranim",
+    "1094": "my-chords"
+   }
+  },
+  {
+   "key": "341-777",
+   "confidence": "low",
+   "members": [
+    341,
+    777
+   ],
+   "recommendedKeepId": 777,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 341 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 777 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 777 is not fullest by lines/chords (see [341]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.054,
+   "maxContainment": 0.117,
+   "sourceClassById": {
+    "341": "other",
+    "777": "white-taranim"
+   }
+  },
+  {
+   "key": "198-1121",
+   "confidence": "low",
+   "members": [
+    198,
+    1121
+   ],
+   "recommendedKeepId": 198,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 198 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 1121 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.047,
+   "maxContainment": 0.188,
+   "sourceClassById": {
+    "198": "other",
+    "1121": "other"
+   }
+  },
+  {
+   "key": "898-962",
+   "confidence": "low",
+   "members": [
+    898,
+    962
+   ],
+   "recommendedKeepId": 962,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 898 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 962 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.045,
+   "maxContainment": 0.136,
+   "sourceClassById": {
+    "898": "other",
+    "962": "white-taranim"
+   }
+  },
+  {
+   "key": "140-785",
+   "confidence": "low",
+   "members": [
+    140,
+    785
+   ],
+   "recommendedKeepId": 785,
+   "decidedKeepBothPairs": [],
+   "warnings": [
+    "id 140 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "id 785 only weakly linked (title/first-line, lyric containment <=0.85) — possible chaining/false positive",
+    "keeper 785 is not fullest by lines/chords (see [140]) — check medley/extra lyrics before deleting"
+   ],
+   "types": [
+    "title-containment"
+   ],
+   "maxJaccard": 0.039,
+   "maxContainment": 0.154,
+   "sourceClassById": {
+    "140": "other",
+    "785": "white-taranim"
+   }
+  }
+ ]
+}

@@ -1205,3 +1205,48 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
   text-decoration: none; white-space: nowrap;
 }
 .picker-cap-hint { padding: 0.35rem 0.2rem 0; }
+
+/* ---------- Duplicates review (admin only) ---------- */
+.dup-undo-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 0.6rem 0.9rem; margin: 0 0 1rem;
+}
+.dup-group {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 0.9rem; margin: 0 0 1rem;
+}
+.dup-group-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; }
+.badge-confidence-high { background: var(--warn-bg); color: var(--warn-text); }
+.badge-confidence-medium { background: var(--surface-2); color: var(--text); }
+.badge-confidence-low { background: var(--surface-2); color: var(--muted); }
+.badge-confidence-decided, .badge-decided { background: var(--surface-2); color: var(--muted); }
+.badge-recommended { background: var(--accent); color: var(--accent-text); align-self: flex-start; }
+.dup-group-sim { color: var(--muted); font-size: 0.85rem; }
+.dup-group-warning { color: var(--warn-text); font-size: 0.88rem; margin: 0 0 0.6rem; }
+.dup-cards { display: grid; grid-template-columns: 1fr; gap: 0.75rem; }
+@media (min-width: 720px) {
+  .dup-cards { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+}
+.dup-card {
+  display: flex; flex-direction: column; gap: 0.4rem;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 0.8rem 0.9rem; min-width: 0;
+}
+.dup-card-recommended { border-color: var(--accent); }
+.dup-card-title {
+  color: var(--text); font-weight: 700; font-size: 1.1rem;
+  text-decoration: none; overflow-wrap: anywhere;
+}
+.dup-card-title:hover { color: var(--accent); }
+.dup-card-meta { color: var(--muted); font-size: 0.88rem; margin: 0; }
+.dup-card-source { color: var(--muted); font-size: 0.82rem; margin: 0; overflow-wrap: anywhere; }
+.dup-card-preview {
+  border-top: 1px solid var(--border); padding-top: 0.5rem;
+  color: var(--text); font-size: 0.95rem; line-height: 1.6;
+}
+.dup-card-preview p { margin: 0 0 0.25rem; overflow-wrap: anywhere; }
+.dup-card-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: auto; padding-top: 0.4rem; }
+.dup-card-actions .btn { min-height: 44px; }
+.dup-group-actions { display: flex; justify-content: center; margin-top: 0.8rem; }
+.dup-group-actions .btn { min-height: 44px; padding-inline: 1.4rem; }
