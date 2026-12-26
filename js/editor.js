@@ -1002,7 +1002,193 @@ export function playlistMenu(playlist, ctx) {
   return wrap;
 }
 
-/** Per-item controls: playing-key picker, reorder, remove. */
+/** Move an item within a playlist. Pure so it can be unit-tested. */
+export function movePlaylistItem(items, from, to) {
+  if (!Array.isArray(items) || !items.length) return items;
+  const clamp = (n) => Math.max(0, Math.min(items.length - 1, n));
+  const f = clamp(from);
+  const t = clamp(to);
+  if (f === t) return items;
+  const [moved] = items.splice(f, 1);
+  items.splice(t, 0, moved);
+  return items;
+}
+
+/**
+ * Drop index for a dragged row whose centre is at `draggedCentre`, given
+ * the original centres of every row. Pure so it can be unit-tested.
+ */
+export function dragTargetIndex(centres, draggedCentre, from) {
+  let target = 0;
+  centres.forEach((centre, i) => {
+    if (i !== from && centre < draggedCentre) target += 1;
+  });
+  return Math.max(0, Math.min(centres.length - 1, target));
+}
+
+/**
+ * Dots handle: hold and drag (touch/mouse/pen) to reorder a playlist
+ * song. Only the handle starts a drag, so the title link and the
+ * key/remove controls are never triggered by it. ArrowUp/ArrowDown on
+ * the focused handle move the song one step (keyboard fallback).
+ */
+export function playlistDragHandle(playlist, index, ctx) {
+  const dots = h('span', { class: 'drag-dots', 'aria-hidden': 'true' },
+    ...Array.from({ length: 6 }, () => h('span', { class: 'drag-dot' })));
+  const handle = h('button', {
+    type: 'button',
+    class: 'btn btn-ghost playlist-drag-handle',
+    'aria-label': 'Hold and drag to reorder',
+    title: 'Hold and drag to reorder',
+  }, dots);
+
+  let drag = null;
+
+  const cleanup = () => {
+    if (!drag) return;
+    if (drag.raf) cancelAnimationFrame(drag.raf);
+    document.removeEventListener('keydown', onKey, true);
+    for (const row of drag.rows) {
+      row.style.transform = '';
+      row.classList.remove('playlist-dragging', 'playlist-shift');
+    }
+    drag.list.classList.remove('playlist-dragging-list');
+    handle.classList.remove('dragging');
+    handle.removeAttribute('aria-grabbed');
+    drag = null;
+  };
+
+  const update = () => {
+    if (!drag || !drag.active) return;
+    const rawDy = drag.lastY - drag.startY + (window.scrollY - drag.startScroll);
+    const minDy = drag.centres[0] - drag.centres[drag.from];
+    const maxDy = drag.centres[drag.centres.length - 1] - drag.centres[drag.from];
+    const dy = Math.max(minDy, Math.min(maxDy, rawDy));
+    drag.target = dragTargetIndex(drag.centres, drag.centres[drag.from] + dy, drag.from);
+    drag.row.style.transform = `translateY(${dy}px) scale(1.02)`;
+    // Siblings slide out of the way, showing exactly where it will land.
+    const shift = drag.height + drag.gap;
+    drag.rows.forEach((row, i) => {
+      if (i === drag.from) return;
+      let offset = 0;
+      if (drag.from < drag.target && i > drag.from && i <= drag.target) offset = -shift;
+      else if (drag.target < drag.from && i >= drag.target && i < drag.from) offset = shift;
+      row.style.transform = offset ? `translateY(${offset}px)` : '';
+    });
+  };
+
+  const autoScroll = () => {
+    if (!drag || !drag.active) return;
+    const edge = 76;
+    let step = 0;
+    if (drag.lastY < edge) step = -Math.ceil((edge - drag.lastY) / 4);
+    else if (drag.lastY > window.innerHeight - edge) {
+      step = Math.ceil((drag.lastY - (window.innerHeight - edge)) / 4);
+    }
+    if (step) window.scrollBy(0, step);
+    update();
+    drag.raf = requestAnimationFrame(autoScroll);
+  };
+
+  const activate = () => {
+    drag.active = true;
+    drag.row.classList.add('playlist-dragging');
+    drag.rows.forEach((row, i) => { if (i !== drag.from) row.classList.add('playlist-shift'); });
+    drag.list.classList.add('playlist-dragging-list');
+    handle.classList.add('dragging');
+    handle.setAttribute('aria-grabbed', 'true');
+    update();
+    drag.raf = requestAnimationFrame(autoScroll);
+  };
+
+  function onKey(e) {
+    if (e.key === 'Escape' && drag) {
+      e.preventDefault();
+      const pointerId = drag.pointerId;
+      cleanup(); // cancel: restore original order/positions
+      try { handle.releasePointerCapture(pointerId); } catch { /* already released */ }
+    }
+  }
+
+  handle.addEventListener('pointerdown', (e) => {
+    if (drag || e.isPrimary === false || (e.button !== undefined && e.button !== 0)) return;
+    const row = handle.closest('.playlist-item');
+    const list = row && row.parentElement;
+    if (!row || !list) return;
+    const rows = [...list.children].filter((el) => el.classList.contains('playlist-item'));
+    const from = rows.indexOf(row);
+    if (from < 0 || rows.length < 2) return;
+    e.preventDefault(); // no text selection / click-through / long-press menu
+    handle.focus();
+    const rects = rows.map((el) => el.getBoundingClientRect());
+    const gap = rects.length > 1
+      ? Math.max(0, rects[1].top - rects[0].bottom)
+      : 0;
+    drag = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      lastY: e.clientY,
+      startScroll: window.scrollY,
+      active: false,
+      row,
+      rows,
+      list,
+      from,
+      target: from,
+      height: rects[from].height,
+      gap,
+      centres: rects.map((r) => r.top + r.height / 2 + window.scrollY),
+      raf: 0,
+    };
+    // Centres are in document coordinates; convert the dragged centre
+    // the same way in update() via startScroll, so keep them relative:
+    drag.centres = drag.centres.map((c) => c - window.scrollY);
+    try { handle.setPointerCapture(e.pointerId); } catch { /* capture optional */ }
+    document.addEventListener('keydown', onKey, true);
+  });
+
+  handle.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    drag.lastY = e.clientY;
+    if (!drag.active) {
+      if (Math.abs(e.clientY - drag.startY) < 6) return; // tap does nothing
+      activate();
+    }
+    e.preventDefault();
+    update();
+  });
+
+  const finish = (commit) => (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const { active, from, target } = drag;
+    if (active) e.preventDefault();
+    cleanup();
+    if (commit && active && target !== from) {
+      movePlaylistItem(playlist.items, from, target);
+      playlistChanged(ctx); // persist on this device
+      ctx.rerender(); // fresh numbers/order
+    }
+  };
+  handle.addEventListener('pointerup', finish(true));
+  handle.addEventListener('pointercancel', finish(false));
+  handle.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  handle.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    const to = index + (e.key === 'ArrowUp' ? -1 : 1);
+    if (to < 0 || to >= playlist.items.length) return;
+    movePlaylistItem(playlist.items, index, to);
+    playlistChanged(ctx);
+    ctx.rerender();
+    const handles = document.querySelectorAll('.playlist-drag-handle');
+    if (handles[to]) handles[to].focus();
+  });
+
+  return handle;
+}
+
+/** Per-item controls: drag handle, playing-key picker, remove. */
 export function playlistItemControls(playlist, index, song, ctx) {
   const item = playlist.items[index];
   const changed = () => {
@@ -1025,34 +1211,7 @@ export function playlistItemControls(playlist, index, song, ctx) {
     ctx.showChords === false
       ? null
       : h('label', { class: 'playing-key-label' }, 'Key ', keySelect),
-    h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn btn-small btn-ghost',
-        'aria-label': 'Move up',
-        disabled: index === 0,
-        onclick: () => {
-          [playlist.items[index - 1], playlist.items[index]] = [playlist.items[index], playlist.items[index - 1]];
-          changed();
-        },
-      },
-      '↑',
-    ),
-    h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn btn-small btn-ghost',
-        'aria-label': 'Move down',
-        disabled: index === playlist.items.length - 1,
-        onclick: () => {
-          [playlist.items[index + 1], playlist.items[index]] = [playlist.items[index], playlist.items[index + 1]];
-          changed();
-        },
-      },
-      '↓',
-    ),
+    playlistDragHandle(playlist, index, ctx),
     h(
       'button',
       {

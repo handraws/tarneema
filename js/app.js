@@ -36,6 +36,7 @@ import {
   playlistBar,
   playlistMenu,
   playlistItemControls,
+  playlistDragHandle,
   addToPlaylistDialog,
   resetEditorSelection,
 } from './editor.js';
@@ -1367,6 +1368,7 @@ function playlistView(id) {
             h('span', { class: 'song-card-main' },
               h('span', { class: 'song-card-title' }, '(song no longer in library)'))),
           h('div', { class: 'playlist-item-actions' },
+          playlistDragHandle(playlist, i, ctx),
           h('button', {
             type: 'button',
             class: 'btn btn-small btn-ghost btn-danger-text',
