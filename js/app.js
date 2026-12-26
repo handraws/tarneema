@@ -1013,6 +1013,7 @@ function libraryView() {
         libraryState.limit = 200;
         clearListScroll();
         clearSearchBtn.hidden = true;
+        syncSearchDir();
         renderList();
         searchInput.focus();
       },
@@ -1020,6 +1021,17 @@ function libraryView() {
     '✕',
   );
   const searchWrap = h('div', { class: 'search-wrap' }, searchInput, clearSearchBtn);
+  // Keep wrapper, input padding and clear button in the same direction:
+  // Arabic query -> RTL (text right, ✕ at inline-end = left); English ->
+  // LTR (text left, ✕ right). dir=auto on the input alone left the button
+  // (in the LTR wrapper) overlapping the first Arabic word.
+  const syncSearchDir = () => {
+    const firstStrong = searchInput.value.match(/[A-Za-z\u0590-\u08FF]/)?.[0] || '';
+    const dir = /[\u0590-\u08FF]/.test(firstStrong) ? 'rtl' : 'ltr';
+    searchWrap.dir = dir;
+    searchInput.dir = dir;
+  };
+  syncSearchDir();
   const presentKeys = ALL_KEYS.filter((k) =>
     library.songs.some((s) => normalizeKey(s.originalKey || '') === k),
   );
@@ -1236,6 +1248,7 @@ function libraryView() {
   searchInput.addEventListener('input', () => {
     libraryState.query = searchInput.value;
     clearSearchBtn.hidden = !searchInput.value;
+    syncSearchDir();
     libraryState.limit = 200;
     clearListScroll(); // search change: no stale position to restore
     renderList();

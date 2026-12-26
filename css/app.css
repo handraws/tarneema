@@ -1141,7 +1141,9 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
    The native WebKit search cancel button is hidden so there is exactly
    one clear control. */
 .search-wrap { position: relative; }
-.search-wrap .search-input { padding-inline-end: 2.9rem; }
+.search-wrap .search-input { padding-inline-end: 2.9rem; text-align: start; }
+.search-wrap[dir="rtl"] .search-input { text-align: right; }
+.field-input { text-align: start; }
 .search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .search-clear-btn {
   position: absolute; inset-inline-end: 0.45rem; top: 50%;
