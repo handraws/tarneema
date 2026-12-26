@@ -1225,15 +1225,27 @@ export function playlistKeyPill(playlist, index, song, ctx) {
   );
 }
 
-/** Bigger, clearer remove-from-playlist button. */
-export function playlistRemoveButton(playlist, index, ctx) {
+/** Bigger, clearer remove-from-playlist button, with a confirmation
+ *  pop-up so an accidental tap can't delete a song from the playlist. */
+export function playlistRemoveButton(playlist, index, ctx, songTitle) {
   return h('button', {
     type: 'button',
     class: 'playlist-remove-btn',
     'aria-label': 'Remove from playlist',
     title: 'Remove from playlist',
-    onclick: () => {
-      playlist.items.splice(index, 1);
+    onclick: async () => {
+      const item = playlist.items[index];
+      if (!item) return;
+      const ok = await confirmDialog({
+        title: 'Remove song?',
+        message: `Remove «${songTitle || '(untitled)'}» from “${playlist.name || '(untitled playlist)'}”?`,
+        confirmLabel: 'Remove',
+        danger: true,
+      });
+      if (!ok) return;
+      const at = playlist.items.indexOf(item);
+      if (at < 0) return;
+      playlist.items.splice(at, 1);
       playlistChanged(ctx);
       ctx.rerender();
     },

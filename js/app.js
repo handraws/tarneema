@@ -1365,7 +1365,7 @@ function playlistView(id) {
     if (!song) {
       list.append(
         h('div', { class: 'song-card song-card-missing playlist-item' },
-          playlistRemoveButton(playlist, i, ctx),
+          playlistRemoveButton(playlist, i, ctx, '(song no longer in library)'),
           h('span', { class: 'song-card-main playlist-item-title' },
             h('span', { class: 'song-card-title' }, '(song no longer in library)')),
           playlistDragHandle(playlist, i, ctx)),
@@ -1377,7 +1377,7 @@ function playlistView(id) {
     const row = h(
       'div',
       { class: 'song-card playlist-item' },
-      playlistRemoveButton(playlist, i, ctx),
+      playlistRemoveButton(playlist, i, ctx, song.title || '(untitled)'),
       showChords() ? playlistKeyPill(playlist, i, song, ctx) : null,
       h(
         'a',
