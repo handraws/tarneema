@@ -1384,13 +1384,15 @@ function playlistView(id) {
     const dir = songDirection(song);
     // Two-line row: the title gets the full card width on its own line
     // (never squeezed beside the controls into one word per line);
-    // key chip + playing-key/reorder/remove controls sit underneath.
+    // playing-key/reorder/remove controls sit underneath. The highlighted
+    // playing-key chip sits immediately left of the title in the strip,
+    // away from the key-change dropdown below.
     const row = h(
       'div',
       { class: 'song-card playlist-item' },
-      // Tappable title strip: number + title/artist + chevron, tinted so
-      // it reads as the way to open the song. The controls row below is
-      // separate and never navigates.
+      // Tappable title strip: number + key chip/title/artist + chevron,
+      // tinted so it reads as the way to open the song. The controls row
+      // below is separate and never navigates.
       h(
         'a',
         {
@@ -1400,16 +1402,21 @@ function playlistView(id) {
           'aria-label': `Open ${song.title || 'song'}`,
         },
         h('span', { class: 'playlist-index', 'aria-hidden': 'true' }, String(i + 1)),
-        h('span', { class: 'tap-strip-text' },
-          h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
-          song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
+        // Key chip + title as one shrink-to-fit group (physical LTR inside
+        // so the chip is always immediately left of the title words, for
+        // Arabic and English alike; the title itself keeps its own dir).
+        h('span', { class: 'playlist-title-key' },
+          showChords() ? h('span', { class: 'key-chip', title: 'Playing key' }, playingKey) : null,
+          h('span', { class: 'tap-strip-text' },
+            h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
+            song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
+          ),
         ),
         h('span', { class: 'tap-strip-chevron', 'aria-hidden': 'true' }, dir === 'rtl' ? '‹' : '›'),
       ),
       h(
         'div',
         { class: 'playlist-item-actions' },
-        showChords() ? h('span', { class: 'key-chip', title: 'Playing key' }, playingKey) : null,
         playlistItemControls(playlist, i, song, ctx, scope),
       ),
     );

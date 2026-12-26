@@ -583,7 +583,7 @@ a.song-card:hover { border-color: var(--accent); }
   display: flex; align-items: center; flex-wrap: wrap;
   gap: 0.45rem; width: 100%; min-width: 0;
 }
-.playlist-item-actions .key-chip { flex: none; }
+.playlist-title-key .key-chip { flex: none; }
 .playlist-item-controls {
   display: inline-flex; align-items: center; flex-wrap: wrap;
   gap: 0.35rem; min-width: 0;
@@ -681,6 +681,21 @@ a.song-card:hover { border-color: var(--accent); }
   flex: none; min-width: 1.4em; text-align: center;
   color: var(--muted); font-weight: 700;
 }
+/* Playing-key chip immediately left of the title: chip + title form one
+   shrink-to-fit group hugging the number side of the strip, with the
+   free space between the group and the chevron — so a short Arabic
+   title (right-aligned) has the chip right beside its words, not
+   stranded at the far-left edge. Physical LTR inside the group puts
+   the chip left of the title for English too; the title span keeps
+   dir="auto" so Arabic still reads/aligns RTL. Long titles wrap
+   inside the group (min-width: 0) with the chip staying visible. */
+.playlist-title-key {
+  display: flex; flex-direction: row; align-items: center;
+  gap: 0.55rem; flex: 0 1 auto; min-width: 0;
+  direction: ltr; margin-inline-end: auto;
+}
+.playlist-title-key .tap-strip-text { flex: 0 1 auto; min-width: 0; }
+.tap-strip.playlist-item-link { align-items: center; }
 .song-card-link { flex: 1 1 auto; }
 
 /* ---------- Playlist title + ⋮ menu ---------- */
