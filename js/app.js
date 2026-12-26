@@ -47,6 +47,11 @@ import {
   addToPlaylistDialog,
   resetEditorSelection,
   resetEditorHistory,
+  beginEditorDraft,
+  commitEditorDraft,
+  discardEditorDraft,
+  hasUnsavedEditorChanges,
+  editorDraftSession,
 } from './editor.js';
 import { openStage } from './stage.js';
 
@@ -321,6 +326,23 @@ function scheduleAutoSave() {
   }, 6000);
 }
 
+/**
+ * Ask before throwing away unsaved editor changes. Resolves true only
+ * when the user chooses Discard. (Nothing in the editor saves before
+ * Done editing, so discarding simply drops the draft.)
+ */
+async function confirmDiscardDraft() {
+  const session = editorDraftSession();
+  const title = session?.draft?.title || session?.original?.title || 'this song';
+  return confirmDialog({
+    title: 'Discard unsaved changes?',
+    message: `Your edits to “${title}” have not been saved — nothing is saved until you tap Done editing.`,
+    confirmLabel: 'Discard',
+    cancelLabel: 'Keep editing',
+    danger: true,
+  });
+}
+
 const ctx = {
   get library() {
     return library;
@@ -347,7 +369,14 @@ const ctx = {
   navigate: (hash) => {
     location.hash = hash;
   },
-  openSong: (id, { edit = false } = {}) => {
+  openSong: async (id, { edit = false } = {}) => {
+    // Opening another song while a dirty draft is open would discard it:
+    // confirm first (the hashchange guard covers plain link navigation).
+    if (editingSongId && (!sameId(editingSongId, id) || !edit) && hasUnsavedEditorChanges()) {
+      if (!(await confirmDiscardDraft())) return;
+      discardEditorDraft();
+      editingSongId = null;
+    }
     // Opening a song from a list (e.g. just-added song from the library):
     // remember the list position so back returns to it.
     const { parts } = currentRoute();
@@ -355,15 +384,40 @@ const ctx = {
     else if (parts[0] === 'playlist' && parts[1]) saveListScroll(`playlist:${parts[1]}`);
     editingSongId = edit ? id : null;
     resetEditorSelection();
-    resetEditorHistory();
+    if (edit) {
+      const song = songById(id);
+      if (song) beginEditorDraft(song);
+    } else {
+      discardEditorDraft();
+    }
     const target = `#/song/${encodeURIComponent(id)}`;
     if (location.hash === target) render();
     else location.hash = target;
   },
   setEditing: (on) => {
-    editingSongId = on ? currentSongId() : null;
+    if (on) {
+      // Start a draft-only session: nothing saves until Done editing.
+      editingSongId = currentSongId();
+      resetEditorSelection();
+      const song = songById(editingSongId);
+      if (song) beginEditorDraft(song);
+      render();
+      return;
+    }
+    // Done editing: the one and only save point for song edits.
+    const { changed, pendingDelete, song } = commitEditorDraft();
+    editingSongId = null;
     resetEditorSelection();
-    resetEditorHistory();
+    if (pendingDelete && song) {
+      library.songs = library.songs.filter((x) => !sameId(x.id, song.id));
+      markDirty();
+      location.hash = '#/';
+      return;
+    }
+    if (changed) markDirty(); // autosave/sync queue as before
+    // Re-initialise transpose from the (possibly new) original key /
+    // playlist playing key instead of keeping a pre-edit transpose.
+    songView.key = '';
     render();
   },
   save: () => saveChanges(),
@@ -500,7 +554,12 @@ async function syncQueued() {
 
 async function adminDialog() {
   if (isAdmin()) {
-    if (dirty) {
+    if (editingSongId && hasUnsavedEditorChanges()) {
+      // Locking would discard the unsaved draft (nothing saves before
+      // Done editing), so confirm that first.
+      if (!(await confirmDiscardDraft())) return;
+      discardEditorDraft();
+    } else if (dirty) {
       const ok = await confirmDialog({
         title: 'Lock admin?',
         message: 'You have unsaved changes. They stay saved as a draft on this device, but editing will lock.',
@@ -512,6 +571,7 @@ async function adminDialog() {
     setPat('');
     setLocalAdmin(false);
     editingSongId = null;
+    discardEditorDraft();
     resetEditorHistory();
     saveStatus = '';
     render();
@@ -716,7 +776,7 @@ function renderHeader() {
         : null,
       admin && localPreview() ? h('span', { class: 'badge badge-local' }, 'Local preview') : null,
       saveStatus ? h('span', { class: 'save-status', 'aria-live': 'polite' }, saveStatus) : null,
-      admin && dirty && !localPreview()
+      admin && dirty && !localPreview() && !editingSongId
         ? h(
             'button',
             { type: 'button', class: 'btn btn-small btn-primary', disabled: saving, onclick: () => { resetEditorSelection(); render(); saveChanges(); } },
@@ -1660,7 +1720,56 @@ function render() {
   }
 }
 
-window.addEventListener('hashchange', () => {
+// Leaving the editor without Done editing discards the draft — confirm
+// first when it is dirty. Covers back link, sidebar/logo navigation,
+// playlist Prev/Next and browser/device back (best effort: the hash is
+// put back while asking; cancelling leaves an extra history entry, so a
+// second Back asks again rather than silently discarding).
+let lastHash = location.hash;
+let guardBypassHash = null;
+let discardPromptOpen = false;
+window.addEventListener('hashchange', async () => {
+  const targetHash = location.hash;
+  if (guardBypassHash === targetHash) {
+    guardBypassHash = null;
+    lastHash = targetHash;
+  } else if (
+    editingSongId &&
+    hasUnsavedEditorChanges() &&
+    targetHash !== lastHash &&
+    !targetHash.startsWith(`#/song/${encodeURIComponent(editingSongId)}`)
+  ) {
+    if (discardPromptOpen) {
+      // Already asking: stay on the song page.
+      guardBypassHash = lastHash;
+      location.hash = lastHash;
+      return;
+    }
+    discardPromptOpen = true;
+    const fromHash = lastHash;
+    guardBypassHash = fromHash;
+    location.hash = fromHash; // stay put while asking
+    sidebarOpen = false;
+    render();
+    const discard = await confirmDiscardDraft();
+    discardPromptOpen = false;
+    if (!discard) return; // Keep editing: draft and editor untouched
+    discardEditorDraft();
+    editingSongId = null;
+    guardBypassHash = targetHash;
+    lastHash = targetHash;
+    if (location.hash === targetHash) render();
+    else location.hash = targetHash;
+    return;
+  } else {
+    lastHash = targetHash;
+    // Navigating away from the edited song with a clean draft (or to the
+    // same song) ends the session silently.
+    if (editingSongId && !targetHash.startsWith(`#/song/${encodeURIComponent(editingSongId)}`)) {
+      discardEditorDraft();
+      editingSongId = null;
+    }
+  }
   sidebarOpen = false;
   // Navigating (including reopening the same song from a playlist after
   // its playing key changed) re-initialises the song transpose from the

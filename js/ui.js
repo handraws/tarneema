@@ -125,12 +125,12 @@ export async function promptText({ title, label, value = '', placeholder = '', m
 }
 
 /** Yes/no confirmation. Resolves true only if confirmed. */
-export async function confirmDialog({ title, message, confirmLabel = 'Confirm', danger = false }) {
+export async function confirmDialog({ title, message, confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false }) {
   const result = await openModal({
     title,
     body: h('p', { class: 'modal-message' }, message),
     actions: [
-      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(false) },
+      { label: cancelLabel, kind: 'ghost', onClick: (close) => close(false) },
       { label: confirmLabel, kind: danger ? 'danger' : 'primary', onClick: (close) => close(true) },
     ],
   });

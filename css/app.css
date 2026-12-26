@@ -308,9 +308,25 @@ a.song-card:hover { border-color: var(--accent); }
 .editor-fields {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 0.7rem; margin-bottom: 1rem;
+  /* Inputs share a baseline even when a label wraps to two lines. */
+  align-items: end;
 }
+.editor-fields .field { justify-content: flex-end; }
+.editor-fields .field-input { min-height: 2.75rem; }
 .field { display: flex; flex-direction: column; gap: 0.3rem; }
 .field-label { font-size: 0.85rem; font-weight: 650; color: var(--muted); }
+.editor-instructions {
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); padding: 0.7rem 0.9rem; margin-bottom: 1rem;
+}
+.editor-instructions-save { margin: 0 0 0.45rem; font-weight: 700; }
+.editor-instructions-list {
+  margin: 0; padding-inline-start: 1.1rem;
+  color: var(--muted); font-size: 0.88rem; line-height: 1.45;
+  display: grid; gap: 0.25rem;
+}
+.editor-instructions-list strong { color: var(--text); }
+.editor-pending-delete { margin-top: 0; }
 .editor-box {
   border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--surface); padding: 0.85rem; margin-bottom: 1rem;
@@ -345,6 +361,7 @@ a.song-card:hover { border-color: var(--accent); }
 .editor-has-selected-chord { padding-bottom: 7rem; }
 .split-line-btn { color: var(--accent); font-weight: 650; white-space: nowrap; }
 @media (max-width: 640px) {
+  .editor-fields { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
   .selected-chord-bar { border-radius: 22px; }
   .selected-chord-hint { display: none; }
   .selected-chord-btn { padding-inline: 0.7rem; }

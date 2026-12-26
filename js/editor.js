@@ -3,6 +3,14 @@
 //
 // ctx supplied by app.js: { library, dirty, localPreview, markDirty(),
 //   rerender(), navigate(hash), openSong(id, {edit}), setEditing(on), save() }
+//
+// Song editing is DRAFT-ONLY: entering the editor deep-copies the song and
+// every mutation (chords, lyrics, title, language, key, status, review
+// reasons, sections, even Delete song) touches only that draft. Nothing
+// is written to the library, marked dirty, autosaved or synced until
+// "Done editing" commits the draft (commitEditorDraft, called by app.js).
+// Leaving without Done editing discards the draft (app.js confirms first
+// when it is dirty). Add-song and playlist flows are unchanged.
 
 import { h, uid, openModal, promptText, confirmDialog, field, textInput, selectInput } from './ui.js';
 import { renderLine, songDirection, splitLineWords } from './render.js';
@@ -129,6 +137,94 @@ function installUndoKeyHandler() {
 }
 
 // Currently selected chord { s, l, seg, c } — tap a chord, then tap a word.
+// ---------------------------------------------------------------------------
+// Draft-only editing session.
+//
+// A session wraps the library song (`original`, never mutated while
+// editing) and a deep-copied `draft` the editor renders/mutates. The
+// baseline snapshot is taken AFTER ensureSongShape normalisation, so
+// merely opening the editor (word-level splitting) is not a change and
+// Done editing with no edits saves nothing. `pendingDelete` defers song
+// deletion to Done editing too — no editor path saves early.
+// ---------------------------------------------------------------------------
+
+export function createDraftSession(song) {
+  const draft = cloneSong(song);
+  ensureSongShape(draft);
+  return {
+    songId: song.id,
+    original: song,
+    draft,
+    originalSnapshot: cloneSong(draft),
+    pendingDelete: false,
+  };
+}
+
+/** True when the draft differs from how the song was when editing began. */
+export function draftSessionIsDirty(session) {
+  if (!session) return false;
+  if (session.pendingDelete) return true;
+  return JSON.stringify(session.draft) !== JSON.stringify(session.originalSnapshot);
+}
+
+/**
+ * Apply a draft session to its library song (in place, so references
+ * stay valid). Returns { changed, pendingDelete, song } — when nothing
+ * changed the library song is left completely untouched.
+ */
+export function commitDraftSession(session) {
+  if (!session) return { changed: false, pendingDelete: false, song: null };
+  const changed = draftSessionIsDirty(session);
+  if (changed && !session.pendingDelete) {
+    const committed = cloneSong(session.draft);
+    for (const key of Object.keys(session.original)) delete session.original[key];
+    Object.assign(session.original, committed);
+  }
+  return { changed, pendingDelete: !!session.pendingDelete, song: session.original };
+}
+
+let draftSession = null;
+
+/** Start (or reuse) the draft session for a library song; returns the draft. */
+export function beginEditorDraft(song) {
+  if (!draftSession || String(draftSession.songId) !== String(song.id)) {
+    draftSession = createDraftSession(song);
+    undoHistory = createUndoHistory(draftSession.draft);
+    undoSongId = song.id;
+    selected = null;
+  } else if (!undoHistory) {
+    // Defensive: history was reset externally mid-session.
+    undoHistory = createUndoHistory(draftSession.originalSnapshot);
+    undoHistory.baseline = cloneSong(draftSession.draft);
+    undoSongId = song.id;
+  }
+  return draftSession.draft;
+}
+
+export function editorDraftSession() {
+  return draftSession;
+}
+
+export function hasUnsavedEditorChanges() {
+  return draftSessionIsDirty(draftSession);
+}
+
+/** Throw the draft away without touching the library song. */
+export function discardEditorDraft() {
+  draftSession = null;
+  resetEditorHistory();
+  selected = null;
+}
+
+/** Commit the draft into the library song and end the session. */
+export function commitEditorDraft() {
+  const result = commitDraftSession(draftSession);
+  draftSession = null;
+  resetEditorHistory();
+  selected = null;
+  return result;
+}
+
 let selected = null;
 let suppressChordClickUntil = 0;
 export function resetEditorSelection() {
@@ -237,15 +333,44 @@ export async function sectionLabelDialog(currentLabel, language) {
   });
 }
 
-export function renderSongEditor(song, ctx) {
-  ensureSongShape(song);
-  // Fresh history when entering editing or switching songs; the baseline
-  // is taken after ensureSongShape so undo never reverts its word-level
-  // normalisation.
-  if (!undoHistory || String(undoSongId) !== String(song.id)) {
-    undoHistory = createUndoHistory(song);
-    undoSongId = song.id;
-  }
+/** Compact how-to under the fields: every editor button, phone-friendly. */
+function editorInstructions() {
+  const row = (term, text) =>
+    h('li', {}, h('strong', {}, term), ` — ${text}`);
+  return h(
+    'div',
+    { class: 'editor-instructions' },
+    h(
+      'p',
+      { class: 'editor-instructions-save' },
+      'Nothing is saved until you tap Done editing. ' +
+        'Leaving without it discards your changes.',
+    ),
+    h(
+      'ul',
+      { class: 'editor-instructions-list' },
+      row('Chords', 'tap a chord to select it, then tap a word to move it there (or drag it). ' +
+        'Edit chord / Delete chord / Deselect float at the bottom while a chord is selected. ' +
+        'Use + above a word to add a chord. Editing is in the original key.'),
+      row('Lyrics', 'tap a word to edit it (Save, Add word after, or Delete word).'),
+      row('↩ Undo', 'step back through your edits (Ctrl/Cmd+Z too).'),
+      row('✂ Split here', 'start a new section at that line, then pick its label.'),
+      row('⤴ Merge ↑', 'join a section back onto the one above it.'),
+      row('Label ✎', 'rename a section (مقطع / قرار / جسر…). ↑ ↓ reorder sections, Delete removes one.'),
+      row('Line controls', '+ word adds a word, + line inserts a line below, ✕ line deletes the line. ' +
+        '+ Add line and the Add section presets are at the bottom of each section / the song.'),
+      row('Fields above', 'Title, Language (RTL/LTR), Original key (changing it transposes every chord), ' +
+        'and Status (Ready / Needs review, with its reasons when review is needed).'),
+      row('Done editing', 'saves everything. Delete song also only happens then.'),
+    ),
+  );
+}
+
+export function renderSongEditor(librarySong, ctx) {
+  // Draft-only: `song` below is the draft copy; the library song is not
+  // touched until Done editing commits (see commitEditorDraft).
+  const song = beginEditorDraft(librarySong);
+  const session = draftSession;
   installUndoKeyHandler();
   const wrap = h('div', { class: selected ? 'editor editor-has-selected-chord' : 'editor' });
   // Central snapshot hook: every mutation that calls changed() becomes
@@ -254,20 +379,27 @@ export function renderSongEditor(song, ctx) {
   const commitChange = () => historyCommit(undoHistory, song);
   const changed = () => {
     commitChange();
-    ctx.markDirty();
+    // Draft only — no markDirty/autosave until Done editing.
     ctx.rerender();
   };
   const doUndo = () => {
     // Only while this song's editor is actually on screen.
     if (!location.hash.startsWith(`#/song/${encodeURIComponent(song.id)}`)) return;
+    const y = window.scrollY;
+    if (session.pendingDelete) {
+      // Undoing a pending deletion just cancels it.
+      session.pendingDelete = false;
+      selected = null;
+      ctx.rerender();
+      window.scrollTo(0, y);
+      return;
+    }
     const previous = historyUndo(undoHistory);
     if (!previous) return;
-    const y = window.scrollY;
-    // Restore in place so library references to this song stay valid.
+    // Restore the draft in place (the library song is never touched here).
     for (const key of Object.keys(song)) delete song[key];
     Object.assign(song, previous);
     selected = null;
-    ctx.markDirty(); // autosave persists the undone state like any edit
     ctx.rerender();
     window.scrollTo(0, y);
     requestAnimationFrame(() => window.scrollTo(0, y));
@@ -290,26 +422,31 @@ export function renderSongEditor(song, ctx) {
         {
           type: 'button',
           class: 'btn undo-btn',
-          disabled: !undoHistory.stack.length,
+          disabled: !undoHistory.stack.length && !session.pendingDelete,
           title: 'Undo last edit (Ctrl+Z)',
           'aria-label': 'Undo last edit',
           onclick: doUndo,
         },
         '↩ Undo',
       ),
-      h(
-        'button',
-        { type: 'button', class: 'btn btn-primary', disabled: !ctx.dirty, onclick: () => { selected = null; ctx.rerender(); ctx.save(); } },
-        ctx.dirty ? 'Save changes' : 'Saved',
-      ),
     ),
   );
+  if (session.pendingDelete) {
+    wrap.append(
+      h(
+        'p',
+        { class: 'local-preview-note editor-pending-delete', role: 'alert' },
+        'This song will be deleted when you tap Done editing. ' +
+          'Tap ↩ Undo (or leave without Done editing) to keep it.',
+      ),
+    );
+  }
   if (ctx.localPreview) {
     wrap.append(
       h(
         'p',
         { class: 'local-preview-note' },
-        'Local preview: config.json has no owner/repo yet, so edits are saved only on this device.',
+        'Local preview: config.json has no owner/repo yet, so Done editing saves only on this device.',
       ),
     );
   }
@@ -319,11 +456,10 @@ export function renderSongEditor(song, ctx) {
   titleInput.addEventListener('change', () => {
     song.title = titleInput.value.trim();
     commitChange();
-    ctx.markDirty();
-    ctx.rerenderHeader();
+    // Draft only until Done editing; header/title update on commit.
     // No full rerender here (keeps focus), so refresh the Undo pill state.
     const undoBtn = wrap.querySelector('.undo-btn');
-    if (undoBtn) undoBtn.disabled = !undoHistory.stack.length;
+    if (undoBtn) undoBtn.disabled = !undoHistory.stack.length && !session.pendingDelete;
   });
   const langOptions = [
     { value: 'ar', label: 'Arabic (RTL)' },
@@ -385,7 +521,7 @@ export function renderSongEditor(song, ctx) {
       { class: 'editor-fields' },
       field('Title', titleInput),
       field('Language', langSelect),
-      field('Original key (transposes all chords)', keySelect),
+      field('Original key', keySelect),
       field('Status', statusSelect),
     ),
   );
@@ -482,15 +618,7 @@ export function renderSongEditor(song, ctx) {
   }
 
   // --- Chord editing hint + selected-chord toolbar -------------------------
-  wrap.append(
-    h(
-      'p',
-      { class: 'hint' },
-      'Tap a chord to select it, then tap a word to move it there (or drag it). ' +
-        'Tap a word to edit the lyric. Use + above a word to add a chord. ' +
-        'Editing is in the original key.',
-    ),
-  );
+  wrap.append(editorInstructions());
   if (selected) {
     const chord = segAt(selected.s, selected.l, selected.seg).chords[selected.c];
     wrap.append(
@@ -766,8 +894,7 @@ export function renderSongEditor(song, ctx) {
                     const created = splitSectionAtLine(song, s, l);
                     if (!created) return;
                     selected = null;
-                    ctx.markDirty();
-                    ctx.rerender();
+                    ctx.rerender(); // draft only until Done editing
                     // Keep the scroll position; nudge only if the new
                     // section header landed off-screen.
                     const revealNewSection = () => {
@@ -948,21 +1075,30 @@ export function renderSongEditor(song, ctx) {
           type: 'button',
           class: 'btn btn-danger',
           onclick: async () => {
+            if (session.pendingDelete) {
+              session.pendingDelete = false;
+              ctx.rerender();
+              return;
+            }
             const ok = await confirmDialog({
               title: 'Delete song?',
-              message: `Delete “${song.title || 'this song'}” from the library? Playlists referencing it will skip it.`,
-              confirmLabel: 'Delete song',
+              message:
+                `Delete “${song.title || 'this song'}” from the library? ` +
+                'Nothing is deleted until you tap Done editing — leaving without it keeps the song. ' +
+                'Playlists referencing it will skip it.',
+              confirmLabel: 'Delete on Done editing',
               danger: true,
             });
             if (ok) {
-              ctx.library.songs = ctx.library.songs.filter((x) => x.id !== song.id);
-              resetEditorHistory(); // song deletion itself is not undoable
-              ctx.markDirty();
-              ctx.navigate('#/');
+              // Deferred: applied only when Done editing commits the draft.
+              session.pendingDelete = true;
+              selected = null;
+              ctx.rerender();
+              window.scrollTo(0, 0);
             }
           },
         },
-        'Delete song',
+        session.pendingDelete ? 'Keep song (cancel delete)' : 'Delete song',
       ),
     ),
   );
