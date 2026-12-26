@@ -836,10 +836,12 @@ function libraryView() {
         const main = h(
           'a',
           {
-            class: 'song-card-main song-card-link',
+            class: 'song-card-main song-card-link tap-strip',
             href: `#/song/${encodeURIComponent(song.id)}`,
             dir: rtl ? 'rtl' : 'ltr',
+            'aria-label': `Open ${song.title || 'song'}`,
           },
+          h('span', { class: 'tap-strip-text' },
           h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
           song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
           // Needs-review badge: admin only, tucked under the title so the
@@ -857,6 +859,8 @@ function libraryView() {
             : matchType === 'artist'
               ? h('span', { class: 'match-note' }, h('span', { class: 'match-label' }, 'Artist match'))
               : null,
+          ),
+          h('span', { class: 'tap-strip-chevron', 'aria-hidden': 'true' }, rtl ? '‹' : '›'),
         );
         const keyChip = song.originalKey
           ? h('span', { class: 'key-chip', title: 'Original key' }, normalizeKey(song.originalKey))
@@ -1333,20 +1337,23 @@ function playlistView(id) {
     const row = h(
       'div',
       { class: 'song-card playlist-item' },
+      // Tappable title strip: number + title/artist + chevron, tinted so
+      // it reads as the way to open the song. The controls row below is
+      // separate and never navigates.
       h(
-        'div',
-        { class: 'playlist-item-head' },
-        h('span', { class: 'playlist-index' }, String(i + 1)),
-        h(
-          'a',
-          {
-            class: 'song-card-main playlist-item-link',
-            href: `#/song/${encodeURIComponent(song.id)}?pl=${encodeURIComponent(playlist.id)}&i=${i}`,
-            dir,
-          },
+        'a',
+        {
+          class: 'song-card-main playlist-item-link tap-strip',
+          href: `#/song/${encodeURIComponent(song.id)}?pl=${encodeURIComponent(playlist.id)}&i=${i}`,
+          dir,
+          'aria-label': `Open ${song.title || 'song'}`,
+        },
+        h('span', { class: 'playlist-index', 'aria-hidden': 'true' }, String(i + 1)),
+        h('span', { class: 'tap-strip-text' },
           h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
           song.artist ? h('span', { class: 'song-card-artist', dir: 'auto' }, song.artist) : null,
         ),
+        h('span', { class: 'tap-strip-chevron', 'aria-hidden': 'true' }, dir === 'rtl' ? '‹' : '›'),
       ),
       h(
         'div',
