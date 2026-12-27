@@ -1373,7 +1373,8 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .playlist-actions-row {
   display: flex; align-items: center; gap: 0.45rem; margin: 0.2rem 0 0.8rem;
 }
-.playlist-actions-row .editor-toolbar { margin: 0; flex: 1 1 auto; }
+.playlist-actions-row .editor-toolbar { margin: 0; flex: 0 1 auto; }
+.playlist-action-icon-btn { flex: 0 0 auto; }
 .playlist-actions-row .editor-toolbar .btn { min-height: 44px; }
 @media (max-width: 380px) {
   .playlist-nav-label { display: none; }
@@ -1422,7 +1423,7 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
   .song-view-btn { padding-inline: 0.45rem; font-size: 0.88rem; min-height: 40px; }
   .song-done-btn { padding-inline: 0.55rem; font-size: 0.9rem; }
   .playlist-actions-row .song-icon-btn { width: 40px; height: 40px; min-height: 40px; }
-  .playlist-actions-row .editor-toolbar .btn { padding-inline: 0.55rem; font-size: 0.88rem; }
+  .playlist-actions-row .editor-toolbar .btn { padding-inline: 0.45rem; font-size: 0.85rem; }
   .editor-toolbar { gap: 0.4rem; }
 }
 @media (max-width: 340px) {
@@ -1430,6 +1431,9 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
   .song-controls { gap: 0.2rem; }
   .song-controls .pill-btn { min-width: 32px; }
   .song-controls .pill-key { min-width: 2.2em; padding-inline: 0.15rem; }
+  .playlist-actions-row { gap: 0.25rem; }
+  .playlist-actions-row .editor-toolbar { gap: 0.25rem; }
+  .playlist-actions-row .editor-toolbar .btn { padding-inline: 0.35rem; font-size: 0.82rem; }
   .song-controls .pill-key-sub { display: none; }
   .song-view-btn { padding-inline: 0.35rem; font-size: 0.82rem; }
   .song-done-btn { padding-inline: 0.45rem; font-size: 0.85rem; }

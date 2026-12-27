@@ -177,6 +177,16 @@ function playlistAddIcon() {
   return strokeIcon('playlist-add-icon', ['M4 6h9', 'M4 11h9', 'M4 16h6', 'M17 13v6', 'M14 16h6']);
 }
 
+/** Share icon (arrow up out of a tray). */
+function shareIcon() {
+  return strokeIcon('share-icon', ['M12 15V4', 'M7 9l5-5 5 5', 'M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3']);
+}
+
+/** Print icon (printer with paper). */
+function printIcon() {
+  return strokeIcon('print-icon', ['M7 8V4h10v4', 'M5 8h14a1 1 0 0 1 1 1v6h-4', 'M4 15V9a1 1 0 0 1 1-1', 'M7 13h10v7H7z']);
+}
+
 /** Expand icon (corner arrows): full screen. */
 function fullScreenIcon() {
   return strokeIcon('full-screen-icon', ['M4 9V4h5', 'M20 9V4h-5', 'M4 15v5h5', 'M20 15v5h-5']);
@@ -1872,28 +1882,28 @@ function playlistView(id) {
       h('h1', { class: 'view-title playlist-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
       playlistMenu(playlist, ctx)),
   );
-  // One tidy row: primary Add song / Add note, Share + Print in ⋮.
+  // One tidy row: Add song / Add note, then Share + Print icon buttons.
+  const sharePlaylist = () => {
+    const { url, tooLong } = playlistShareUrl(location.href, playlist);
+    showShareLinkDialog({
+      title: 'Share playlist',
+      url,
+      tooLong,
+      message: `Anyone opening this link can save “${playlist.name}” (${playlistSongCount(playlist.items)} songs) as a new playlist on their device.`,
+    });
+  };
   wrap.append(
     h('div', { class: 'playlist-actions-row' },
       playlistBar(playlist, ctx, scope),
-      overflowMenu([
-        {
-          label: 'Share playlist',
-          onClick: () => {
-            const { url, tooLong } = playlistShareUrl(location.href, playlist);
-            showShareLinkDialog({
-              title: 'Share playlist',
-              url,
-              tooLong,
-              message: `Anyone opening this link can save “${playlist.name}” (${playlistSongCount(playlist.items)} songs) as a new playlist on their device.`,
-            });
-          },
-        },
-        {
-          label: 'Print / PDF',
-          onClick: () => printPlaylist(playlist, (id) => songById(id), { showChords: showChords() }),
-        },
-      ], { ariaLabel: 'Playlist actions' }),
+      h('button', {
+        type: 'button', class: 'btn song-icon-btn playlist-action-icon-btn',
+        'aria-label': 'Share playlist', title: 'Share playlist', onclick: sharePlaylist,
+      }, shareIcon()),
+      h('button', {
+        type: 'button', class: 'btn song-icon-btn playlist-action-icon-btn',
+        'aria-label': 'Print / PDF', title: 'Print / PDF',
+        onclick: () => printPlaylist(playlist, (id) => songById(id), { showChords: showChords() }),
+      }, printIcon()),
     ),
   );
   if (!playlist.items.length) {
