@@ -154,7 +154,7 @@ test('Edge Function: server-side role checks, audit, GitHub proxy', () => {
   assert.match(fn, /last-admin/);
   // CORS locked to the app origin; no secrets baked in.
   assert.match(fn, /https:\/\/handraws\.github\.io/);
-  assert.doesNotMatch(fn, /sb_secret|github_pat_|service_role.*=.*"/);
+  assert.doesNotMatch(fn, /sb_secret_[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9]/);
   // Song validation: title, chords, caps.
   assert.match(fn, /no-title/);
   assert.match(fn, /bad-chord/);
@@ -178,5 +178,44 @@ test('app gates UI by role and routes People/Activity', () => {
   assert.match(read('js/people.js'), /audit-revert/);
   assert.match(read('sw.js'), /js\/library-ops\.js/);
   assert.match(read('sw.js'), /js\/people\.js/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v49'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v50'/);
+});
+
+test('grants: service_role explicit in schema + fix-grants (403 root cause)', () => {
+  for (const rel of ['supabase/schema.sql', 'supabase/fix-grants.sql']) {
+    const sql = read(rel);
+    assert.match(sql, /grant all on public\.profiles[\s\S]*?to service_role/);
+    assert.match(sql, /grant all on public\.profiles[\s\S]*?public\.audit_log[\s\S]*?to service_role/);
+    assert.match(sql, /revoke all on public\.profiles[\s\S]*?from anon/);
+    assert.match(sql, /alter default privileges in schema public\s+grant all on tables to service_role/);
+    assert.match(sql, /grant usage, select on all sequences/);
+  }
+});
+
+test('Edge Function: sb_secret headers, audit non-fatal, idempotent retries', () => {
+  const fn = read('supabase/functions/library-ops/index.ts');
+  // Opaque keys in apikey only; legacy JWT in both; env fallbacks.
+  assert.match(fn, /SERVICE_KEY\.startsWith\("sb_"\)/);
+  assert.match(fn, /SUPABASE_SECRET_KEYS/);
+  assert.doesNotMatch(fn, /Authorization: `Bearer \$\{SERVICE_KEY\}`[\s\S]{0,200}apikey: SERVICE_KEY,\n\s+Authorization/);
+  // Real DB error surfaced, not a bare status.
+  assert.match(fn, /dbCode: data\?\.code/);
+  assert.match(fn, /permission denied|data\?\.message/);
+  // Audit failure after commit does not fail the op.
+  assert.match(fn, /async function writeAudit[\s\S]*?catch \(err\)[\s\S]*?return false/);
+  assert.match(fn, /auditWarning/);
+  // Idempotent retries: already-landed ops succeed as noChange.
+  assert.match(fn, /applied\.noChange/);
+  assert.match(fn, /alreadySaved: true/);
+  assert.match(fn, /deepEqual\(before, song\)/);
+});
+
+test('app: save failure bar with reason, Retry and Discard', () => {
+  const app = read('js/app.js');
+  assert.match(app, /renderSaveBar/);
+  assert.match(app, /save-bar-error/);
+  assert.match(app, /Retry save/);
+  assert.match(app, /discardQueuedChanges/);
+  assert.match(app, /saveError = saveStatus = opErrorMessage\(err\)/);
+  assert.match(read('css/app.css'), /\.save-bar \{/);
 });

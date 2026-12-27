@@ -144,7 +144,8 @@ test('schema: RLS everywhere, role guard, anon revoked, admin bootstrap', () => 
   assert.match(sql, /revoke all on public\.profiles/);
   assert.match(sql, /on_auth_user_created/);
   assert.match(sql, /set role = 'admin'/);
-  assert.doesNotMatch(sql, /service_role|sb_secret/);
+  assert.match(sql, /grant all on public\.profiles[\s\S]*?to service_role/);
+  assert.doesNotMatch(sql, /sb_secret_[A-Za-z0-9_-]{8,}/);
 });
 
 test('app wires account section; sw precaches account.js', () => {

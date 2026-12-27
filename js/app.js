@@ -104,6 +104,9 @@ let dirty = false; // unsaved admin edits (GitHub mode)
 let saving = false;
 let saveAgain = false; // save requested while a save was already in flight
 let saveStatus = ''; // inline status text in the header — no toasts, ever
+let saveError = ''; // last save failure reason; shown in a bar under the
+                    // header (header status text is hidden on phones,
+                    // which once left a silent stuck Save button)
 let loadError = '';
 let overlayApplied = false;
 let editingSongId = null;
@@ -693,7 +696,7 @@ async function saveChanges() {
   }
   if (!canSave()) {
     if (dirty) {
-      saveStatus = 'Sign in with an editor/admin account (or unlock legacy admin) to save.';
+      saveError = saveStatus = 'Sign in with an editor/admin account (or unlock legacy admin) to save.';
       renderHeader();
     }
     return;
@@ -755,6 +758,7 @@ async function saveChanges() {
       await clearQueue();
       dirty = saveAgain;
       idbSetLibrary(library);
+      saveError = '';
       saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
     } else if (legacyAdmin()) {
       // Legacy fallback: whole-library commit with the device token.
@@ -764,22 +768,23 @@ async function saveChanges() {
       await clearQueue();
       dirty = saveAgain;
       idbSetLibrary(library);
+      saveError = '';
       saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
     } else {
       // Queued ops exist but this role cannot perform them and no
       // legacy token: keep everything on-device, say so plainly.
       dirty = true;
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-      saveStatus = 'Your account role does not allow that change — it is kept on this device.';
+      saveError = saveStatus = 'Your account role does not allow that change — it is kept on this device.';
     }
   } catch (err) {
     dirty = true;
     await saveOpsQueue(pendingOps);
     if (err instanceof TypeError || !navigator.onLine) {
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-      saveStatus = 'Could not reach the server — queued, will sync when online';
+      saveError = saveStatus = 'Could not reach the server — queued, will sync when online';
     } else {
-      saveStatus = opErrorMessage(err);
+      saveError = saveStatus = opErrorMessage(err);
       // Keep the snapshot so edits survive reload while Save retries.
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
     }
@@ -1043,7 +1048,72 @@ function currentSongId() {
   return parts[0] === 'song' ? parts[1] : null;
 }
 
+/**
+ * Throw away queued/unsaved changes and reload the published library,
+ * undoing the optimistic local edits. Only from the save bar, always
+ * confirmed — the alternative (Retry) is the default path.
+ */
+async function discardQueuedChanges() {
+  const ok = await confirmDialog({
+    title: 'Discard queued changes?',
+    message:
+      'Your unsaved changes on this device will be thrown away and the ' +
+      'published library reloaded. This cannot be undone.',
+    confirmLabel: 'Discard changes',
+    cancelLabel: 'Keep them',
+    danger: true,
+  });
+  if (!ok) return;
+  pendingOps = [];
+  await clearOpsQueue();
+  await clearQueue();
+  dirty = false;
+  saveError = '';
+  saveStatus = 'Queued changes discarded';
+  await reloadLibraryFromSource();
+}
+
+/**
+ * Visible save state under the header. The header Save button alone
+ * was not enough: on phones the status text beside it is hidden, so a
+ * failed save looked like a stuck button with no reason. Whenever
+ * changes are waiting or a save failed, this bar says why and offers
+ * Retry / Discard. Successful saves clear it (dirty + saveError reset).
+ */
+function renderSaveBar() {
+  let bar = document.getElementById('save-bar');
+  if (!bar) {
+    bar = h('div', { id: 'save-bar' });
+    const header = document.getElementById('app-header');
+    header?.after(bar);
+  }
+  const waiting = dirty && !localPreview() && !editingSongId &&
+    (pendingOps.length > 0 || saveError);
+  if (!waiting) {
+    bar.replaceChildren();
+    bar.className = '';
+    return;
+  }
+  const count = pendingOps.length;
+  const text = saveError ||
+    `${count} change${count === 1 ? '' : 's'} waiting to save` +
+      (navigator.onLine ? '' : ' — offline, will sync when the connection returns');
+  bar.className = `save-bar${saveError ? ' save-bar-error' : ''}`;
+  bar.replaceChildren(
+    h('span', { class: 'save-bar-text', role: 'status' }, text),
+    h('button', {
+      type: 'button', class: 'btn btn-small btn-primary', disabled: saving,
+      onclick: () => { void saveChanges(); },
+    }, saving ? 'Saving…' : 'Retry save'),
+    h('button', {
+      type: 'button', class: 'btn btn-small btn-ghost', disabled: saving,
+      onclick: () => { void discardQueuedChanges(); },
+    }, 'Discard'),
+  );
+}
+
 function renderHeader() {
+  renderSaveBar();
   const header = document.getElementById('app-header');
   const { parts } = currentRoute();
   const section = ['playlists', 'playlist', 'note', 'import-playlist'].includes(parts[0])

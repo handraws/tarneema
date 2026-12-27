@@ -298,15 +298,37 @@ create policy song_submissions_review on public.song_submissions
   using (public.is_editor_or_admin())
   with check (public.is_editor_or_admin());
 
--- Belt and braces: no anonymous access to user tables at all.
-revoke all on public.profiles, public.playlists, public.playlist_items,
-  public.favourites, public.audit_log, public.song_submissions from anon;
+-- Table privileges. RLS policies are not enough on their own: PostgREST
+-- checks GRANTs first, and projects created with "Grant API access to
+-- new tables automatically" unticked start with NO privileges for any
+-- API role — including service_role, which bypasses RLS but still needs
+-- grants (missing grants = 403 "permission denied for table ...", which
+-- broke People/Activity and role-based saves on 27 Dec 2026). Grant
+-- explicitly so this schema works either way. anon gets nothing.
+grant all on public.profiles, public.playlists, public.playlist_items,
+  public.favourites, public.audit_log, public.song_submissions
+  to service_role;
 grant select, insert, update, delete
   on public.playlists, public.playlist_items, public.favourites
   to authenticated;
 grant select, update on public.profiles to authenticated;
 grant select on public.audit_log to authenticated;
 grant select, insert, update on public.song_submissions to authenticated;
+revoke all on public.profiles, public.playlists, public.playlist_items,
+  public.favourites, public.audit_log, public.song_submissions from anon;
+grant usage, select on all sequences in schema public
+  to service_role, authenticated;
+revoke all on function public.current_role() from public, anon;
+revoke all on function public.is_admin() from public, anon;
+revoke all on function public.is_editor_or_admin() from public, anon;
+grant execute on function public.current_role() to authenticated, service_role;
+grant execute on function public.is_admin() to authenticated, service_role;
+grant execute on function public.is_editor_or_admin() to authenticated, service_role;
+-- Future tables get service_role access automatically.
+alter default privileges in schema public
+  grant all on tables to service_role;
+alter default privileges in schema public
+  grant usage, select on sequences to service_role, authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Andrew becomes admin: sign in once in the app first (creates the

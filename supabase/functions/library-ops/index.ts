@@ -19,7 +19,33 @@
 //        < admin (delete, duplicates, import/restore, roles, revert).
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
-const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+// Newer projects inject the secret key as SUPABASE_SECRET_KEY, or as a
+// JSON map in SUPABASE_SECRET_KEYS; older ones use the legacy
+// SUPABASE_SERVICE_ROLE_KEY JWT. Accept all three.
+function resolveServiceKey(): string {
+  const direct = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ??
+    Deno.env.get("SUPABASE_SECRET_KEY") ?? "";
+  if (direct) return direct;
+  try {
+    const map = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") ?? "{}");
+    return String(map.default ?? Object.values(map)[0] ?? "");
+  } catch {
+    return "";
+  }
+}
+const SERVICE_KEY = resolveServiceKey();
+
+/**
+ * Headers for service-role REST/Auth calls. New sb_secret_ keys are
+ * opaque, not JWTs: they belong in the apikey header ONLY (sending one
+ * as Authorization: Bearer can be rejected as an invalid JWT). Legacy
+ * service_role JWTs go in both headers, as before.
+ */
+function serviceHeaders(): Record<string, string> {
+  return SERVICE_KEY.startsWith("sb_")
+    ? { apikey: SERVICE_KEY }
+    : { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}` };
+}
 const GITHUB_TOKEN = Deno.env.get("GITHUB_TOKEN") ?? "";
 const GH_OWNER = Deno.env.get("GITHUB_OWNER") ?? "handraws";
 const GH_REPO = Deno.env.get("GITHUB_REPO") ?? "tarneema";
@@ -95,8 +121,7 @@ async function db(path: string, init: RequestInit = {}): Promise<unknown> {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     ...init,
     headers: {
-      apikey: SERVICE_KEY,
-      Authorization: `Bearer ${SERVICE_KEY}`,
+      ...serviceHeaders(),
       "Content-Type": "application/json",
       Prefer: "return=representation",
       ...(init.headers ?? {}),
@@ -104,7 +129,16 @@ async function db(path: string, init: RequestInit = {}): Promise<unknown> {
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new OpError(502, "db-error", `Database request failed (HTTP ${res.status})`);
+    // Surface the real PostgREST error (e.g. 42501 permission denied
+    // for table audit_log) so admin screens show the actual cause
+    // instead of a bare HTTP status.
+    const detail = [data?.code, data?.message, data?.hint]
+      .filter(Boolean).join(" — ");
+    throw new OpError(
+      502, "db-error",
+      `Database request failed (HTTP ${res.status})${detail ? `: ${detail}` : ""}`,
+      { dbStatus: res.status, dbCode: data?.code ?? null, dbHint: data?.hint ?? null },
+    );
   }
   return data;
 }
@@ -127,8 +161,20 @@ async function verifyCaller(req: Request): Promise<{ id: string; email: string; 
   return { id: String(user.id), email: String(profile.email ?? user.email ?? ""), role };
 }
 
-async function writeAudit(entry: Json): Promise<void> {
-  await db("audit_log", { method: "POST", body: JSON.stringify(entry) });
+/**
+ * Audit is a record, never a gate: it runs AFTER the GitHub commit (or
+ * role change) has already succeeded, so a failure here must not fail
+ * the operation — otherwise the client keeps the op queued and a retry
+ * could double-apply it. Returns false so the caller can warn.
+ */
+async function writeAudit(entry: Json): Promise<boolean> {
+  try {
+    await db("audit_log", { method: "POST", body: JSON.stringify(entry) });
+    return true;
+  } catch (err) {
+    console.error("audit_log insert failed (operation still succeeded):", err);
+    return false;
+  }
 }
 
 async function checkRateLimit(caller: { id: string; role: string }, op: string): Promise<void> {
@@ -144,10 +190,19 @@ async function checkRateLimit(caller: { id: string; role: string }, op: string):
     limit = 100;
   }
   if (!actions) return;
-  const rows = await db(
-    `audit_log?actor_id=eq.${caller.id}&created_at=gte.${encodeURIComponent(since)}` +
-      `&action=in.(${actions.join(",")})&select=id`,
-  ) as unknown[];
+  let rows: unknown[];
+  try {
+    rows = await db(
+      `audit_log?actor_id=eq.${caller.id}&created_at=gte.${encodeURIComponent(since)}` +
+        `&action=in.(${actions.join(",")})&select=id`,
+    ) as unknown[];
+  } catch (err) {
+    // Counting reads the audit log; if that read is broken, do not
+    // block legitimate saves on it (the write path will surface the
+    // real error). Log and fail open.
+    console.error("rate-limit count failed, allowing op:", err);
+    return;
+  }
   if (Array.isArray(rows) && rows.length >= limit) {
     throw new OpError(429, "rate-limit", `Daily limit of ${limit} reached for your role.`);
   }
@@ -398,6 +453,19 @@ async function commitLibrary(
 // ---------------------------------------------------------------------------
 
 const sameId = (a: unknown, b: unknown) => String(a) === String(b);
+
+/** Key-order-insensitive deep equality, for idempotent retries. */
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Json)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+const deepEqual = (a: unknown, b: unknown) => stableStringify(a) === stableStringify(b);
 const songsOf = (library: Json) => library.songs as Json[];
 
 function findSong(library: Json, id: unknown): { song: Json; index: number } {
@@ -414,7 +482,18 @@ function applyLibraryOp(library: Json, op: string, payload: Json): Json {
       if (song.id === undefined || song.id === null || song.id === "") {
         song.id = `song-${crypto.randomUUID()}`;
       }
-      if (songs.some((s) => sameId(s.id, song.id))) {
+      const existing = songs.find((s) => sameId(s.id, song.id));
+      if (existing) {
+        // Idempotent retry: this exact song already landed (e.g. the
+        // first attempt committed but the response/audit failed).
+        if (normalizeTitle(existing.title) === normalizeTitle(song.title) &&
+            deepEqual(existing.sections, song.sections)) {
+          return {
+            before: existing, after: existing, songId: String(song.id),
+            songTitle: song.title, noChange: true,
+            result: { songId: song.id, alreadySaved: true },
+          };
+        }
         throw new OpError(409, "id-exists", "A song with this id already exists — it may already be saved.");
       }
       const duplicate = songs.find(
@@ -437,6 +516,12 @@ function applyLibraryOp(library: Json, op: string, payload: Json): Json {
     case "edit-song": {
       const song = validateSong(payload.song);
       const { song: before, index } = findSong(library, song.id);
+      if (deepEqual(before, song)) {
+        return {
+          before, after: before, songId: String(song.id), songTitle: song.title,
+          noChange: true, result: { songId: song.id, alreadySaved: true },
+        };
+      }
       songs[index] = song;
       return {
         before, after: song, songId: String(song.id), songTitle: song.title,
@@ -444,6 +529,15 @@ function applyLibraryOp(library: Json, op: string, payload: Json): Json {
       };
     }
     case "delete-song": {
+      const index0 = songs.findIndex((s) => sameId(s.id, payload.songId));
+      if (index0 < 0) {
+        // Already deleted (retry after a committed first attempt).
+        return {
+          before: null, after: null, songId: String(payload.songId),
+          songTitle: null, noChange: true,
+          result: { songId: payload.songId, alreadySaved: true },
+        };
+      }
       const { song, index } = findSong(library, payload.songId);
       songs.splice(index, 1);
       return {
@@ -457,7 +551,15 @@ function applyLibraryOp(library: Json, op: string, payload: Json): Json {
       const reasons = Array.isArray(song.reviewReasons) ? [...song.reviewReasons as string[]] : [];
       let at = typeof payload.reason === "string" ? reasons.indexOf(payload.reason) : -1;
       if (at < 0 && Number.isInteger(payload.reasonIndex)) at = Number(payload.reasonIndex);
-      if (at >= 0 && at < reasons.length) reasons.splice(at, 1);
+      if (at < 0 || at >= reasons.length) {
+        // Reason already ticked off (retry) — nothing to change.
+        return {
+          before, after: before, songId: String(song.id), songTitle: song.title,
+          noChange: true,
+          result: { songId: song.id, nowReady: song.status === "ready", alreadySaved: true },
+        };
+      }
+      reasons.splice(at, 1);
       song.reviewReasons = reasons;
       if (!reasons.length) song.status = "ready";
       songs[index] = song;
@@ -469,6 +571,14 @@ function applyLibraryOp(library: Json, op: string, payload: Json): Json {
     case "mark-ready": {
       const { song, index } = findSong(library, payload.songId);
       const before = structuredClone(song);
+      if (song.status === "ready" &&
+          !(Array.isArray(song.reviewReasons) && song.reviewReasons.length)) {
+        return {
+          before, after: before, songId: String(song.id), songTitle: song.title,
+          noChange: true,
+          result: { songId: song.id, nowReady: true, alreadySaved: true },
+        };
+      }
       song.reviewReasons = [];
       song.status = "ready";
       songs[index] = song;
@@ -512,6 +622,13 @@ function applyLibraryOp(library: Json, op: string, payload: Json): Json {
         library.duplicatesResolved = resolved.filter(
           (k) => String(k) !== String(payload.unresolveKey),
         );
+      }
+      if (!deleted.length && !restored.length &&
+          deepEqual(beforeResolved, library.duplicatesResolved)) {
+        return {
+          before: null, after: null, songId: null, songTitle: "Duplicates",
+          noChange: true, result: { deleted: 0, restored: 0, alreadySaved: true },
+        };
       }
       return {
         before: { deletedSongs: deleted, duplicatesResolved: beforeResolved },
@@ -688,16 +805,17 @@ async function setRole(caller: { id: string; email: string; role: string }, payl
       throw new OpError(403, "last-admin", "The last admin cannot be demoted.");
     }
   }
+  if (target.role === role) return { userId, role, alreadySaved: true };
   await db(`profiles?id=eq.${encodeURIComponent(userId)}`, {
     method: "PATCH",
     body: JSON.stringify({ role }),
   });
-  await writeAudit({
+  const auditOk = await writeAudit({
     actor_id: caller.id, role_at_time: caller.role, action: "set-role",
     song_id: null, song_title: String(target.email ?? userId),
     before: { userId, role: target.role }, after: { userId, role },
   });
-  return { userId, role };
+  return { userId, role, ...(auditOk ? {} : { auditWarning: true }) };
 }
 
 async function listPeople(): Promise<Json> {
@@ -717,7 +835,7 @@ async function listPeople(): Promise<Json> {
   const lastSignIn = new Map<string, string>();
   try {
     const res = await fetch(`${SUPABASE_URL}/auth/v1/admin/users?per_page=1000`, {
-      headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}` },
+      headers: serviceHeaders(),
     });
     if (res.ok) {
       const data = await res.json();
@@ -838,12 +956,20 @@ Deno.serve(async (req: Request) => {
       const applied = op === "audit-revert"
         ? applyRevert(library, revertEntry!)
         : applyLibraryOp(library, op, payload);
+      if (applied.noChange) {
+        // Idempotent retry of an op that already landed: succeed
+        // without a second commit or audit entry.
+        return reply(req, 200, {
+          ok: true, op, noChange: true,
+          ...((applied.result as Json) ?? {}),
+        });
+      }
       const title = String(applied.songTitle ?? "").replace(/\s+/g, " ").slice(0, 80);
       const message =
         `Tarneema: ${op}${title ? ` «${title}»` : ""} by ${caller.email || caller.id} (${caller.role})`;
       try {
         const commitSha = await commitLibrary(library, sha, message);
-        await writeAudit({
+        const auditOk = await writeAudit({
           actor_id: caller.id, role_at_time: caller.role, action: op,
           song_id: applied.songId ? String(applied.songId) : null,
           song_title: applied.songTitle ? String(applied.songTitle) : null,
@@ -851,6 +977,7 @@ Deno.serve(async (req: Request) => {
         });
         return reply(req, 200, {
           ok: true, op, commitSha,
+          ...(auditOk ? {} : { auditWarning: true }),
           ...((applied.result as Json) ?? {}),
         });
       } catch (err) {
