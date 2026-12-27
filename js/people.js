@@ -26,78 +26,6 @@ function fmtDateTime(value) {
       });
 }
 
-
-/**
- * Locked-playlist assignment (admin only, enforced server-side):
- * pick one of your playlists, tick who it shows up for. Assigned
- * people see it locked/view-only in their Playlists; your edits
- * reflect for them. Untick to remove it from their account.
- */
-function assignmentSection(ctx, getPeople) {
-  const status = h('p', { class: 'hint people-status', 'aria-live': 'polite' }, 'Loading your playlists…');
-  const select = h('select', { class: 'filter-select', 'aria-label': 'Playlist to assign' });
-  const checks = h('div', { class: 'assign-checks' });
-  const wrap = h('section', { class: 'assign-section' },
-    h('h2', { class: 'view-title assign-title' }, '🔒 Locked playlists'),
-    h('p', { class: 'hint' },
-      'Pick one of your playlists and tick who it shows up for. ' +
-      'They see it locked — view only, no edits — and your changes update for them.'),
-    select, checks, status);
-  let playlists = [];
-  let assignments = [];
-  const renderChecks = () => {
-    const playlistId = select.value;
-    checks.replaceChildren(...getPeople()
-      .filter((p) => String(p.id) !== String(ctx.currentUserId))
-      .map((person) => {
-        const assigned = assignments.some((a) =>
-          String(a.playlistId) === String(playlistId) && String(a.userId) === String(person.id));
-        const box = h('input', { type: 'checkbox', checked: assigned });
-        box.addEventListener('change', async () => {
-          box.disabled = true;
-          status.textContent = box.checked ? 'Assigning…' : 'Removing…';
-          try {
-            await ctx.callOp(box.checked ? 'assign-playlist' : 'unassign-playlist',
-              { playlistId, userId: person.id });
-            assignments = box.checked
-              ? [...assignments, { playlistId, userId: person.id }]
-              : assignments.filter((a) => !(String(a.playlistId) === String(playlistId) &&
-                  String(a.userId) === String(person.id)));
-            const name = playlists.find((p) => String(p.id) === String(playlistId))?.name || 'Playlist';
-            status.textContent = box.checked
-              ? `“${name}” now shows locked for ${person.displayName || person.email}.`
-              : `“${name}” removed from ${person.displayName || person.email}.`;
-          } catch (err) {
-            box.checked = !box.checked;
-            status.textContent = `Could not update: ${err.message}`;
-          } finally { box.disabled = false; }
-        });
-        return h('label', { class: 'assign-check' }, box,
-          h('span', { dir: 'auto' }, person.displayName || person.email));
-      }));
-    if (!checks.children.length) {
-      checks.append(h('p', { class: 'empty-note' }, 'No other accounts yet.'));
-    }
-  };
-  select.addEventListener('change', renderChecks);
-  ctx.callOp('list-assignments', {})
-    .then((data) => {
-      playlists = Array.isArray(data.playlists) ? data.playlists : [];
-      assignments = Array.isArray(data.assignments) ? data.assignments : [];
-      select.replaceChildren(...playlists.map((p) =>
-        h('option', { value: p.id }, p.name || '(untitled playlist)')));
-      status.textContent = playlists.length
-        ? 'Tick a person to show this playlist locked on their account.'
-        : 'You have no synced playlists yet — sign in and open Playlists first.';
-      renderChecks();
-    })
-    .catch((err) => {
-      status.textContent = `Locked playlists unavailable: ${err.message} ` +
-        '(the assigned-playlists SQL + updated library-ops function may still need deploying)';
-    });
-  return { wrap, refresh: renderChecks };
-}
-
 /**
  * People screen. ctx: { callOp(op, payload), rerender(), currentUserId }
  * Lists accounts with role pickers (viewer/contributor/editor); the
@@ -116,15 +44,13 @@ export function peopleView(ctx) {
     h('p', { class: 'hint' },
       'Viewers can view songs. Contributors can add new songs. ' +
       'Editors can add and edit songs and work the review queue. ' +
-      'Only you (Admin) can delete, change roles, or assign locked playlists.'),
+      'Only you (Admin) can delete, resolve duplicates, or change roles.'),
     h('div', { class: 'library-controls' }, h('div', { class: 'search-wrap' }, searchInput)),
     statusEl,
     listEl,
   );
 
   let people = [];
-  const assign = assignmentSection(ctx, () => people);
-  wrap.append(assign.wrap);
   const renderList = () => {
     const query = searchInput.value.trim().toLowerCase();
     const shown = people.filter((person) =>
@@ -202,7 +128,6 @@ export function peopleView(ctx) {
       people = Array.isArray(data.people) ? data.people : [];
       statusEl.textContent = `${people.length} account${people.length === 1 ? '' : 's'}`;
       renderList();
-      assign.refresh();
     })
     .catch((err) => {
       statusEl.textContent = err.status === 403
@@ -223,8 +148,6 @@ const ACTION_LABELS = {
   'restore-library': 'restored',
   'set-role': 'changed role for',
   'audit-revert': 'reverted a change to',
-  'assign-playlist': 'assigned locked playlist',
-  'unassign-playlist': 'unassigned locked playlist',
 };
 
 /**
