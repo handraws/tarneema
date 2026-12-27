@@ -233,7 +233,15 @@ export function createAccountClient(config, deps = {}) {
     get enabled() { return enabled; },
     get state() { return state; },
     get role() { return state.profile ? normalizeRole(state.profile.role) : null; },
-    userId() { return state.user?.id || state.profile?.id || null; },
+    // The stored session is what REST calls actually authenticate
+    // as (auth.uid() server-side), so it wins over cached state:
+    // after account switching the two can disagree, and sending
+    // owner_id=<cached user> with another account's token fails RLS
+    // on every playlist push, fresh uuid or not.
+    userId() { return loadSession()?.user?.id || state.user?.id || state.profile?.id || null; },
+    userEmail() {
+      return loadSession()?.user?.email || state.user?.email || state.profile?.email || null;
+    },
 
     /**
      * Authenticated PostgREST call (playlist sync). Refreshes a stale

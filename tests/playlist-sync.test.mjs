@@ -36,9 +36,10 @@ function fakeServer() {
   const users = new Map(); // userId -> email
   let clock = Date.parse('2026-12-27T00:00:00Z');
   const stamp = () => new Date(clock += 1000).toISOString();
-  const flags = { missingListRpc: false, failNextPlaylistPush: false };
+  const flags = { missingListRpc: false, failNextPlaylistPush: false, failNextPlaylistRls: false };
+  const playlistPushBodies = [];
   return {
-    playlists, items, members, invites, users, flags,
+    playlists, items, members, invites, users, flags, playlistPushBodies,
     async rest(pathname, { method = 'GET', body, uid } = {}) {
       const [table, query = ''] = pathname.replace('/rest/v1/', '').split('?');
       const params = new URLSearchParams(query);
@@ -116,15 +117,21 @@ function fakeServer() {
         return null;
       }
       if (method === 'POST' && table === 'playlists') {
+        playlistPushBodies.push(structuredClone(body));
         if (flags.failNextPlaylistPush) {
           flags.failNextPlaylistPush = false;
           const err = new Error('server exploded'); err.status = 500; throw err;
         }
+        if (flags.failNextPlaylistRls) {
+          flags.failNextPlaylistRls = false;
+          const err = new Error('new row violates row-level security policy for table "playlists"');
+          err.status = 403; err.code = '42501'; throw err;
+        }
         for (const row of body) {
           const existing = playlists.get(row.id);
           if (uid && ((existing && existing.owner_id !== uid) || row.owner_id !== uid)) {
-            const err = new Error('new row violates row-level security policy');
-            err.status = 403; throw err;
+            const err = new Error('new row violates row-level security policy for table "playlists"');
+            err.status = 403; err.code = '42501'; throw err;
           }
           playlists.set(row.id, { ...existing, ...row, updated_at: stamp() });
         }
@@ -137,7 +144,7 @@ function fakeServer() {
           const canEdit = !uid || playlists.get(row.playlist_id)?.owner_id === uid
             || member?.role === 'editor';
           if (!canEdit || (existing && existing.playlist_id !== row.playlist_id)) {
-            const err = new Error('new row violates row-level security policy');
+            const err = new Error('new row violates row-level security policy for table "playlist_items"');
             err.status = 403; throw err;
           }
           items.set(row.id, { ...existing, ...row, updated_at: stamp() });
@@ -170,8 +177,9 @@ function device(server, initialPlaylists, { online = true, nowStart = Date.parse
   let local = structuredClone(initialPlaylists);
   let clock = nowStart;
   const account = {
-    state: { status: 'signed-in', user: { id: userId } },
+    state: { status: 'signed-in', user: { id: userId, email }, profile: { id: userId, email } },
     userId: () => userId,
+    userEmail: () => email,
     rest: (path, opts) => server.rest(path, { ...opts, uid: userId }),
   };
   const sync = createPlaylistSync({
@@ -333,7 +341,7 @@ test('guest never syncs; app wiring + SW precache present', async () => {
   assert.match(app, /playlistSync\?\.poke\(\)/);
   assert.match(app, /synced to your account across your devices/);
   assert.match(read('sw.js'), /js\/playlist-sync\.js/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v67'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v68'/);
 });
 
 test('sync before local mirror loads never tombstones playlists', async () => {
@@ -643,4 +651,54 @@ test('recovery: other-account copy with no owned match is not presented as owned
   await assert.rejects(phone.sync.listSharing('local-x'), /another account/);
   assert.equal([...server.playlists.values()].filter((r) => r.owner_id === ANDREW).length, 0,
     "other account's playlist never uploads to Andrew");
+});
+
+
+test('recovery: exact playlists RLS error re-homes fresh uuid same sync, current owner payload', async () => {
+  const server = fakeServer();
+  seedSunday(server, SINAN_SUNDAY_UUID, SINAN);
+  const storage = memoryStorage();
+  // Andrew's actual stranded state: mapping claims Andrew owns
+  // Sinan's uuid, stale owner fields, rename waiting to upload.
+  storage.setItem(PLAYLIST_SYNC_KEY, JSON.stringify({
+    map: { 'local-lcac': { uuid: SINAN_SUNDAY_UUID, userId: ANDREW, role: 'owner', ownerId: SINAN, ownerEmail: 'sinan@example.com' } },
+    itemMap: {}, base: { [SINAN_SUNDAY_UUID]: playlistContentKey(sunday) },
+    localTimes: { [SINAN_SUNDAY_UUID]: Date.now() }, pending: true,
+  }));
+  const lcac = { ...structuredClone(sunday), id: 'local-lcac', name: 'LCAC Sunday Service' };
+  const phone = device(server, [lcac], { userId: ANDREW, email: 'andrew@example.com', storage });
+  const res = await phone.sync.syncNow();
+  assert.equal(res.ok, true, `sync recovered: ${phone.sync.lastError}`);
+  assert.equal(phone.sync.status, 'synced');
+  const owned = [...server.playlists.values()].filter((r) => r.owner_id === ANDREW);
+  assert.equal(owned.length, 1);
+  assert.equal(owned[0].name, 'LCAC Sunday Service');
+  assert.notEqual(owned[0].id, SINAN_SUNDAY_UUID);
+  assert.equal(server.playlists.get(SINAN_SUNDAY_UUID).name, 'Sunday', 'Sinan row untouched');
+  assert.ok(server.playlistPushBodies.length >= 1);
+  for (const body of server.playlistPushBodies) {
+    for (const row of body) {
+      assert.equal(row.owner_id, ANDREW, 'never sends another account owner_id');
+      assert.equal(row.owner_email, 'andrew@example.com', 'never sends stale owner_email');
+      assert.notEqual(row.id, SINAN_SUNDAY_UUID, 'never pushes to poisoned uuid');
+    }
+  }
+  const itemRows = [...server.items.values()].filter((r) => r.playlist_id === owned[0].id);
+  assert.equal(itemRows.length, 3);
+});
+
+test('recovery: playlists RLS failure on push retries fresh uuid once in same sync', async () => {
+  const server = fakeServer();
+  const phone = device(server, [sunday], { userId: ANDREW, email: 'andrew@example.com' });
+  server.flags.failNextPlaylistRls = true;
+  const res = await phone.sync.syncNow();
+  assert.equal(res.ok, true, `sync recovered: ${phone.sync.lastError}`);
+  assert.equal(server.playlistPushBodies.length, 2, 'one failed push + one re-home retry');
+  assert.notEqual(server.playlistPushBodies[0][0].id, server.playlistPushBodies[1][0].id,
+    'retry uses a fresh uuid, not the poisoned one');
+  assert.equal(server.playlistPushBodies[1][0].owner_id, ANDREW);
+  assert.equal(server.playlistPushBodies[1][0].owner_email, 'andrew@example.com');
+  const owned = [...server.playlists.values()].filter((r) => r.owner_id === ANDREW);
+  assert.equal(owned.length, 1);
+  assert.equal(owned[0].id, server.playlistPushBodies[1][0].id);
 });
