@@ -9,7 +9,7 @@
 //   #/review                (admin only — needs-review queue)
 //   #/import-playlist?d=…   (shared playlist link — save as new playlist)
 
-import { h, openModal, confirmDialog, field } from './ui.js';
+import { h, openModal, confirmDialog, field, overflowMenu } from './ui.js';
 import { renderSections, transposePill, songDirection, currentKeyOf } from './render.js';
 import { searchSongs } from './search.js';
 import { ALL_KEYS, normalizeKey, transposeKey, normalizeTranspose, parseTranspose, spokenKey } from './music.js';
@@ -1595,7 +1595,7 @@ function songViewEl(id, params) {
         'button',
         {
           type: 'button',
-          class: 'btn',
+          class: 'btn song-view-btn',
           'aria-haspopup': 'true',
           'aria-expanded': String(songView.viewMenuOpen),
           onclick: () => {
@@ -1632,16 +1632,18 @@ function songViewEl(id, params) {
       ),
     );
   }
-  if (isAdmin()) {
+  // While editing, Done editing stays a clear primary button in the row;
+  // Edit itself lives in the ⋮ overflow below to keep one tidy row.
+  if (editing) {
     controls.append(
       h(
         'button',
         {
           type: 'button',
-          class: editing ? 'btn btn-primary' : 'btn',
-          onclick: () => ctx.setEditing(!editing),
+          class: 'btn btn-primary song-done-btn',
+          onclick: () => ctx.setEditing(false),
         },
-        editing ? 'Done editing' : '✎ Edit',
+        'Done editing',
       ),
     );
   }
@@ -1660,25 +1662,30 @@ function songViewEl(id, params) {
       playlistAddIcon(),
     ),
   );
+  // Secondary actions in one ⋮ menu: Edit (admin), Share, Print.
   if (!editing) {
-    controls.append(
-      h('button', {
-        type: 'button', class: 'btn',
-        'aria-label': `Share link to ${song.title || 'song'}`,
-        onclick: () => showShareLinkDialog({
+    controls.append(overflowMenu([
+      ...(isAdmin() ? [{
+        label: '✎ Edit song',
+        onClick: () => ctx.setEditing(true),
+      }] : []),
+      {
+        label: 'Share',
+        ariaLabel: `Share link to ${song.title || 'song'}`,
+        onClick: () => showShareLinkDialog({
           title: 'Share song',
           url: songShareUrl(location.href, song.id, songView.transpose),
           message: songView.transpose
             ? `Opens “${song.title || '(untitled)'}” in ${currentKeyOf(song, songView.transpose)}.`
             : `Opens “${song.title || '(untitled)'}” in its original key.`,
         }),
-      }, 'Share'),
-      h('button', {
-        type: 'button', class: 'btn',
-        'aria-label': `Print ${song.title || 'song'}`,
-        onclick: () => printSong(song, { transpose: songView.transpose, showChords: showChords() }),
-      }, 'Print'),
-    );
+      },
+      {
+        label: 'Print',
+        ariaLabel: `Print ${song.title || 'song'}`,
+        onClick: () => printSong(song, { transpose: songView.transpose, showChords: showChords() }),
+      },
+    ], { ariaLabel: 'Song actions' }));
   }
   wrap.append(controls);
 
@@ -1700,7 +1707,7 @@ function songViewEl(id, params) {
   // Playlist Prev/Next (notes are stops too).
   if (playlist && !editing) {
     const bar = playlistNavBar(playlist, index,
-      `${playlist.name} · ${songNumber} of ${totalSongs}`);
+      `${songNumber} of ${totalSongs}`);
     // Playing-key save: playlists are this-device only, so anyone can
     // save the playing key locally; it never syncs anywhere.
     if (showChords() && item && songView.transpose !== normalizeTranspose(item.transpose)) {
@@ -1788,7 +1795,7 @@ function noteViewEl(params) {
         title: 'Full screen',
         onclick: openStageHere,
       }, fullScreenIcon())),
-    playlistNavBar(playlist, index, `${playlist.name} · Note`),
+    playlistNavBar(playlist, index, 'Note'),
     h('div', { class: 'playlist-note-page' },
       h('div', { class: 'playlist-note-page-text', dir: 'auto' }, item.text || '')),
   );
@@ -1865,25 +1872,28 @@ function playlistView(id) {
       h('h1', { class: 'view-title playlist-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
       playlistMenu(playlist, ctx)),
   );
-  wrap.append(playlistBar(playlist, ctx, scope));
+  // One tidy row: primary Add song / Add note, Share + Print in ⋮.
   wrap.append(
-    h('div', { class: 'playlist-actions' },
-      h('button', {
-        type: 'button', class: 'btn btn-small',
-        onclick: () => {
-          const { url, tooLong } = playlistShareUrl(location.href, playlist);
-          showShareLinkDialog({
-            title: 'Share playlist',
-            url,
-            tooLong,
-            message: `Anyone opening this link can save “${playlist.name}” (${playlistSongCount(playlist.items)} songs) as a new playlist on their device.`,
-          });
+    h('div', { class: 'playlist-actions-row' },
+      playlistBar(playlist, ctx, scope),
+      overflowMenu([
+        {
+          label: 'Share playlist',
+          onClick: () => {
+            const { url, tooLong } = playlistShareUrl(location.href, playlist);
+            showShareLinkDialog({
+              title: 'Share playlist',
+              url,
+              tooLong,
+              message: `Anyone opening this link can save “${playlist.name}” (${playlistSongCount(playlist.items)} songs) as a new playlist on their device.`,
+            });
+          },
         },
-      }, 'Share playlist'),
-      h('button', {
-        type: 'button', class: 'btn btn-small',
-        onclick: () => printPlaylist(playlist, (id) => songById(id), { showChords: showChords() }),
-      }, 'Print / PDF'),
+        {
+          label: 'Print / PDF',
+          onClick: () => printPlaylist(playlist, (id) => songById(id), { showChords: showChords() }),
+        },
+      ], { ariaLabel: 'Playlist actions' }),
     ),
   );
   if (!playlist.items.length) {

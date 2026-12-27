@@ -662,7 +662,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v44'/);
+  assert.match(sw, /CACHE_VERSION = 'v45'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -1337,4 +1337,73 @@ test('37 print: builders, key line, page breaks, CSS contract', async () => {
   assert.match(app, /Save as new playlist/);
   assert.match(app, /Import songs \(JSON\)/);
   assert.match(app, /parts\[0\] === 'review' && isAdmin\(\)/, 'review queue admin-gated');
+});
+
+// ---------------------------------------------------------------------------
+// 38. Song header cleanup: one row, ⋮ overflow, slim Prev/Next
+// ---------------------------------------------------------------------------
+
+test('38 overflow menu: toggle, item click, outside tap and Escape close', async () => {
+  const handlers = {};
+  const origAdd = document.addEventListener;
+  const origRemove = document.removeEventListener;
+  document.addEventListener = (type, fn) => { (handlers[type] ||= []).push(fn); };
+  document.removeEventListener = (type, fn) => {
+    handlers[type] = (handlers[type] || []).filter((f) => f !== fn);
+  };
+  try {
+    let picked = '';
+    const wrap = ui.overflowMenu([
+      { label: '✎ Edit song', onClick: () => { picked = 'edit'; } },
+      { label: 'Share', ariaLabel: 'Share link to X', onClick: () => { picked = 'share'; } },
+      { label: 'Print', onClick: () => { picked = 'print'; } },
+    ], { ariaLabel: 'Song actions' });
+    const [toggle, menu] = wrap.children;
+    assert.equal(toggle.textContent, '⋮');
+    assert.equal(toggle.getAttribute('aria-label'), 'Song actions');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(menu.hidden, true);
+    assert.deepEqual(menu.children.map((c) => c.textContent), ['✎ Edit song', 'Share', 'Print']);
+    assert.equal(menu.children[1].getAttribute('aria-label'), 'Share link to X');
+
+    toggle.click();
+    assert.equal(menu.hidden, false);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    menu.children[1].click();
+    await tick();
+    assert.equal(picked, 'share');
+    assert.equal(menu.hidden, true, 'picking an item closes the menu');
+
+    toggle.click();
+    assert.equal(menu.hidden, false);
+    for (const fn of [...(handlers.pointerdown || [])]) fn({ target: new FakeElement('div') });
+    assert.equal(menu.hidden, true, 'outside tap closes');
+
+    toggle.click();
+    for (const fn of [...(handlers.keydown || [])]) fn({ key: 'Escape' });
+    assert.equal(menu.hidden, true, 'Escape closes');
+    assert.equal(document.activeElement, toggle, 'Escape returns focus to toggle');
+  } finally {
+    document.addEventListener = origAdd;
+    document.removeEventListener = origRemove;
+  }
+});
+
+test('38 song header: Edit/Share/Print in overflow, slim nav, playlist row', () => {
+  const app = read('js/app.js');
+  const css = read('css/app.css');
+  assert.match(app, /overflowMenu\(\[\s*\.\.\.\(isAdmin\(\) \? \[\{\s*label: '✎ Edit song'/);
+  assert.match(app, /label: 'Share',/);
+  assert.match(app, /label: 'Print',/);
+  assert.doesNotMatch(app, /\}, 'Share'\)/);
+  assert.doesNotMatch(app, /\}, 'Print'\)/);
+  assert.match(app, /'Done editing'/, 'Done editing stays a visible primary button');
+  assert.match(app, /`\$\{songNumber\} of \$\{totalSongs\}`/, 'nav shows count only, no playlist name repeat');
+  assert.doesNotMatch(app, /playlist\.name\} · \$\{songNumber\}/);
+  assert.match(app, /playlist-actions-row/, 'playlist Add/Share/Print share one row');
+  assert.match(app, /label: 'Share playlist',/);
+  assert.match(css, /\.song-controls \{\s*flex-wrap: nowrap/);
+  assert.match(css, /\.overflow-menu-item \{\s*min-height: 44px/);
+  assert.match(css, /\.playlist-nav-btn \{\s*flex-direction: row/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v45'/);
 });

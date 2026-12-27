@@ -261,3 +261,52 @@ export function selectInput(options, value, attrs = {}) {
   }
   return sel;
 }
+
+/**
+ * ⋮ overflow menu: one icon button holding labelled secondary actions,
+ * so headers stay a single tidy row. Closes on outside tap, Escape
+ * (focus returns to the toggle), or picking an item. Items:
+ * [{ label, danger?, ariaLabel?, onClick }].
+ */
+export function overflowMenu(items, { ariaLabel = 'More actions' } = {}) {
+  const menu = h('div', { class: 'overflow-menu', role: 'menu', hidden: true });
+  const inside = (node) => {
+    for (let n = node; n; n = n.parentNode) if (n === wrap) return true;
+    return false;
+  };
+  const close = () => {
+    menu.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onOutside, true);
+    document.removeEventListener('keydown', onKey, true);
+  };
+  const onOutside = (e) => { if (!inside(e.target)) close(); };
+  const onKey = (e) => { if (e.key === 'Escape') { close(); toggle.focus(); } };
+  for (const item of items) {
+    menu.append(h('button', {
+      type: 'button',
+      class: `overflow-menu-item${item.danger ? ' overflow-menu-item-danger' : ''}`,
+      role: 'menuitem',
+      'aria-label': item.ariaLabel || item.label,
+      onclick: async () => { close(); await item.onClick(); },
+    }, item.label));
+  }
+  const toggle = h('button', {
+    type: 'button',
+    class: 'btn song-icon-btn overflow-menu-toggle',
+    'aria-label': ariaLabel,
+    title: ariaLabel,
+    'aria-haspopup': 'menu',
+    'aria-expanded': 'false',
+    onclick: () => {
+      if (menu.hidden) {
+        menu.hidden = false;
+        toggle.setAttribute('aria-expanded', 'true');
+        document.addEventListener('pointerdown', onOutside, true);
+        document.addEventListener('keydown', onKey, true);
+      } else close();
+    },
+  }, '⋮');
+  const wrap = h('span', { class: 'overflow-menu-wrap' }, toggle, menu);
+  return wrap;
+}
