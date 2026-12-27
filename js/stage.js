@@ -440,8 +440,10 @@ export function openStage(opts) {
   }
 
   renderContent();
-  // Decide single vs two columns for this viewport/song on entry,
-  // without changing the remembered zoom.
-  requestAnimationFrame(() => refreshLayoutForViewport());
+  // Auto-fit on entry (Andrew's request): every Full screen open —
+  // including playlist Next/Prev, which reopen the stage — starts
+  // with the whole song fitted to the screen. Manual zoom after
+  // that works as before; notes are unaffected.
+  requestAnimationFrame(() => { if (!closed && !isNote) fitWholeSong({ force: true }); });
   return close;
 }
