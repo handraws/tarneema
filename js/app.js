@@ -86,6 +86,7 @@ import { createAccountClient, roleLabel, can as roleCan } from './account.js';
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
+import { normalizeAssignedPlaylists, assignedContentKey } from './assigned.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -112,6 +113,9 @@ let localPlaylistsLoaded = false; // sync must wait for the mirror
 let localPlaylists = []; // My playlists — local mirror; syncs to the
 // signed-in account across devices, local-only for guests
 let playlistSync = null; // created once config + account client exist
+let assignedPlaylists = []; // admin-assigned locked playlists: separate
+// read-only server list, NEVER merged into localPlaylists/sync/storage
+let assignedForUserId = null; // account the list was fetched for
 let reviewCurrentId = null; // song shown in the admin review queue
 let reviewReturn = false; // Done editing from the queue returns to it
 let pendingOps = []; // role-based ops queued for the Edge Function
@@ -218,7 +222,38 @@ function fullScreenIcon() {
 function findPlaylist(id) {
   if (id === null || id === undefined || id === '') return null;
   const local = localPlaylistById(id);
-  return local ? { playlist: local, scope: 'local' } : null;
+  if (local) return { playlist: local, scope: 'local' };
+  const assigned = assignedPlaylists.find((p) => sameId(p.id, id));
+  return assigned ? { playlist: assigned, scope: 'assigned' } : null;
+}
+
+/** Fetch locked playlists assigned to the signed-in account. Clears
+ *  on sign-out/account switch; failures keep the last list (offline
+ *  viewing of already-fetched locked playlists still works). */
+let assignedFetchInFlight = false;
+async function fetchAssignedPlaylists() {
+  const userId = account?.state?.user?.id || null;
+  if (!account?.enabled || !userId) {
+    if (assignedPlaylists.length || assignedForUserId) {
+      assignedPlaylists = []; assignedForUserId = null; render();
+    }
+    return;
+  }
+  if (assignedFetchInFlight || !navigator.onLine) return;
+  assignedFetchInFlight = true;
+  try {
+    const data = await account.callLibraryOp('list-my-assigned', {});
+    if ((account?.state?.user?.id || null) !== userId) return; // switched mid-fetch
+    const next = normalizeAssignedPlaylists(data);
+    const changed = assignedContentKey(next) !== assignedContentKey(assignedPlaylists) ||
+      assignedForUserId !== userId;
+    assignedPlaylists = next;
+    assignedForUserId = userId;
+    if (changed && !editingSongId && !isModalOpen()) {
+      const y = window.scrollY; render(); window.scrollTo(0, y);
+    }
+  } catch { /* function/SQL not deployed yet, or offline: stay quiet */ }
+  finally { assignedFetchInFlight = false; }
 }
 /** Label for a playlist stop: a note reads "Note", a song its title. */
 function playlistItemLabel(item) {
@@ -592,7 +627,13 @@ async function loadAll() {
       onStatus: () => renderHeader(),
     });
     account.onChange(() => {
+      // Locked assignments belong to the account: clear immediately on
+      // sign-out/switch so they can never strand on another account.
+      if ((account?.state?.user?.id || null) !== assignedForUserId) {
+        assignedPlaylists = []; assignedForUserId = null;
+      }
       render();
+      fetchAssignedPlaylists();
       // Signed in: pull/push playlists; signed out: back to local-only.
       playlistSync.accountChanged();
       // Signed in (or role landed) with queued ops: replay them.
@@ -1911,7 +1952,7 @@ function songViewEl(id, params) {
       `${songNumber} of ${totalSongs}`);
     // Playing-key save: playlists are this-device only, so anyone can
     // save the playing key locally; it never syncs anywhere.
-    if (showChords() && item && songView.transpose !== normalizeTranspose(item.transpose)) {
+    if (showChords() && item && !playlist.locked && songView.transpose !== normalizeTranspose(item.transpose)) {
       bar.append(
         h(
           'button',
@@ -2016,9 +2057,11 @@ function playlistCard(playlist) {
     'a',
     { class: 'song-card', href: `#/playlist/${encodeURIComponent(playlist.id)}` },
     h('span', { class: 'song-card-main' },
-      h('span', { class: 'song-card-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
+      h('span', { class: 'song-card-title', dir: 'auto' },
+        `${playlist.locked ? '🔒 ' : ''}${playlist.name || '(untitled playlist)'}`),
       h('span', { class: 'song-card-sub' },
-        `${playlistSongCount(playlist.items)} song${playlistSongCount(playlist.items) === 1 ? '' : 's'}`)),
+        `${playlistSongCount(playlist.items)} song${playlistSongCount(playlist.items) === 1 ? '' : 's'}${playlist.locked ? ' · Locked — view only' : ''}`)),
+    playlist.locked ? h('span', { class: 'badge badge-locked' }, '🔒 Locked') : null,
     h('span', { class: 'song-card-meta' }, '›'),
   );
 }
@@ -2079,14 +2122,95 @@ function playlistsView() {
       ),
     ),
   );
-  if (!localPlaylists.length) {
+  if (!localPlaylists.length && !assignedPlaylists.length) {
     wrap.append(h('p', { class: 'empty-note playlists-empty' },
       'No playlists yet — create one, or use the playlist button on any song.'));
-  } else {
+  }
+  if (localPlaylists.length) {
     const list = h('div', { class: 'song-list' });
     for (const playlist of localPlaylists) list.append(playlistCard(playlist));
     wrap.append(list);
   }
+  if (assignedPlaylists.length) {
+    wrap.append(h('h2', { class: 'view-title assign-title' }, '🔒 Assigned to you'));
+    const list = h('div', { class: 'song-list' });
+    for (const playlist of assignedPlaylists) list.append(playlistCard(playlist));
+    wrap.append(list);
+  }
+  return wrap;
+}
+
+/** Locked (admin-assigned) playlist: view only. No rename/delete/
+ *  add/remove/reorder/key/note controls exist here at all. */
+function lockedPlaylistView(playlist, wrap) {
+  const sharePlaylist = () => {
+    const { url, tooLong } = playlistShareUrl(location.href, playlist);
+    showShareLinkDialog({
+      title: 'Share playlist', url, tooLong,
+      message: `Anyone opening this link can save “${playlist.name}” (${playlistSongCount(playlist.items)} songs) as a new playlist on their device.`,
+    });
+  };
+  wrap.append(
+    h('div', { class: 'song-topbar' },
+      h('a', { class: 'btn btn-small btn-ghost back-link', href: '#/playlists' }, '‹ Playlists')),
+    h('div', { class: 'playlist-title-row' },
+      h('h1', { class: 'view-title playlist-title', dir: 'auto' }, `🔒 ${playlist.name}`),
+      h('span', { class: 'badge badge-locked' }, 'Locked')),
+    h('p', { class: 'hint' }, 'Assigned to you — view only. Changes by the owner update here automatically.'),
+    h('div', { class: 'playlist-actions-row' },
+      h('button', {
+        type: 'button', class: 'btn song-icon-btn playlist-action-icon-btn',
+        'aria-label': 'Share playlist', title: 'Share playlist', onclick: sharePlaylist,
+      }, shareIcon()),
+      h('button', {
+        type: 'button', class: 'btn song-icon-btn playlist-action-icon-btn',
+        'aria-label': 'Print / PDF', title: 'Print / PDF',
+        onclick: () => printPlaylist(playlist, (id) => songById(id), { showChords: showChords() }),
+      }, printIcon()),
+    ),
+  );
+  if (!playlist.items.length) wrap.append(h('p', { class: 'empty-note' }, 'This playlist is empty.'));
+  const list = h('div', { class: 'song-list' });
+  let songNo = 0;
+  playlist.items.forEach((item, i) => {
+    if (isPlaylistNote(item)) {
+      list.append(h('div', { class: 'song-card playlist-item playlist-note-item' },
+        h('a', {
+          class: 'song-card-main playlist-item-link tap-strip',
+          href: `#/note?pl=${encodeURIComponent(playlist.id)}&i=${i}`,
+          dir: 'auto', 'aria-label': 'Open note',
+        }, h('span', { class: 'tap-strip-text' },
+          h('span', { class: 'song-card-title', dir: 'auto' }, item.text || 'Note'))),
+      ));
+      return;
+    }
+    songNo += 1;
+    const song = songById(item.songId);
+    if (!song) {
+      list.append(h('div', { class: 'song-card song-card-missing playlist-item' },
+        h('span', { class: 'song-card-main playlist-item-title' },
+          h('span', { class: 'song-card-title' }, '(song no longer in library)'))));
+      return;
+    }
+    const dir = songDirection(song);
+    list.append(h('div', { class: 'song-card playlist-item' },
+      showChords() && song.originalKey
+        ? h('span', { class: 'badge badge-locked' },
+            currentKeyOf(song, normalizeTranspose(item.transpose)))
+        : null,
+      h('a', {
+        class: 'song-card-main playlist-item-link tap-strip',
+        href: `#/song/${encodeURIComponent(song.id)}?pl=${encodeURIComponent(playlist.id)}&i=${i}`,
+        onclick: () => saveListScroll(`playlist:${playlist.id}`),
+        dir, lang: dir === 'rtl' ? 'ar' : 'en',
+        'aria-label': `Open song: ${song.title || '(untitled)'}`,
+      },
+        h('span', { class: 'playlist-index', 'aria-hidden': 'true' }, String(songNo)),
+        h('span', { class: 'tap-strip-text' },
+          h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'))),
+    ));
+  });
+  wrap.append(list);
   return wrap;
 }
 
@@ -2101,6 +2225,7 @@ function playlistView(id) {
     return wrap;
   }
   const { playlist } = found;
+  if (playlist.locked) return lockedPlaylistView(playlist, wrap);
   const scope = 'local';
   const changed = () => {
     persistLocalPlaylists();
@@ -2619,7 +2744,7 @@ window.addEventListener('hashchange', async () => {
   render();
   maybeReloadForUpdate();
 });
-window.addEventListener('online', () => { refreshLibraryIfChanged();
+window.addEventListener('online', () => { refreshLibraryIfChanged(); fetchAssignedPlaylists();
   renderHeader();
   syncQueued();
   playlistSync?.poke();
@@ -2720,6 +2845,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
           checkForUpdate();
           playlistSync?.poke();
           refreshLibraryIfChanged();
+          fetchAssignedPlaylists();
         }
       });
       window.addEventListener('focus', () => { checkForUpdate(); refreshLibraryIfChanged(); });
@@ -2732,6 +2858,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
         pollTicks += 1;
         playlistSync?.poke();
         refreshLibraryIfChanged();
+        fetchAssignedPlaylists();
         if (pollTicks % 6 === 0) checkForUpdate();
       }, 10000);
     })

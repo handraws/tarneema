@@ -72,6 +72,12 @@ const OP_MIN_ROLE: Record<string, string> = {
   "list-people": "admin",
   "audit-list": "editor",
   "audit-revert": "admin",
+  // Admin-assigned locked playlists: admin assigns, any signed-in
+  // member reads only their own assignments.
+  "list-my-assigned": "viewer",
+  "list-assignments": "admin",
+  "assign-playlist": "admin",
+  "unassign-playlist": "admin",
 };
 const LIBRARY_OPS = new Set([
   "add-song", "edit-song", "delete-song", "review-tick", "mark-ready",
@@ -878,6 +884,105 @@ async function auditList(caller: { id: string; role: string }, payload: Json): P
   };
 }
 
+
+// ---------------------------------------------------------------------------
+// Admin-assigned locked playlists (view-only for members).
+// Table public.assigned_playlists is service-role only (RLS, no
+// policies); every access goes through here after JWT+role checks.
+// Members can only ever read playlists assigned to themselves; only
+// admin can assign/unassign, and only playlists the admin owns.
+// ---------------------------------------------------------------------------
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function listMyAssigned(caller: { id: string }): Promise<Json> {
+  const assignments = await db(
+    `assigned_playlists?user_id=eq.${caller.id}&select=playlist_id`,
+  ) as Json[];
+  const ids = (Array.isArray(assignments) ? assignments : [])
+    .map((a) => String(a.playlist_id)).filter((id) => UUID_RE.test(id));
+  if (!ids.length) return { playlists: [] };
+  const playlists = await db(
+    `playlists?id=in.(${ids.join(",")})&deleted_at=is.null&select=id,name,owner_id`,
+  ) as Json[];
+  const live = (Array.isArray(playlists) ? playlists : [])
+    .filter((p) => String(p.owner_id) !== caller.id); // own playlists already sync normally
+  if (!live.length) return { playlists: [] };
+  const liveIds = live.map((p) => String(p.id));
+  const items = await db(
+    `playlist_items?playlist_id=in.(${liveIds.join(",")})&deleted_at=is.null` +
+      `&select=playlist_id,position,kind,song_id,transpose_offset,note&order=position.asc`,
+  ) as Json[];
+  return {
+    playlists: live.map((p) => ({
+      id: p.id,
+      name: p.name,
+      items: (Array.isArray(items) ? items : [])
+        .filter((i) => String(i.playlist_id) === String(p.id))
+        .map((i) => i.kind === "note"
+          ? { kind: "note", text: String(i.note ?? "") }
+          : { kind: "song", songId: i.song_id, transpose: i.transpose_offset ?? 0 }),
+    })),
+  };
+}
+
+async function listAssignments(caller: { id: string }): Promise<Json> {
+  const playlists = await db(
+    `playlists?owner_id=eq.${caller.id}&deleted_at=is.null&select=id,name&order=name.asc`,
+  ) as Json[];
+  const mine = Array.isArray(playlists) ? playlists : [];
+  const ids = mine.map((p) => String(p.id)).filter((id) => UUID_RE.test(id));
+  const assignments = ids.length
+    ? await db(`assigned_playlists?playlist_id=in.(${ids.join(",")})&select=playlist_id,user_id`) as Json[]
+    : [];
+  return {
+    playlists: mine.map((p) => ({ id: p.id, name: p.name })),
+    assignments: (Array.isArray(assignments) ? assignments : [])
+      .map((a) => ({ playlistId: a.playlist_id, userId: a.user_id })),
+  };
+}
+
+async function assignPlaylist(
+  caller: { id: string; role: string }, payload: Json, assign: boolean,
+): Promise<Json> {
+  const playlistId = String(payload.playlistId ?? "");
+  const userId = String(payload.userId ?? "");
+  if (!UUID_RE.test(playlistId) || !UUID_RE.test(userId)) {
+    throw new OpError(400, "bad-assignment", "Pick a playlist and a person.");
+  }
+  if (userId === caller.id) {
+    throw new OpError(400, "self-assign", "That playlist is already yours.");
+  }
+  const owned = await db(
+    `playlists?id=eq.${playlistId}&owner_id=eq.${caller.id}&deleted_at=is.null&select=id,name`,
+  ) as Json[];
+  if (!Array.isArray(owned) || !owned.length) {
+    throw new OpError(404, "no-playlist", "That playlist was not found in your account.");
+  }
+  const people = await db(`profiles?id=eq.${userId}&select=id,email`) as Json[];
+  if (!Array.isArray(people) || !people.length) {
+    throw new OpError(404, "no-person", "That person was not found.");
+  }
+  if (assign) {
+    await db("assigned_playlists?on_conflict=playlist_id,user_id", {
+      method: "POST",
+      headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
+      body: JSON.stringify({ playlist_id: playlistId, user_id: userId, assigned_by: caller.id }),
+    });
+  } else {
+    await db(`assigned_playlists?playlist_id=eq.${playlistId}&user_id=eq.${userId}`, {
+      method: "DELETE",
+    });
+  }
+  await writeAudit({
+    actor_id: caller.id, role_at_time: caller.role,
+    action: assign ? "assign-playlist" : "unassign-playlist",
+    song_id: null, song_title: String(owned[0].name ?? playlistId),
+    before: null, after: { playlistId, userId },
+  });
+  return { playlistId, userId, assigned: assign };
+}
+
 // ---------------------------------------------------------------------------
 // Main handler
 // ---------------------------------------------------------------------------
@@ -922,6 +1027,10 @@ Deno.serve(async (req: Request) => {
     if (op === "list-people") return reply(req, 200, { ok: true, op, ...(await listPeople()) });
     if (op === "audit-list") return reply(req, 200, { ok: true, op, ...(await auditList(caller, payload)) });
     if (op === "set-role") return reply(req, 200, { ok: true, op, ...(await setRole(caller, payload)) });
+    if (op === "list-my-assigned") return reply(req, 200, { ok: true, op, ...(await listMyAssigned(caller)) });
+    if (op === "list-assignments") return reply(req, 200, { ok: true, op, ...(await listAssignments(caller)) });
+    if (op === "assign-playlist") return reply(req, 200, { ok: true, op, ...(await assignPlaylist(caller, payload, true)) });
+    if (op === "unassign-playlist") return reply(req, 200, { ok: true, op, ...(await assignPlaylist(caller, payload, false)) });
 
     if (!GITHUB_TOKEN) {
       throw new OpError(500, "no-github-token", "GITHUB_TOKEN secret is not set on the function.");

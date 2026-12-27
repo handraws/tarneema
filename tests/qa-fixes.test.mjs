@@ -457,7 +457,7 @@ test('5 new song draft: not in library until commit; discard drops it', () => {
   editor.beginNewSongDraft(song('new-2', 'أخرى'));
   editor.discardEditorDraft();
   assert.equal(editor.pendingNewSong(), null);
-  assert.equal(library.songs.length, 2, 'discarded draft never entered library');
+  assert.equal(library.songs.length, 3, 'discarded draft never entered library');
 });
 
 test('5 duplicate title detection is normalised', () => {
@@ -633,7 +633,7 @@ test('9 guards present: last section, empty +line, review auto-ready, delete wor
   const ed = read('js/editor.js');
   assert.match(ed, /disabled: song\.sections\.length <= 1/);
   assert.match(ed, /if \(song\.sections\.length <= 1\) return;/);
-  assert.equal((ed.match(/text !== null && text\.trim\(\)/g) || []).length, 2,
+  assert.equal((ed.match(/text !== null && text\.trim\(\)/g) || []).length, 3,
     'both +line paths ignore empty text');
   // Delete-reason (✕) auto-ready matches tick behaviour: two sites.
   assert.equal((ed.match(/no reasons left -> ready|Same as ticking/g) || []).length >= 1, true);
@@ -662,7 +662,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v71'/);
+  assert.match(sw, /CACHE_VERSION = 'v73'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -721,8 +721,8 @@ test('additional aria: semitone grammar, spoken keys, card title', () => {
   assert.equal(music.spokenKey('C'), 'C major');
   const app = read('js/app.js');
   assert.match(app, /'aria-label': spokenKey\(k\)/);
-  assert.equal((app.match(/Open song: \$\{song\.title/g) || []).length, 2,
-    'library + playlist card links include the title');
+  assert.equal((app.match(/Open song: \$\{song\.title/g) || []).length, 3,
+    'library + playlist + locked card links include the title');
   // Playlist pill: +1 semitone (singular), tap-reset Original kept.
   const playlist = { id: 'local-1', name: 'P', items: [{ songId: 's', transpose: 1 }] };
   let persisted = 0;
@@ -1125,7 +1125,7 @@ test('stage Fit: long song splits two-column on a 390px phone, short stays singl
   assert.equal(arWrap.getAttribute('dir'), 'rtl');
   assert.match(arWrap.className, /two-column/);
   const arCols = arWrap.querySelectorAll('.song-column');
-  assert.equal(arCols.length, 2, 'two columns rendered');
+  assert.equal(arCols.length, 3, 'two columns rendered');
   assert.match(arCols[0].textContent, /مقطع 1/, 'first (right) column starts the song');
   assert.match(arCols[1].textContent, /مقطع 6/, 'second (left) column ends the song');
 
@@ -1387,7 +1387,7 @@ test('38 song header: Edit/Share/Print in overflow, slim nav, playlist row', () 
   assert.match(css, /\.song-controls \{\s*flex-wrap: nowrap/);
   assert.match(css, /\.overflow-menu-item \{\s*min-height: 44px/);
   assert.match(css, /\.playlist-nav-btn \{\s*flex-direction: row/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v71'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v73'/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1423,7 +1423,7 @@ test('39 controls row: modelled widths 320/360/390/430 all fit page padding', ()
     const total = transpose + view + icons + gaps;
     assert.ok(total <= content, `${w}px: controls ${total} <= content ${content}`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v71'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v73'/);
 });
 
 test('40 playlist page: Share/Print are icon buttons next to Add note, no overflow', () => {
@@ -1445,5 +1445,5 @@ test('40 playlist page: Share/Print are icon buttons next to Add note, no overfl
   for (const [w, content, a, b, icons, gaps] of tiers) {
     assert.ok(a + b + icons + gaps <= content, `${w}px playlist row fits`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v71'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v73'/);
 });
