@@ -659,6 +659,26 @@ async function loadAll() {
   if (navigator.onLine && canSave()) syncQueued();
 }
 
+let lastLibraryRefresh = 0;
+/** Pick up edits made on another device: refetch the published
+ *  library when returning to the app. Skips while editing, while
+ *  unsaved changes wait, or while typing; throttled to 20s. */
+async function refreshLibraryIfChanged() {
+  if (dirty || editingSongId || !navigator.onLine) return;
+  const active = document.activeElement;
+  if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
+  const now = Date.now();
+  if (now - lastLibraryRefresh < 20000) return;
+  lastLibraryRefresh = now;
+  try {
+    const fresh = normalizeLibrary(await fetchJSON('data/library.json'));
+    if (JSON.stringify(fresh) === JSON.stringify(library)) return;
+    library = fresh;
+    idbSetLibrary(fresh);
+    render();
+  } catch { /* offline/stale is fine; next return retries */ }
+}
+
 async function reloadLibraryFromSource() {
   try {
     const fetched = normalizeLibrary(await fetchJSON('data/library.json'));
@@ -2640,7 +2660,7 @@ window.addEventListener('hashchange', async () => {
   render();
   maybeReloadForUpdate();
 });
-window.addEventListener('online', () => {
+window.addEventListener('online', () => { refreshLibraryIfChanged();
   renderHeader();
   syncQueued();
   playlistSync?.poke();
@@ -2740,9 +2760,10 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
         if (document.visibilityState === 'visible') {
           checkForUpdate();
           playlistSync?.poke();
+          refreshLibraryIfChanged();
         }
       });
-      window.addEventListener('focus', checkForUpdate);
+      window.addEventListener('focus', () => { checkForUpdate(); refreshLibraryIfChanged(); });
     })
     .catch(() => {
       /* offline support is progressive enhancement */
