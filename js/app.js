@@ -88,6 +88,7 @@ import { createAccountClient, roleLabel, can as roleCan } from './account.js';
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
+import { createRealtime } from './realtime.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -114,6 +115,7 @@ let localPlaylistsLoaded = false; // sync must wait for the mirror
 let localPlaylists = []; // My playlists — local mirror; syncs to the
 // signed-in account across devices, local-only for guests
 let playlistSync = null; // created once config + account client exist
+let realtime = null; // Supabase Realtime subscription while signed in
 let duplicateGroups = []; // audit groups from data/duplicates.json (admin screen)
 let duplicatesLoaded = false;
 let reviewCurrentId = null; // song shown in the admin review queue
@@ -596,8 +598,19 @@ async function loadAll() {
       },
       onStatus: () => renderHeader(),
     });
+    let realtimePokeTimer = null;
+    realtime = createRealtime({
+      getAccess: () => account.realtimeAccess(),
+      onEvent: () => {
+        // Instant shared-playlist updates: debounce bursts, then sync.
+        clearTimeout(realtimePokeTimer);
+        realtimePokeTimer = setTimeout(() => playlistSync?.poke(), 300);
+      },
+    });
     account.onChange(() => {
       render();
+      if (account.state.status === 'signed-in') realtime.start();
+      else realtime.stop();
       // Signed in: pull/push playlists; signed out: back to local-only.
       playlistSync.accountChanged();
       // Signed in (or role landed) with queued ops: replay them.
@@ -669,14 +682,16 @@ async function refreshLibraryIfChanged() {
   const active = document.activeElement;
   if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
   const now = Date.now();
-  if (now - lastLibraryRefresh < 20000) return;
+  if (now - lastLibraryRefresh < 15000) return;
   lastLibraryRefresh = now;
   try {
     const fresh = normalizeLibrary(await fetchJSON('data/library.json'));
     if (JSON.stringify(fresh) === JSON.stringify(library)) return;
     library = fresh;
     idbSetLibrary(fresh);
+    const y = window.scrollY;
     render();
+    window.scrollTo(0, y); // background update must not move the page
   } catch { /* offline/stale is fine; next return retries */ }
 }
 
@@ -2213,6 +2228,16 @@ async function shareWithPeopleDialog(playlist) {
           : `Invite saved for ${email} — they get access automatically when they sign in with that email.`;
         emailInput.value = '';
         await refreshList();
+        if (!listEl.textContent.toLowerCase().includes(email.toLowerCase())) {
+          // List query lagged the invite: show the person now and
+          // re-check shortly so the dialog never claims unshared.
+          const note = h('p', { class: 'hint' },
+            `${email} · ${res?.status === 'member' ? 'shared' : 'invited'} (${roleSelect.value === 'viewer' ? 'view only' : 'can edit'})`);
+          const empty = [...listEl.children].find(
+            (el) => el.textContent.includes('Not shared with anyone'));
+          if (empty) listEl.replaceChildren(note); else listEl.append(note);
+          setTimeout(() => { void refreshList(); }, 1500);
+        }
         render();
       } catch (err) {
         status.textContent = /owner/i.test(err?.message || '')
@@ -2862,7 +2887,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     if (reloadingForUpdate) return;
     // Never yank the page away from an unsaved editor draft; the reload
     // happens on the next navigation once the draft is resolved.
-    if (hasUnsavedEditorChanges()) {
+    if (hasUnsavedEditorChanges() || isModalOpen()) {
       updateReloadPending = true;
       saveStatus = 'Update ready — it will apply when you finish editing';
       renderHeader();
@@ -2880,7 +2905,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
   // Exposed for the hashchange handler: apply a deferred update reload
   // once no dirty draft is in the way.
   maybeReloadForUpdate = () => {
-    if (updateReloadPending && !hasUnsavedEditorChanges()) {
+    if (updateReloadPending && !hasUnsavedEditorChanges() && !isModalOpen()) {
       updateReloadPending = false;
       reloadForUpdate();
     }
@@ -2917,6 +2942,9 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
       });
       const checkForUpdate = () => reg.update().catch(() => {});
       checkForUpdate();
+      setInterval(() => {
+        if (document.visibilityState === 'visible' && navigator.onLine) checkForUpdate();
+      }, 60000);
       // Returning to the tab is when a stale UI is most noticeable:
       // check again whenever it becomes visible / regains focus.
       document.addEventListener('visibilitychange', () => {
@@ -2946,5 +2974,15 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     }
   });
 }
+
+// Instant updates without close/reopen: while the app is visible and
+// online, poll the library (~25s; guarded + compare-before-render in
+// refreshLibraryIfChanged) and poke playlist sync as a Realtime
+// fallback. Pauses automatically when hidden/offline.
+setInterval(() => {
+  if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+  refreshLibraryIfChanged();
+  playlistSync?.poke();
+}, 25000);
 
 loadAll();

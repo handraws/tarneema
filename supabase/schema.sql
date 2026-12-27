@@ -688,3 +688,69 @@ grant execute on function public.claim_playlist_invites() to authenticated, serv
 -- where schemaname = 'public'
 --   and tablename in ('playlist_members', 'playlist_invites')
 -- order by tablename;
+
+-- ---------------------------------------------------------------------------
+-- Owner-only sharing list + Realtime (added 27 Dec 2026, re-run safe)
+-- Only the playlist owner can add/remove people or change roles:
+-- invite_to_playlist checks ownership, playlist_members insert/update
+-- policies are owner-only, delete is owner-or-self (leave), invites
+-- are owner-only. Members never see Share with people in the app.
+-- ---------------------------------------------------------------------------
+
+create or replace function public.list_playlist_sharing(p_playlist_id uuid)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is null or not public.is_playlist_owner(p_playlist_id) then
+    raise exception 'Only the playlist owner can view sharing';
+  end if;
+  return jsonb_build_object(
+    'members', coalesce((
+      select jsonb_agg(jsonb_build_object(
+        'playlist_id', m.playlist_id, 'user_id', m.user_id,
+        'email', m.email, 'role', m.role, 'created_at', m.created_at)
+        order by m.created_at)
+      from public.playlist_members m where m.playlist_id = p_playlist_id
+    ), '[]'::jsonb),
+    'invites', coalesce((
+      select jsonb_agg(jsonb_build_object(
+        'id', i.id, 'playlist_id', i.playlist_id,
+        'email', i.email, 'role', i.role, 'created_at', i.created_at)
+        order by i.created_at)
+      from public.playlist_invites i where i.playlist_id = p_playlist_id
+    ), '[]'::jsonb)
+  );
+end;
+$$;
+
+revoke all on function public.list_playlist_sharing(uuid) from public, anon;
+grant execute on function public.list_playlist_sharing(uuid)
+  to authenticated, service_role;
+
+-- Instant updates: publish playlist tables to Realtime (RLS still
+-- scopes delivery per user) and send full old rows so DELETE events
+-- can be RLS-filtered too.
+alter table public.playlists replica identity full;
+alter table public.playlist_items replica identity full;
+alter table public.playlist_members replica identity full;
+alter table public.playlist_invites replica identity full;
+
+do $$
+declare t text;
+begin
+  foreach t in array array[
+    'playlists', 'playlist_items', 'playlist_members', 'playlist_invites']
+  loop
+    if not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime'
+        and schemaname = 'public' and tablename = t
+    ) then
+      execute format('alter publication supabase_realtime add table public.%I', t);
+    end if;
+  end loop;
+end $$;

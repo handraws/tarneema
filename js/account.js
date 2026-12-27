@@ -276,6 +276,19 @@ export function createAccountClient(config, deps = {}) {
       return data;
     },
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    /** Fresh access token + public config for Realtime, or null. */
+    async realtimeAccess() {
+      if (!enabled || state.status !== 'signed-in') return null;
+      let session = loadSession();
+      if (!session) return null;
+      if (!sessionFresh(session)) {
+        try {
+          session = await refreshSession(session);
+          storeSession(session);
+        } catch { return null; }
+      }
+      return { url: base, anonKey, accessToken: session.access_token };
+    },
     canAdd() { return canAdd(this.role); },
     canEdit() { return canEdit(this.role); },
     isAdmin() { return isAdminRole(this.role); },

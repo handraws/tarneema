@@ -182,7 +182,18 @@ RLS). Owner delete removes it for everyone; a member's Leave, or the
 owner removing them, drops only that member. Requires running
 `supabase/shared-playlists.sql` once in the Supabase SQL editor
 (folded into `schema.sql` for fresh installs); before that, the app
-falls back to personal sync only.
+falls back to personal sync only. **Only the owner can add/remove
+people or change roles** (UI hides Share with people from members;
+RLS/RPCs enforce it server-side; members can only leave).
+
+**Instant updates (no close/reopen):** signed-in devices subscribe
+to Supabase Realtime on the playlist tables, so shared-playlist
+changes appear within moments; a 25s visible-app poll of
+`library.json` + playlist sync covers song edits from other devices
+and acts as the Realtime fallback, and the service worker checks
+for new app versions every minute while visible (reload deferred
+while editing or a dialog is open). Polling pauses when hidden or
+offline, and library swaps preserve scroll position.
 
 ## Offline behaviour
 

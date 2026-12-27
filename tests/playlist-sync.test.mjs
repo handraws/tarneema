@@ -68,6 +68,14 @@ function fakeServer() {
         invites.set(id, { id, playlist_id: pl.id, email: body.p_email, role: body.p_role });
         return [{ status: 'invited', email: body.p_email, role: body.p_role }];
       }
+      if (method === 'POST' && table === 'rpc/list_playlist_sharing') {
+        const pl = playlists.get(body.p_playlist_id);
+        if (!pl || pl.owner_id !== uid) throw new Error('Only the playlist owner can view sharing');
+        return {
+          members: [...members.values()].filter((m) => m.playlist_id === pl.id).map((r) => ({ ...r })),
+          invites: [...invites.values()].filter((i) => i.playlist_id === pl.id).map((r) => ({ ...r })),
+        };
+      }
       if (method === 'GET' && table === 'playlists') {
         return [...playlists.values()].filter((r) => readable(r.id)).map((r) => ({ ...r }));
       }
@@ -303,7 +311,7 @@ test('guest never syncs; app wiring + SW precache present', async () => {
   assert.match(app, /playlistSync\?\.poke\(\)/);
   assert.match(app, /synced to your account across your devices/);
   assert.match(read('sw.js'), /js\/playlist-sync\.js/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v63'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v64'/);
 });
 
 test('sync before local mirror loads never tombstones playlists', async () => {
@@ -434,4 +442,64 @@ test('shared schema + UI wiring present', () => {
   assert.match(app, /Share with people/);
   assert.match(app, /badge-shared/);
   assert.match(app, /Leave shared playlist/);
+});
+
+test('shared: listSharing shows member after invite and on reopen; member cannot invite/list', async () => {
+  const server = fakeServer();
+  const owner = device(server, [sunday], { userId: 'user-1', email: 'owner@example.com' });
+  const member = device(server, [], { userId: 'user-2', email: 'band@example.com' });
+  await owner.sync.syncNow();
+  await owner.sync.invite('local-aaa', 'band@example.com', 'editor');
+  const sharing = await owner.sync.listSharing('local-aaa');
+  assert.equal(sharing.members.length, 1);
+  assert.equal(sharing.members[0].email, 'band@example.com');
+  assert.equal(sharing.invites.length, 0);
+  // Pending invite also listed.
+  await owner.sync.invite('local-aaa', 'pending@example.com', 'viewer');
+  const again = await owner.sync.listSharing('local-aaa');
+  assert.equal(again.members.length, 1);
+  assert.equal(again.invites.length, 1);
+  assert.equal(again.invites[0].email, 'pending@example.com');
+  // Member: playlist arrives, but inviting/listing sharing is owner-only.
+  await member.sync.syncNow();
+  assert.equal(member.local.length, 1);
+  await assert.rejects(
+    member.sync.invite(member.local[0].id, 'other@example.com', 'editor'),
+    /owner/i);
+  await assert.rejects(member.sync.listSharing(member.local[0].id), /owner/i);
+});
+
+test('shared: account switching on one device leaves no duplicate copy', async () => {
+  const server = fakeServer();
+  const storage = memoryStorage();
+  const mk = (userId, email, getLocal, setLocal) => {
+    server.users.set(userId, email);
+    return createPlaylistSync({
+      account: {
+        state: { status: 'signed-in', user: { id: userId } },
+        userId: () => userId,
+        rest: (path, opts) => server.rest(path, { ...opts, uid: userId }),
+      },
+      storage, getLocal, setLocal,
+      isOnline: () => true, now: () => Date.parse('2026-12-27T02:00:00Z'),
+      uuidFn, debounceMs: 1,
+    });
+  };
+  let local = [structuredClone(sunday)];
+  const getLocal = () => local;
+  const setLocal = async (pls) => { local = structuredClone(pls); };
+  const ownerSync = mk('user-1', 'owner@example.com', getLocal, setLocal);
+  server.users.set('user-2', 'band@example.com');
+  await ownerSync.syncNow();
+  await ownerSync.invite('local-aaa', 'band@example.com', 'editor');
+  const memberSync = mk('user-2', 'band@example.com', getLocal, setLocal);
+  await memberSync.syncNow();
+  assert.equal(local.filter((p) => p.name === 'Sunday').length, 1,
+    'member sign-in on owner device must not duplicate the playlist');
+  const ownerSync2 = mk('user-1', 'owner@example.com', getLocal, setLocal);
+  await ownerSync2.syncNow();
+  assert.equal(local.filter((p) => p.name === 'Sunday').length, 1,
+    'owner sign-back must not duplicate either');
+  const sharing = await ownerSync2.listSharing(local[0].id);
+  assert.equal(sharing.members.length, 1);
 });

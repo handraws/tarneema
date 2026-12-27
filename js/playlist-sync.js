@@ -393,7 +393,12 @@ export function createPlaylistSync(deps) {
           continue;
         }
         if (!localPl) {
-          if (remotePl && baseKey === null) {
+          // Deleted-here only if THIS account had it mapped locally.
+          // Sync base is device-wide, so account switching must not
+          // read another account's base as "I deleted/left it".
+          const hadLocally = Object.values(state.map)
+            .some((e) => e?.userId === uid && e.uuid === uuid);
+          if (remotePl && !hadLocally) {
             resultByUuid.set(uuid, remotePl); // new from another device / newly shared
           } else if (remotePl && role === 'owner') {
             deletes.push(uuid); // deleted here: propagate tombstone to everyone
@@ -479,7 +484,10 @@ export function createPlaylistSync(deps) {
             ordered.push(final);
             seen.add(entry.uuid);
           }
-        } else {
+        } else if (!entry?.uuid || !resultByUuid.has(entry.uuid)) {
+          // Other-account copy of a playlist this account also has
+          // (account switching on one device) is a duplicate: drop it
+          // so the owner/member never opens the wrong copy.
           ordered.push(playlist);
         }
       }
@@ -548,7 +556,8 @@ export function createPlaylistSync(deps) {
     /** Sharing info for a local playlist, or null if not synced/shared-aware. */
     shareInfo(localId) {
       const entry = state.map[localId];
-      if (!entry || entry.userId !== userId()) return null;
+      if (!entry) return null;
+      if (entry.userId !== userId() && (!entry.role || entry.role === 'owner')) return null;
       return {
         uuid: entry.uuid,
         role: entry.role || 'owner',
@@ -562,6 +571,10 @@ export function createPlaylistSync(deps) {
     /** Owner invites by email; pending invite if they have no account yet. */
     async invite(localId, email, role = 'editor') {
       if (!signedIn()) throw new Error('Sign in first.');
+      // Wait out any in-flight sync so the mapping is settled.
+      for (let i = 0; i < 50 && running; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
       await syncNow(); // make sure the playlist exists server-side
       const entry = state.map[localId];
       if (!entry) throw new Error('Playlist has not synced yet — check your connection.');
@@ -580,6 +593,22 @@ export function createPlaylistSync(deps) {
     async listSharing(localId) {
       const entry = state.map[localId];
       if (!entry) return { members: [], invites: [] };
+      // Owner-only security-definer RPC is authoritative (direct
+      // table reads depend on RLS helper evaluation); fall back to
+      // direct reads until Andrew re-runs the updated SQL.
+      try {
+        const data = await deps.account.rest('/rest/v1/rpc/list_playlist_sharing', {
+          method: 'POST', body: { p_playlist_id: entry.uuid },
+        });
+        const row = Array.isArray(data) ? data[0] : data;
+        if (row && (Array.isArray(row.members) || Array.isArray(row.invites))) {
+          return { members: row.members || [], invites: row.invites || [] };
+        }
+      } catch (err) {
+        // Owner-only rejection is real; only a missing RPC (SQL not
+        // re-run yet) falls back to direct RLS-scoped reads.
+        if (/owner/i.test(err?.message || '')) throw err;
+      }
       const [members, invites] = await Promise.all([
         deps.account.rest(`/rest/v1/playlist_members?playlist_id=eq.${entry.uuid}&select=*`),
         deps.account.rest(`/rest/v1/playlist_invites?playlist_id=eq.${entry.uuid}&select=*`),
