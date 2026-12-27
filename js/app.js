@@ -2204,9 +2204,9 @@ async function shareWithPeopleDialog(playlist) {
       listEl.replaceChildren(...(rows.length
         ? rows
         : [h('p', { class: 'hint' }, 'Not shared with anyone yet.')]));
-    } catch {
+    } catch (err) {
       listEl.replaceChildren(h('p', { class: 'hint' },
-        'Sharing is unavailable right now — check your connection and try again.'));
+        `Sharing is unavailable right now (${err?.message || 'unknown error'}) — check your connection and try again.`));
     }
   };
 
