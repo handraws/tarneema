@@ -2402,7 +2402,10 @@ function importPlaylistView(params) {
         }
         const song = songById(item.songId);
         const dir = song ? songDirection(song) : 'ltr';
-        return h('div', { class: 'song-card' },
+        const rowAttrs = song
+          ? { class: 'song-card song-card-link', href: `#/song/${encodeURIComponent(song.id)}?t=${item.transpose || 0}` }
+          : { class: 'song-card song-card-missing' };
+        return h(song ? 'a' : 'div', rowAttrs,
           h('span', { class: 'song-card-main', dir, lang: dir === 'rtl' ? 'ar' : 'en' },
             h('span', { class: 'song-card-title', dir: 'auto' },
               song ? song.title || '(untitled)' : '(song no longer in library)')),
