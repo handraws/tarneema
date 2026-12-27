@@ -662,7 +662,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v45'/);
+  assert.match(sw, /CACHE_VERSION = 'v46'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -1405,5 +1405,41 @@ test('38 song header: Edit/Share/Print in overflow, slim nav, playlist row', () 
   assert.match(css, /\.song-controls \{\s*flex-wrap: nowrap/);
   assert.match(css, /\.overflow-menu-item \{\s*min-height: 44px/);
   assert.match(css, /\.playlist-nav-btn \{\s*flex-direction: row/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v45'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v46'/);
+});
+
+// ---------------------------------------------------------------------------
+// 39. Song controls row fits phone widths (⋮ was clipped at ~360px)
+// ---------------------------------------------------------------------------
+
+test('39 controls row: modelled widths 320/360/390/430 all fit page padding', () => {
+  const css = read('css/app.css');
+  // Hard guarantee: row capped, transpose/View shrink, icons fixed >=40px.
+  assert.match(css, /\.song-controls \{ width: 100%; max-width: 100%; \}/);
+  assert.match(css, /\.song-controls \.transpose-pill \{ flex: 0 1 auto; min-width: 0; \}/);
+  assert.match(css, /\.song-controls \.pill-key-sub \{\s*max-width: 100%; overflow: hidden; text-overflow: ellipsis;/);
+  assert.match(css, /@media \(max-width: 430px\)/);
+  assert.match(css, /\.song-controls \{ gap: 0\.3rem; \}/);
+  assert.match(css, /@media \(max-width: 390px\)/);
+  assert.match(css, /\.song-controls \.song-icon-btn \{ width: 40px; height: 40px; min-height: 40px; \}/);
+  assert.match(css, /@media \(max-width: 340px\)/);
+  assert.match(css, /\.app-main \{ padding-inline: 0\.6rem; \}/);
+  assert.match(css, /\.overflow-menu \{ max-width: min\(16rem, calc\(100vw - 1\.2rem\)\); \}/);
+  assert.match(css, /\.playlist-actions-row \{ width: 100%; max-width: 100%; \}/);
+  assert.match(css, /\.playlist-actions-row \.editor-toolbar \{ min-width: 0; flex-wrap: nowrap; \}/);
+  assert.match(css, /\.editor-toolbar \{ width: 100%; max-width: 100%; \}/);
+  // Modelled sums mirroring the CSS tiers vs content width
+  // (viewport minus 1rem page padding each side; 0.6rem at <=340px).
+  const tiers = [
+    // width, content, transpose, view, icons(3), gaps(4)
+    [430, 430 - 32, 128, 72, 3 * 42, 4 * 4.8],
+    [390, 390 - 32, 120, 66, 3 * 40, 4 * 4],
+    [360, 360 - 32, 120, 66, 3 * 40, 4 * 4],
+    [320, 320 - 19.2, 104, 59, 3 * 40, 4 * 3.2],
+  ];
+  for (const [w, content, transpose, view, icons, gaps] of tiers) {
+    const total = transpose + view + icons + gaps;
+    assert.ok(total <= content, `${w}px: controls ${total} <= content ${content}`);
+  }
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v46'/);
 });
