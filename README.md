@@ -10,19 +10,21 @@ render right-to-left, English songs left-to-right, chords sit above the words.
 | --- | --- |
 | `index.html` | App shell |
 | `css/app.css` | All styling (dark/light themes) |
-| `js/app.js` | Routing, library/song/playlist views, admin unlock, saving |
-| `js/editor.js` | Admin editing (songs, sections, chords, playlists) |
+| `js/app.js` | Routing, library/song/playlist views, account UI, saving |
+| `js/editor.js` | Role-gated editing (songs, sections, chords, playlists) |
 | `js/stage.js` | Stage mode overlay (zoom, fit, wake lock) |
 | `js/render.js` | Song rendering — chords above word segments |
 | `js/search.js` | Title-first fuzzy search, Arabic normalisation, lyrics fallback |
 | `js/music.js` | Chord/key parsing and transposition |
-| `js/github.js` | Saving `library.json` via the GitHub Contents API |
-| `js/store.js` | localStorage prefs/token + IndexedDB library/overlay/queue |
+| `js/store.js` | localStorage prefs + IndexedDB library/queues |
+| `js/account.js` | Supabase sign-in, session, role permissions |
+| `js/library-ops.js` | Queued role operations + replay |
+| `js/people.js` | Admin People / Activity screens |
 | `js/ui.js` | DOM helpers and modal dialogs |
 | `sw.js` | Service worker (offline shell + data) |
 | `manifest.webmanifest`, `icons/` | Installable PWA metadata and icons (`icons/icon.svg` is the source; PNGs are generated at deploy time, and kept locally for preview) |
 | `.github/workflows/pages.yml` | GitHub Actions workflow that generates the PNG icons and deploys to Pages |
-| `config.json` | GitHub repo the admin editor saves to (see below) |
+| `config.json` | Supabase project (public URL/key) + library repo coordinates |
 | `data/library.json` | The song library (produced separately, not by this code) |
 
 ## Data format
@@ -96,61 +98,53 @@ No local build step and no server config are needed; routing is hash-based
 (`#/song/…`), so Pages' lack of rewrites doesn't matter. All asset paths are
 relative, so it also works from a project subpath or a custom domain.
 
-## Admin editing (Andrew only)
+## Editing (signed-in roles only)
 
-Viewers see no edit controls. Editing is unlocked per device with a GitHub
-token, and saves commit `data/library.json` straight back to the repo.
+Viewers and signed-out visitors see no edit controls. Editing requires
+signing in (sidebar **Account**) with an account whose role allows it:
+**Contributor** adds new songs (published directly), **Editor** also
+edits existing songs and works the review queue, **Admin** (Andrew
+only) also deletes, resolves duplicates, imports/restores, manages
+roles in **People**, and can revert changes from **Activity**. There
+is no per-device token unlock: the old GitHub-token admin was removed
+once role editing was verified, and the app deletes any token older
+versions stored on the device.
 
-1. Edit `config.json` in the repo and set your owner/repo, then commit:
+With an editing role you can: add/edit/delete songs (delete is
+admin-only); tap a chord then tap a word to move it (or drag it);
+add/edit/delete chords with the **+** above a word; edit lyric words;
+add sections (مقطع 1–4، قرار، جسر، مقدمة، خاتمة or custom, with pasted
+lines), rename/reorder/delete sections, add/delete lines; change the
+original key (this transposes every chord — there is deliberately no
+relabel-only option); tick off / edit review reasons or mark a song
+ready; and (like every viewer, on this device only)
+create/rename/delete playlists, add/remove/reorder their songs and
+notes, and set each song's playing key. Song edits are draft-only:
+nothing is saved until **Done editing** — including a newly added
+song, which joins the library only then.
 
-   ```json
-   {"owner": "YOUR_GITHUB_USERNAME", "repo": "tarneema", "branch": "main", "path": "data/library.json"}
-   ```
+**Done editing saves.** The change is queued as a single operation and
+replayed to the `library-ops` Edge Function, which verifies the
+sign-in, re-checks the role server-side, validates the song, applies
+the operation to the latest `data/library.json` on GitHub with a
+server-side secret, and audit-logs it. The header **Save** button /
+save bar only appears while operations are waiting or a save failed,
+with the reason and Retry/Discard. Edits made offline queue on the
+device and replay automatically when the connection returns; if
+Supabase is paused/unreachable, viewing is unaffected and editing
+simply waits in the queue until it is back (signing in also waits —
+a session whose profile can't be read gets no edit controls).
 
-2. Create a **fine-grained personal access token**:
-   GitHub → Settings → Developer settings → Personal access tokens →
-   Fine-grained tokens → Generate new token.
-   - Repository access: **Only select repositories** → your `tarneema` repo.
-   - Permissions → Repository permissions → **Contents: Read and write**.
-     (Metadata: Read-only is added automatically; nothing else is needed.)
-   - Set an expiry you're comfortable with; you'll need to paste a new token
-     when it expires.
-3. Open the app, tap **🔒 Admin**, paste the token. It is stored **only in
-   that device's localStorage** and sent only to `api.github.com`.
-   Tap **🔓 Lock** to remove it from the device.
+### Sync across devices
 
-With admin unlocked you can: add/edit/delete songs; tap a chord then tap a
-word to move it (or drag it); add/edit/delete chords with the **+** above a
-word; edit lyric words; add sections (مقطع 1–4، قرار، جسر، مقدمة، خاتمة or
-custom, with pasted lines), rename/reorder/delete sections, add/delete lines;
-change the original key (this transposes every chord — there is deliberately
-no relabel-only option); tick off / edit review reasons or mark a song ready;
-and (like every viewer, on this device only) create/rename/delete
-playlists, add/remove/reorder their songs and notes, and set each song's
-playing key. Song edits are draft-only: nothing is saved until **Done
-editing** — including a newly added song, which joins the library only
-then.
-
-**Save** commits the whole `library.json` via the GitHub Contents API
-(fetch current SHA → PUT base64 content; on a conflict it refetches the SHA
-and retries once). You usually don't need to press it: a few seconds after
-you stop editing, changes auto-commit (the header shows the status), and
-edits made offline queue on the device and commit automatically when the
-connection returns.
-
-### Sync across your devices
-
-Song changes you make as admin live in the one `data/library.json` in the
-repo — lyrics, chords, original key, review status/reasons, added or
-deleted songs — so they appear on every device: each device fetches the
+Song changes live in the one `data/library.json` in the repo —
+lyrics, chords, original key, review status/reasons, added or deleted
+songs — so they appear on every device: each device fetches the
 latest `library.json` when online (the service worker refreshes it in
 the background and swaps it in when it changes, unless that device has
-unsaved edits open), and caches it for offline use. Unlock admin with
-the token on each device you want to edit from; devices without the
-token are read-only viewers but still receive every song update.
-
-One caveat: if you edit songs on two devices at the same time, the later
-save wins for the whole file (avoid simultaneous editing sessions).
+unsaved edits open), and caches it for offline use. Sign in on each
+device you want to edit from; signed-out devices are read-only
+viewers but still receive every song update.
 
 ### Playlists (this device only)
 
@@ -165,17 +159,6 @@ site data deletes that device's playlists. View preferences (theme,
 text/chord sizes, chord colour, stage zoom, wake lock) are likewise
 per-device, which is intentional.
 
-### Local preview mode
-
-While `config.json` still has empty `owner`/`repo`, admin unlock enters
-**local preview**: edits autosave to an on-device overlay (IndexedDB — the library is
-several MB, beyond localStorage quotas)
-only, clearly labelled in the header, library and editor. Nothing is
-published. Use **Admin → Discard local edits** to drop the overlay and see
-the published library again. Once you fill in `config.json`, the overlay is
-ignored (it is not merged into GitHub — re-apply any edits you want to keep,
-or copy them over manually).
-
 ## Offline behaviour
 
 - The service worker precaches the app shell and `data/library.json`, so the
@@ -186,16 +169,16 @@ or copy them over manually).
   and the cached copy offline. A changed `library.json` fetched in the
   background is swapped into open pages live (unless editing).
 - A second copy of the library is kept in IndexedDB as a fallback if the
-  service-worker cache is evicted; the local-preview overlay and offline
-  save queue also live in IndexedDB (the library is several MB, beyond
-  localStorage quotas). Preferences (theme, sizes, chord colour, stage
-  zoom, wake lock) and the admin token live in localStorage.
+  service-worker cache is evicted; the offline operation queue and
+  unsaved-edits snapshot also live in IndexedDB (the library is several
+  MB, beyond localStorage quotas). Preferences (theme, sizes, chord
+  colour, stage zoom, wake lock) live in localStorage.
 - A discreet **Offline** indicator appears in the header when disconnected.
-- Admin song edits made offline queue on the device (IndexedDB) and
-  commit automatically when the connection returns, as long as admin is
-  still unlocked on that device, then sync to your other devices like
-  any save. Unsaved edits also survive a reload as a draft. Playlist
-  changes never queue or sync — they are already saved on the device.
+- Song edits made offline queue on the device (IndexedDB) and replay
+  automatically when the connection returns, as long as the signed-in
+  account's role allows them, then sync to other devices like any
+  save. Unsaved edits also survive a reload. Playlist changes never
+  queue or sync — they are already saved on the device.
 - After changing shell files (`index.html`, `css/`, `js/`), bump
   `CACHE_VERSION` in `sw.js` so devices drop the old cache promptly.
   (Data-only changes don't need this.)
@@ -239,5 +222,6 @@ validates the song, applies the op to the latest `data/library.json`
 on GitHub with a server-side `GITHUB_TOKEN` secret, retries commit
 conflicts, rate-limits (contributor 20 adds/day, editor 100
 edits/day), and audit-logs before/after. Offline ops queue on-device
-and replay in order. The legacy per-device GitHub token unlock
-(**🔒 Legacy admin**) remains as a transition fallback.
+and replay in order. This is the only save path: the former
+per-device GitHub token unlock was removed after role editing was
+verified working, and the app wipes any token it had stored.

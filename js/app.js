@@ -18,13 +18,7 @@ import { ALL_KEYS, normalizeKey, transposeKey, normalizeTranspose, parseTranspos
 import {
   loadPrefs,
   savePrefs,
-  getPat,
-  setPat,
-  isLocalAdmin,
-  setLocalAdmin,
-  loadOverlay,
-  saveOverlay,
-  clearOverlay,
+  clearLegacyAdminStorage,
   loadQueue,
   saveQueue,
   clearQueue,
@@ -43,7 +37,6 @@ import {
   saveOpsQueue,
   clearOpsQueue,
 } from './store.js';
-import { configReady, validatePat, saveLibraryToGitHub } from './github.js';
 import {
   renderSongEditor,
   addSongDialog,
@@ -100,7 +93,7 @@ import { peopleView, activityView } from './people.js';
 let config = { owner: '', repo: '', branch: 'main', path: 'data/library.json' };
 let library = { version: 1, updatedAt: null, songs: [], playlists: [] };
 let prefs = loadPrefs();
-let dirty = false; // unsaved admin edits (GitHub mode)
+let dirty = false; // queued role-based edits not yet saved
 let saving = false;
 let saveAgain = false; // save requested while a save was already in flight
 let saveStatus = ''; // inline status text in the header — no toasts, ever
@@ -108,7 +101,6 @@ let saveError = ''; // last save failure reason; shown in a bar under the
                     // header (header status text is hidden on phones,
                     // which once left a silent stuck Save button)
 let loadError = '';
-let overlayApplied = false;
 let editingSongId = null;
 let closeStage = null;
 let stageReopen = false;
@@ -148,19 +140,18 @@ function clearListScroll() {
   listScrollPositions.clear();
 }
 
-const localPreview = () => !configReady(config);
-// Legacy token unlock (transition fallback): full admin on this device.
-const legacyAdmin = () => (localPreview() ? isLocalAdmin() : !!getPat());
 const accountRole = () => account?.role || null;
-// Role-based permissions; legacy unlock counts as admin everywhere.
-const canAddSongs = () => legacyAdmin() || roleCan(accountRole(), 'addSong');
-const canEditSongs = () => legacyAdmin() || roleCan(accountRole(), 'editSong');
-const canReview = () => legacyAdmin() || roleCan(accountRole(), 'reviewQueue');
-const canAdminTools = () => legacyAdmin() || roleCan(accountRole(), 'duplicates');
+// Role-based permissions are the only editing gate: signed-out users and
+// viewers are never offered edit controls, and the Edge Function
+// re-checks the role server-side for every queued operation.
+const canAddSongs = () => roleCan(accountRole(), 'addSong');
+const canEditSongs = () => roleCan(accountRole(), 'editSong');
+const canReview = () => roleCan(accountRole(), 'reviewQueue');
+const canAdminTools = () => roleCan(accountRole(), 'duplicates');
 const isRoleAdmin = () => roleCan(accountRole(), 'manageRoles');
 // Back-compat name: full-admin surfaces (duplicates/import/restore).
 const isAdmin = () => canAdminTools();
-const canSave = () => legacyAdmin() || pendingOps.length > 0;
+const canSave = () => pendingOps.length > 0;
 // Vocalist mode: Show Chords off hides chords AND every key surface.
 const showChords = () => prefs.showChords !== false;
 // IDs may be numbers or strings depending on the export; compare loosely.
@@ -370,50 +361,34 @@ function applyViewPrefs(node) {
 // ---------------------------------------------------------------------------
 
 function queueLibraryOp(op, payload) {
-  if (localPreview()) return;
   pendingOps = [...pendingOps, makeOp(op, payload)];
   saveOpsQueue(pendingOps);
 }
 
 function markDirty(opEntry = null) {
   syncPlaylistMirrors();
-  if (opEntry && !localPreview()) queueLibraryOp(opEntry.op, opEntry.payload);
-  if (localPreview()) {
-    // Local preview autosaves to the on-device overlay.
-    saveOverlay(library).then((ok) => {
-      if (!ok) {
-        saveStatus = 'Warning: could not save local preview edits on this device';
-        renderHeader();
-      }
-    });
-    overlayApplied = true;
-    dirty = false;
-    saveStatus = 'Saved on this device (local preview)';
+  if (opEntry) queueLibraryOp(opEntry.op, opEntry.payload);
+  dirty = true;
+  if (!navigator.onLine) {
+    // Offline edits queue and replay automatically on reconnect.
+    saveStatus = 'Offline — edits queued, will sync when the connection returns';
+    saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
   } else {
-    dirty = true;
-    if (!navigator.onLine) {
-      // Offline edits queue and commit automatically on reconnect.
-      saveStatus = 'Offline — edits queued, will sync to your other devices when online';
-      saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-    } else {
-      saveStatus = pendingOps.length
-        ? 'Unsaved changes — saving shortly…'
-        : 'Unsaved changes — saving shortly…';
-      // Draft snapshot so edits survive a reload before the auto-save fires.
-      saveQueue({ library, syncPending: false, queuedAt: new Date().toISOString() });
-      scheduleAutoSave();
-    }
+    saveStatus = 'Unsaved changes — saving shortly…';
+    // Draft snapshot so edits survive a reload before the auto-save fires.
+    saveQueue({ library, syncPending: false, queuedAt: new Date().toISOString() });
+    scheduleAutoSave();
   }
   renderHeader();
 }
 
 /**
- * Debounced auto-commit (GitHub mode, admin unlocked): a burst of edits
- * becomes one commit a few seconds after editing pauses, so changes made
- * on one device show up on the others. The Save button still saves now.
+ * Debounced auto-save: a burst of edits replays through the Edge
+ * Function a few seconds after editing pauses. The Save button still
+ * saves now.
  */
 function scheduleAutoSave() {
-  if (localPreview() || !canSave()) return;
+  if (!canSave()) return;
   clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(() => {
     if (dirty && navigator.onLine && canSave()) saveChanges();
@@ -439,11 +414,10 @@ async function confirmDiscardDraft() {
 
 /**
  * Done editing auto-save: run the same save/sync path as the header
- * Save button immediately. Online admin commits to GitHub; offline
- * queues for reconnect (saveChanges/markDirty handle both); a failed
- * save keeps `dirty` set so the header Save stays for retry. Local
- * preview already saved via markDirty's overlay, so dirty is false
- * and this is a no-op there.
+ * Save button immediately. Online it replays the queued operation
+ * through the Edge Function; offline it queues for reconnect
+ * (saveChanges/markDirty handle both); a failed save keeps `dirty`
+ * set so the header Save stays for retry.
  */
 function saveAfterDoneEditing() {
   if (dirty) void saveChanges();
@@ -455,9 +429,6 @@ const ctx = {
   },
   get dirty() {
     return dirty;
-  },
-  get localPreview() {
-    return localPreview();
   },
   markDirty,
   queueLibraryOp,
@@ -571,7 +542,7 @@ const ctx = {
     // playlist playing key instead of keeping a pre-edit transpose.
     songView.key = '';
     render();
-    // Done editing IS the save: commit to GitHub / queue offline right
+    // Done editing IS the save: replay the op / queue offline right
     // now instead of leaving a Save tap (or the autosave debounce)
     // behind. No-change Done (changed === false) saves nothing.
     if (changed) saveAfterDoneEditing();
@@ -590,10 +561,13 @@ async function fetchJSON(url) {
 }
 
 async function loadAll() {
+  // Retired token unlock: wipe any stored GitHub token / local-admin
+  // flag / local-preview overlay from older versions on this device.
+  void clearLegacyAdminStorage();
   try {
     config = { ...config, ...(await fetchJSON('config.json')) };
   } catch {
-    /* keep placeholder config -> local preview mode */
+    /* keep placeholder config; accounts stay disabled, viewing works */
   }
 
   // Accounts are optional and must never block the library: start the
@@ -631,15 +605,10 @@ async function loadAll() {
   // My playlists live outside the shared library: library updates, admin
   // saves and the offline queue never touch them.
   localPlaylists = await loadLocalPlaylists();
-  const overlay = localPreview() ? await loadOverlay() : null;
-  const queue = !localPreview() ? await loadQueue() : null;
-  pendingOps = normalizeOpsQueue(!localPreview() ? await loadOpsQueue() : []);
+  const queue = await loadQueue();
+  pendingOps = normalizeOpsQueue(await loadOpsQueue());
 
-  if (overlay) {
-    library = normalizeLibrary(overlay);
-    overlayApplied = true;
-    saveStatus = 'Local preview edits loaded';
-  } else if (queue && queue.library) {
+  if (queue && queue.library) {
     library = normalizeLibrary(queue.library);
     dirty = true;
     saveStatus = queue.syncPending
@@ -654,9 +623,16 @@ async function loadAll() {
       'if you are offline, open the app once while online so it can cache the library.';
   }
   if (pendingOps.length) dirty = true;
+  if (dirty && !pendingOps.length) {
+    // A pre-role-editing snapshot with no queued operations cannot be
+    // published (there is no whole-library save path any more). Keep it
+    // visible with Discard as the way out rather than silently dropping
+    // or silently keeping it forever.
+    saveError = saveStatus =
+      'Unsaved changes from an older version cannot be published — Discard to reload the published library.';
+  }
   render();
-  if (navigator.onLine && canSave() && (pendingOps.length || (queue && queue.syncPending))) syncQueued();
-  else if (queue && dirty && navigator.onLine && canSave()) scheduleAutoSave();
+  if (navigator.onLine && canSave()) syncQueued();
 }
 
 async function reloadLibraryFromSource() {
@@ -664,7 +640,6 @@ async function reloadLibraryFromSource() {
     const fetched = normalizeLibrary(await fetchJSON('data/library.json'));
     library = fetched;
     idbSetLibrary(fetched);
-    overlayApplied = false;
     dirty = false;
     loadError = '';
   } catch {
@@ -674,7 +649,7 @@ async function reloadLibraryFromSource() {
 }
 
 // ---------------------------------------------------------------------------
-// Saving (GitHub Contents API / offline queue / local overlay)
+// Saving (role operations via the Edge Function / offline queue)
 // ---------------------------------------------------------------------------
 
 async function saveChanges() {
@@ -686,17 +661,9 @@ async function saveChanges() {
   }
   clearTimeout(autoSaveTimer);
   syncPlaylistMirrors();
-  if (localPreview()) {
-    await saveOverlay(library);
-    overlayApplied = true;
-    dirty = false;
-    saveStatus = 'Saved on this device (local preview)';
-    render();
-    return;
-  }
   if (!canSave()) {
     if (dirty) {
-      saveError = saveStatus = 'Sign in with an editor/admin account (or unlock legacy admin) to save.';
+      saveError = saveStatus = 'Sign in with an account that has editing access to save.';
       renderHeader();
     }
     return;
@@ -711,13 +678,12 @@ async function saveChanges() {
     return;
   }
   saving = true;
-  saveStatus = pendingOps.length && accountRole() ? 'Saving…' : 'Saving to GitHub…';
+  saveStatus = 'Saving…';
   renderHeader();
   try {
-    // Role path first: replay queued operations through the Edge
-    // Function, which re-checks the role server-side per op. Ops the
-    // signed-in role cannot perform stay queued (legacy token below
-    // can still save them as a whole-library commit).
+    // Replay queued operations through the Edge Function, which
+    // re-checks the role server-side per op. Ops the signed-in role
+    // cannot perform stay queued on this device.
     if (pendingOps.length && account?.enabled && accountRole()) {
       const replayable = [];
       const held = [];
@@ -760,19 +726,10 @@ async function saveChanges() {
       idbSetLibrary(library);
       saveError = '';
       saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
-    } else if (legacyAdmin()) {
-      // Legacy fallback: whole-library commit with the device token.
-      await saveLibraryToGitHub(config, getPat(), library);
-      pendingOps = [];
-      await clearOpsQueue();
-      await clearQueue();
-      dirty = saveAgain;
-      idbSetLibrary(library);
-      saveError = '';
-      saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
     } else {
-      // Queued ops exist but this role cannot perform them and no
-      // legacy token: keep everything on-device, say so plainly.
+      // Queued ops exist but this account's role cannot perform them
+      // (or nobody is signed in): keep everything on-device, say so
+      // plainly. Signing in with a sufficient role replays them.
       dirty = true;
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
       saveError = saveStatus = 'Your account role does not allow that change — it is kept on this device.';
@@ -799,150 +756,13 @@ async function saveChanges() {
 }
 
 async function syncQueued() {
-  if (saving || localPreview() || !canSave()) return;
+  if (saving || !canSave()) return;
   const queue = await loadQueue();
   if (!pendingOps.length && !(queue && queue.syncPending)) return;
   // The in-memory library is at least as new as the queued snapshot (it was
   // loaded from it, or edited since), so save it rather than rewinding.
   dirty = true;
   await saveChanges();
-}
-
-// ---------------------------------------------------------------------------
-// Admin unlock / lock
-// ---------------------------------------------------------------------------
-
-async function adminDialog() {
-  if (legacyAdmin()) {
-    if (editingSongId && hasUnsavedEditorChanges()) {
-      // Locking would discard the unsaved draft (nothing saves before
-      // Done editing), so confirm that first.
-      if (!(await confirmDiscardDraft())) return;
-      discardEditorDraft();
-    } else if (dirty) {
-      const ok = await confirmDialog({
-        title: 'Lock admin?',
-        message: 'You have unsaved changes. They stay saved as a draft on this device, but editing will lock.',
-        confirmLabel: 'Lock anyway',
-      });
-      if (!ok) return;
-    }
-    clearTimeout(autoSaveTimer);
-    setPat('');
-    setLocalAdmin(false);
-    editingSongId = null;
-    discardEditorDraft();
-    resetEditorHistory();
-    saveStatus = '';
-    render();
-    return;
-  }
-
-  if (localPreview()) {
-    const body = h(
-      'div',
-      {},
-      h(
-        'p',
-        { class: 'modal-message' },
-        'config.json has no GitHub owner/repo yet, so this is local preview mode: ' +
-          'edits are saved only on this device and are not published.',
-      ),
-      overlayApplied
-        ? h('p', { class: 'hint' }, 'This device currently has local preview edits applied over the published library.')
-        : null,
-    );
-    const actions = [
-      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
-    ];
-    if (overlayApplied) {
-      actions.push({
-        label: 'Discard local edits',
-        kind: 'danger',
-        onClick: async (close) => {
-          await clearOverlay();
-          close('discarded');
-          await reloadLibraryFromSource();
-        },
-      });
-    }
-    actions.push({
-      label: 'Unlock local preview',
-      kind: 'primary',
-      onClick: (close) => {
-        setLocalAdmin(true);
-        close('unlocked');
-        render();
-      },
-    });
-    await openModal({ title: 'Admin — local preview', body, actions });
-    return;
-  }
-
-  const patInput = h('input', {
-    class: 'field-input',
-    type: 'password',
-    autocomplete: 'off',
-    placeholder: 'github_pat_…',
-    dir: 'ltr',
-  });
-  const errorEl = h('p', { class: 'form-error', role: 'alert' });
-  const body = h(
-    'div',
-    {},
-    h(
-      'p',
-      { class: 'modal-message' },
-      'Legacy fallback during the accounts transition: signing in as ' +
-        'Admin/Editor is the normal way to edit now. Or paste a GitHub ' +
-        `fine-grained token for ${config.owner}/${config.repo} with ` +
-        'Contents: Read and write. It is stored only in this device’s ' +
-        'localStorage and sent only to api.github.com.',
-    ),
-    field('GitHub token', patInput),
-    errorEl,
-  );
-  await openModal({
-    title: 'Legacy admin unlock',
-    body,
-    actions: [
-      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
-      {
-        label: 'Unlock',
-        kind: 'primary',
-        onClick: async (close) => {
-          const pat = patInput.value.trim();
-          if (!pat) {
-            errorEl.textContent = 'Paste a token first.';
-            return false;
-          }
-          errorEl.textContent = 'Checking token…';
-          try {
-            await validatePat(config, pat);
-          } catch (err) {
-            if (err instanceof TypeError) {
-              // Offline: accept now, GitHub will verify on first save.
-              setPat(pat);
-              saveStatus = 'Legacy admin unlocked (token not verified — offline)';
-              close('unlocked');
-              render();
-              return;
-            }
-            errorEl.textContent = `Token check failed: ${err.message}`;
-            return false;
-          }
-          setPat(pat);
-          saveStatus = 'Legacy admin unlocked';
-          close('unlocked');
-          render();
-          if (navigator.onLine) {
-            syncQueued();
-            if (dirty) scheduleAutoSave();
-          }
-        },
-      },
-    ],
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1087,7 +907,7 @@ function renderSaveBar() {
     const header = document.getElementById('app-header');
     header?.after(bar);
   }
-  const waiting = dirty && !localPreview() && !editingSongId &&
+  const waiting = dirty && !editingSongId &&
     (pendingOps.length > 0 || saveError);
   if (!waiting) {
     bar.replaceChildren();
@@ -1198,9 +1018,8 @@ function renderHeader() {
             'Offline',
           )
         : null,
-      legacyAdmin() && localPreview() ? h('span', { class: 'badge badge-local' }, 'Local preview') : null,
       saveStatus ? h('span', { class: 'save-status', 'aria-live': 'polite' }, saveStatus) : null,
-      canSave() && dirty && !localPreview() && !editingSongId
+      canSave() && dirty && !editingSongId
         ? h(
             'button',
             { type: 'button', class: 'btn btn-small btn-primary', disabled: saving, onclick: () => { resetEditorSelection(); render(); saveChanges(); } },
@@ -1367,19 +1186,6 @@ function renderHeader() {
                 )
               : null,
             accountSection(),
-            h('span', { class: 'sidebar-spacer' }),
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn sidebar-admin',
-                onclick: () => {
-                  closeSidebar();
-                  adminDialog();
-                },
-              },
-              legacyAdmin() ? '🔓 Lock legacy admin' : '🔒 Legacy admin',
-            ),
           )
         : null,
     ].filter(Boolean),
@@ -1405,15 +1211,6 @@ function libraryView() {
   }
   const wrap = h('div', { class: 'view library-view' });
   if (loadError) wrap.append(h('p', { class: 'banner banner-warn' }, loadError));
-  if (overlayApplied && localPreview()) {
-    wrap.append(
-      h(
-        'p',
-        { class: 'banner banner-local' },
-        'Showing local preview edits saved on this device only — not the published library.',
-      ),
-    );
-  }
 
   const searchInput = h('input', {
     class: 'search-input',
@@ -2774,7 +2571,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     });
   navigator.serviceWorker.addEventListener('message', async (event) => {
     if (!event.data || event.data.type !== 'library-updated') return;
-    if (dirty || editingSongId || localPreview()) return;
+    if (dirty || editingSongId) return;
     const active = document.activeElement;
     if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
     try {

@@ -168,7 +168,16 @@ test('app gates UI by role and routes People/Activity', () => {
   assert.match(app, /canReview\(\)/);
   assert.match(app, /#\/people/);
   assert.match(app, /#\/activity/);
-  assert.match(app, /Legacy admin/);
+  // Legacy token unlock is gone: no button, dialog, PAT storage or
+  // whole-library GitHub save path in the client.
+  assert.doesNotMatch(app, /Legacy admin|adminDialog|getPat|saveLibraryToGitHub/);
+  assert.doesNotMatch(read('js/store.js'), /export function (getPat|setPat|isLocalAdmin|setLocalAdmin)/);
+  assert.equal(fs.existsSync(path.join(root, 'js/github.js')), false);
+  assert.doesNotMatch(read('sw.js'), /js\/github\.js/);
+  // Stored token/flag/overlay from older versions are wiped on load.
+  assert.match(app, /clearLegacyAdminStorage\(\)/);
+  assert.match(read('js/store.js'), /tarneema\.' \+ 'pat'|PREFIX \+ 'pat'/);
+  assert.match(read('js/store.js'), /localStorage\.removeItem\(key\)/);
   assert.match(app, /op: 'add-song'/);
   assert.match(app, /op: 'edit-song'/);
   assert.match(app, /op: 'delete-song'/);
@@ -178,7 +187,7 @@ test('app gates UI by role and routes People/Activity', () => {
   assert.match(read('js/people.js'), /audit-revert/);
   assert.match(read('sw.js'), /js\/library-ops\.js/);
   assert.match(read('sw.js'), /js\/people\.js/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v50'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v51'/);
 });
 
 test('grants: service_role explicit in schema + fix-grants (403 root cause)', () => {

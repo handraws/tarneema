@@ -1,5 +1,5 @@
-// Persistence: preferences and the admin token in localStorage; the library
-// snapshot, local-preview overlay and offline save queue in IndexedDB
+// Persistence: preferences in localStorage; the library snapshot and
+// offline save queue in IndexedDB
 // (the library is several MB, beyond localStorage quotas).
 // Everything degrades quietly if storage is unavailable (private mode etc.).
 
@@ -8,12 +8,17 @@ import { normalizeTranspose } from './music.js';
 const PREFIX = 'tarneema.';
 const KEYS = {
   prefs: PREFIX + 'prefs',
-  pat: PREFIX + 'pat',
-  localAdmin: PREFIX + 'localAdmin',
-  overlay: PREFIX + 'overlayLibrary',
   queue: PREFIX + 'queuedLibrary',
   localPlaylists: PREFIX + 'localPlaylists',
 };
+// Storage keys from the retired per-device GitHub-token admin unlock.
+// They are only named here so clearLegacyAdminStorage() can delete any
+// token/overlay an older version left on this device.
+const LEGACY_ADMIN_KEYS = [
+  PREFIX + 'pat',
+  PREFIX + 'localAdmin',
+  PREFIX + 'overlayLibrary',
+];
 
 function readJSON(key, fallback) {
   try {
@@ -82,59 +87,24 @@ export function savePrefs(prefs) {
   writeJSON(KEYS.prefs, normalizePrefs(prefs));
 }
 
-// ---- Admin token / local-preview unlock ------------------------------------
-// The GitHub PAT lives only in this device's localStorage. It is never sent
-// anywhere except api.github.com (see github.js).
-
-export function getPat() {
-  try {
-    return localStorage.getItem(KEYS.pat) || '';
-  } catch {
-    return '';
+// ---- Retired legacy-admin cleanup -------------------------------------------
+// Role-based sign-in is the only editing path now. On load, delete the
+// GitHub token, local-admin flag and local-preview overlay older versions
+// may have stored, so no credential lingers on the device unused.
+export async function clearLegacyAdminStorage() {
+  for (const key of LEGACY_ADMIN_KEYS) {
+    try { localStorage.removeItem(key); } catch { /* storage unavailable */ }
   }
-}
-export function setPat(pat) {
-  try {
-    if (pat) localStorage.setItem(KEYS.pat, pat);
-    else localStorage.removeItem(KEYS.pat);
-  } catch { /* storage unavailable */ }
-}
-export function isLocalAdmin() {
-  try {
-    return localStorage.getItem(KEYS.localAdmin) === '1';
-  } catch {
-    return false;
-  }
-}
-export function setLocalAdmin(on) {
-  try {
-    if (on) localStorage.setItem(KEYS.localAdmin, '1');
-    else localStorage.removeItem(KEYS.localAdmin);
-  } catch { /* storage unavailable */ }
-}
-
-// ---- Local-preview overlay & offline queue ----------------------------------
-// Overlay: edits made while config.json has no owner/repo. Applied over the
-// fetched library on load, on this device only.
-// Queue: a full library snapshot waiting to be committed to GitHub when the
-// connection returns (also used as the unsaved-edits draft).
-//
-// These hold the whole library, which is several MB — too big for
-// localStorage quotas — so they live in IndexedDB, with a localStorage
-// fallback only if IndexedDB is unavailable. (Prefs and the PAT above are
-// small and stay in localStorage.)
-
-export async function loadOverlay() {
-  return (await idbGet('overlayLibrary')) ?? readJSON(KEYS.overlay, null);
-}
-export async function saveOverlay(library) {
-  if (await idbSet('overlayLibrary', library)) return true;
-  return writeJSON(KEYS.overlay, library);
-}
-export async function clearOverlay() {
   await idbSet('overlayLibrary', null);
-  writeJSON(KEYS.overlay, null);
 }
+
+// ---- Offline save queue -----------------------------------------------------
+// A full library snapshot waiting alongside queued role operations (also
+// used as the unsaved-edits draft so optimistic edits survive a reload).
+// It holds the whole library, which is several MB — too big for
+// localStorage quotas — so it lives in IndexedDB, with a localStorage
+// fallback only if IndexedDB is unavailable.
+
 export async function loadQueue() {
   return (await idbGet('queuedLibrary')) ?? readJSON(KEYS.queue, null);
 }

@@ -1,7 +1,7 @@
 // Editing UI. Song editing is admin-only; playlists are "My playlists"
 // on this device only for everyone (incl. admin) — never shared/synced.
 //
-// ctx supplied by app.js: { library, dirty, localPreview, markDirty(),
+// ctx supplied by app.js: { library, dirty, markDirty(),
 //   rerender(), navigate(hash), openSong(id, {edit}), setEditing(on), save() }
 //
 // Song editing is DRAFT-ONLY: entering the editor deep-copies the song and
@@ -572,7 +572,7 @@ export function renderSongEditor(librarySong, ctx) {
     h(
       'div',
       { class: 'editor-toolbar' },
-      h('span', { class: 'badge badge-editing' }, ctx.localPreview ? 'Editing · local preview' : 'Editing'),
+      h('span', { class: 'badge badge-editing' }, 'Editing'),
       h('span', { class: 'editor-toolbar-spacer' }),
       h(
         'button',
@@ -592,18 +592,9 @@ export function renderSongEditor(librarySong, ctx) {
     wrap.append(
       h(
         'p',
-        { class: 'local-preview-note editor-pending-delete', role: 'alert' },
+        { class: 'editor-note editor-pending-delete', role: 'alert' },
         'This song will be deleted when you tap Done editing. ' +
           'Tap ↩ Undo (or leave without Done editing) to keep it.',
-      ),
-    );
-  }
-  if (ctx.localPreview) {
-    wrap.append(
-      h(
-        'p',
-        { class: 'local-preview-note' },
-        'Local preview: config.json has no owner/repo yet, so Done editing saves only on this device.',
       ),
     );
   }
@@ -1268,7 +1259,7 @@ export function renderSongEditor(librarySong, ctx) {
   );
   wrap.append(presetRow);
 
-  // --- Delete song (admin/legacy only; a new-song draft can always be
+  // --- Delete song (admin only; a new-song draft can always be
   // discarded by its contributor/editor creator) ---------------------------
   if (ctx.canDeleteSongs || session.isNew) wrap.append(
     h(

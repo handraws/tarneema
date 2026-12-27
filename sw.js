@@ -13,13 +13,13 @@
 //   finds library.json changed, open pages are told via a
 //   'library-updated' message so they can swap it in live.
 // - Navigations: network-first (no-store), cached shell offline.
-// - Cross-origin (GitHub API) requests are never intercepted.
+// - Cross-origin (Supabase) requests are never intercepted.
 // - A waiting worker can be told to take over immediately with a
 //   { type: 'SKIP_WAITING' } message (app.js sends it on load and when
 //   an update finishes installing); install also skipWaiting()s, and
 //   activate claims clients, so updates apply without a manual reload.
 
-const CACHE_VERSION = 'v50';
+const CACHE_VERSION = 'v51';
 const CACHE = `tarneema-${CACHE_VERSION}`;
 
 const SHELL = [
@@ -35,7 +35,6 @@ const SHELL = [
   'js/search.js',
   'js/music.js',
   'js/store.js',
-  'js/github.js',
   'js/duplicates.js',
   'js/share.js',
   'js/admin-tools.js',
@@ -147,7 +146,7 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return; // e.g. api.github.com
+  if (url.origin !== self.location.origin) return; // e.g. Supabase
 
   if (request.mode === 'navigate') {
     event.respondWith(
