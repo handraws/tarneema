@@ -2390,10 +2390,10 @@ function importPlaylistView(params) {
     h('p', { class: 'result-count' },
       `${preview.songCount} song${preview.songCount === 1 ? '' : 's'}` +
       (preview.noteCount ? ` · ${preview.noteCount} note${preview.noteCount === 1 ? '' : 's'}` : '')),
-    preview.missing.length
-      ? h('p', { class: 'banner banner-warn' },
-          `${preview.missing.length} song${preview.missing.length === 1 ? ' is' : 's are'} no longer in the library and will be skipped.`)
-      : null,
+    ...(preview.missing.length
+      ? [h('p', { class: 'banner banner-warn' },
+          `${preview.missing.length} song${preview.missing.length === 1 ? ' is' : 's are'} no longer in the library and will be skipped.`)]
+      : []),
     h('div', { class: 'song-list import-preview-list' },
       ...decoded.items.map((item) => {
         if (item.type === 'note') {

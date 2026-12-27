@@ -187,7 +187,7 @@ test('app gates UI by role and routes People/Activity', () => {
   assert.match(read('js/people.js'), /audit-revert/);
   assert.match(read('sw.js'), /js\/library-ops\.js/);
   assert.match(read('sw.js'), /js\/people\.js/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v55'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v56'/);
 });
 
 test('grants: service_role explicit in schema + fix-grants (403 root cause)', () => {
