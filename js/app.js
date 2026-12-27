@@ -695,8 +695,14 @@ async function saveChanges() {
   clearTimeout(autoSaveTimer);
   syncPlaylistMirrors();
   if (!canSave()) {
+    // No queued operations: nothing to publish. A dirty flag here is a
+    // leftover from a save that just completed (saveAgain race), not a
+    // permissions problem — clear it instead of nagging.
     if (dirty) {
-      saveError = saveStatus = 'Sign in with an account that has editing access to save.';
+      dirty = false;
+      saveError = '';
+      if (!saveStatus.startsWith('Saved')) saveStatus = '';
+      void clearQueue();
       renderHeader();
     }
     return;
