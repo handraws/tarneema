@@ -668,15 +668,17 @@ async function refreshLibraryIfChanged() {
   const active = document.activeElement;
   if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
   const now = Date.now();
-  if (now - lastLibraryRefresh < 20000) return;
+  if (now - lastLibraryRefresh < 8000) return;
   lastLibraryRefresh = now;
   try {
     const fresh = normalizeLibrary(await fetchJSON('data/library.json'));
     if (JSON.stringify(fresh) === JSON.stringify(library)) return;
     library = fresh;
     idbSetLibrary(fresh);
+    const y = window.scrollY;
     render();
-  } catch { /* offline/stale is fine; next return retries */ }
+    window.scrollTo(0, y);
+  } catch { /* offline/stale is fine; next poll retries */ }
 }
 
 async function reloadLibraryFromSource() {
@@ -2753,6 +2755,17 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
         }
       });
       window.addEventListener('focus', () => { checkForUpdate(); refreshLibraryIfChanged(); });
+      // Instant updates while the app stays open: poll playlists +
+      // library every 10s when visible/online (guards inside skip
+      // editing/modal/typing), app-version check every 60s.
+      let pollTicks = 0;
+      setInterval(() => {
+        if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+        pollTicks += 1;
+        playlistSync?.poke();
+        refreshLibraryIfChanged();
+        if (pollTicks % 6 === 0) checkForUpdate();
+      }, 10000);
     })
     .catch(() => {
       /* offline support is progressive enhancement */
