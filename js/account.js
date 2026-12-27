@@ -384,7 +384,7 @@ export function createAccountClient(config, deps = {}) {
       }
     },
 
-    /** Email a 6-digit sign-in code (for installed PWAs, where a magic
+    /** Email a sign-in code (for installed PWAs, where a magic
      * link would sign into the browser instead of the app). */
     async sendEmailCode(email) {
       if (!enabled) return { ok: false, message: 'Accounts are not set up yet.' };
@@ -411,7 +411,7 @@ export function createAccountClient(config, deps = {}) {
       if (!enabled) return { ok: false, message: 'Accounts are not set up yet.' };
       const clean = String(email || '').trim();
       const token = String(code || '').replace(/\D/g, '');
-      if (token.length !== 6) return { ok: false, message: 'Enter the 6-digit code from your email.' };
+      if (token.length < 6 || token.length > 10) return { ok: false, message: 'Enter the code from your email.' };
       try {
         const data = await authFetch('/auth/v1/verify', {
           method: 'POST',

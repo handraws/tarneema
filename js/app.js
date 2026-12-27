@@ -799,7 +799,7 @@ async function signInDialog() {
   const codeInput = h('input', {
     class: 'field-input account-code-input', type: 'text', autocomplete: 'one-time-code',
     placeholder: '123456', dir: 'ltr', inputmode: 'numeric', pattern: '[0-9]*',
-    maxlength: '6', 'aria-label': '6-digit sign-in code',
+    maxlength: '10', 'aria-label': 'Sign-in code',
   });
   const statusEl = h('p', { class: 'form-error account-status', role: 'alert', 'aria-live': 'polite' });
   const emailStep = h('div', { class: 'account-step' });
@@ -835,7 +835,7 @@ async function signInDialog() {
     sendCodeBtn.disabled = false;
     if (!res.ok) { statusEl.textContent = res.message; return; }
     codeStep.querySelector('.account-code-sent').textContent =
-      `We emailed a 6-digit code to ${emailInput.value.trim()}. Enter it here — ` +
+      `We emailed a sign-in code to ${emailInput.value.trim()}. Enter it here — ` +
       'this signs in this app, even from your home screen.';
     setStep(true);
     startCooldown();
@@ -865,7 +865,7 @@ async function signInDialog() {
     if (e.key === 'Enter') { e.preventDefault(); sendCode(); }
   });
   codeInput.addEventListener('input', () => {
-    codeInput.value = codeInput.value.replace(/\D/g, '').slice(0, 6);
+    codeInput.value = codeInput.value.replace(/\D/g, '').slice(0, 10);
   });
   codeInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); verify(); }
@@ -888,7 +888,7 @@ async function signInDialog() {
   );
   codeStep.append(
     h('p', { class: 'modal-message account-code-sent' }, ''),
-    field('6-digit code', codeInput),
+    field('Sign-in code', codeInput),
     h('button', {
       type: 'button', class: 'btn btn-primary account-wide-btn', onclick: verify,
     }, 'Verify code and sign in'),
