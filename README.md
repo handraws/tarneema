@@ -20,6 +20,7 @@ render right-to-left, English songs left-to-right, chords sit above the words.
 | `js/account.js` | Supabase sign-in, session, role permissions |
 | `js/library-ops.js` | Queued role operations + replay |
 | `js/people.js` | Admin People / Activity screens |
+| `js/playlist-sync.js` | Synced playlists (Supabase mirror, merge, offline replay) |
 | `js/ui.js` | DOM helpers and modal dialogs |
 | `sw.js` | Service worker (offline shell + data) |
 | `manifest.webmanifest`, `icons/` | Installable PWA metadata and icons (`icons/icon.svg` is the source; PNGs are generated at deploy time, and kept locally for preview) |
@@ -65,13 +66,14 @@ Each line is an array of word segments; a segment's `chords` render above its
 Unknown song fields (e.g. `sourceFile`) are preserved through a save
 round-trip.
 
-**Playlists are not in this file.** They are per-device only (see
-"Playlists (this device only)" below): each viewer's playlists — songs,
+**Playlists are not in this file.** Each person's playlists — songs,
 order, notes between songs, and per-song playing keys (`transpose`,
-semitones from the original key, wrapped to −6…+6) — live in that
-device's IndexedDB/localStorage and are never committed to GitHub,
-shared, or synced. Any legacy `playlists` array left in `library.json`
-(as in the example above) is ignored by the app and left untouched.
+semitones from the original key, wrapped to −6…+6) — live in the
+device's IndexedDB/localStorage mirror and, when signed in, sync to
+their Supabase account (see "Playlists" below); they are never
+committed to GitHub. Any legacy `playlists` array left in
+`library.json` (as in the example above) is ignored by the app and
+left untouched.
 
 ## Deploy to GitHub Pages
 
@@ -117,7 +119,7 @@ add sections (مقطع 1–4، قرار، جسر، مقدمة، خاتمة or cu
 lines), rename/reorder/delete sections, add/delete lines; change the
 original key (this transposes every chord — there is deliberately no
 relabel-only option); tick off / edit review reasons or mark a song
-ready; and (like every viewer, on this device only)
+ready; and (like every viewer, synced to your account when signed in)
 create/rename/delete playlists, add/remove/reorder their songs and
 notes, and set each song's playing key. Song edits are draft-only:
 nothing is saved until **Done editing** — including a newly added
@@ -146,18 +148,28 @@ unsaved edits open), and caches it for offline use. Sign in on each
 device you want to edit from; signed-out devices are read-only
 viewers but still receive every song update.
 
-### Playlists (this device only)
+### Playlists
 
-Playlists are **personal and per-device for everyone, admin included**.
-They are stored only in the device's own IndexedDB/localStorage, work
-offline, and are **not shared or synced** — a playlist created on your
-phone does not appear on your iPad, and nobody else can see it. That
-covers creating/renaming/deleting playlists, adding/removing/reordering
-songs, notes between songs, and each song's playing key (including
-"Save key … to my playlist" on the song page). Clearing the browser's
-site data deletes that device's playlists. View preferences (theme,
-text/chord sizes, chord colour, stage zoom, wake lock) are likewise
-per-device, which is intentional.
+Playlists are **personal to each account**. Signed in, they sync
+across that person's devices via Supabase (`playlists` /
+`playlist_items`, row-level security own-row only): create, rename,
+delete, add/remove/reorder songs, notes between songs, and each
+song's playing key (including "Save key … to my playlist") all sync.
+Guests keep local-only playlists exactly as before. The device copy
+is the offline mirror — everything works with no reception, changes
+made offline replay on reconnect, and the Playlists header / sidebar
+Account section shows a quiet Synced / Syncing / Offline status.
+
+First sign-in uploads the device's existing playlists and merges
+with the account's: an exact name+contents match is the same
+playlist (never duplicated on a second device), a name clash with
+different contents keeps both with a " (2)" suffix on the uploading
+copy. Conflicts are last-write-wins per playlist; a delete beats a
+concurrent edit and propagates by tombstone instead of resurrecting.
+Share-link imports save to the account when signed in. Clearing the
+browser's site data deletes that device's mirror (signed-in playlists
+re-pull from the account). View preferences (theme, text/chord sizes,
+chord colour, stage zoom, wake lock) remain per-device, intentionally.
 
 ## Offline behaviour
 

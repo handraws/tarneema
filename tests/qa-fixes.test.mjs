@@ -662,7 +662,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v51'/);
+  assert.match(sw, /CACHE_VERSION = 'v52'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -694,10 +694,11 @@ test('11 prefs clamped on load/save', async () => {
   assert.equal(store.normalizePrefs(null).showChords, true);
 });
 
-test('11 README: playlists device-only, not shared/synced', () => {
+test('11 README: playlists sync to account, guests local-only', () => {
   const readme = read('README.md');
-  assert.match(readme, /Playlists \(this device only\)/);
-  assert.match(readme, /not shared or synced/);
+  assert.match(readme, /### Playlists/);
+  assert.match(readme, /sync\s+across that person's devices/);
+  assert.match(readme, /Guests keep local-only playlists/);
   assert.doesNotMatch(readme, /playlists are shared\/public/);
   assert.doesNotMatch(readme, /playlist created on your phone appears/);
 });
@@ -1404,7 +1405,7 @@ test('38 song header: Edit/Share/Print in overflow, slim nav, playlist row', () 
   assert.match(css, /\.song-controls \{\s*flex-wrap: nowrap/);
   assert.match(css, /\.overflow-menu-item \{\s*min-height: 44px/);
   assert.match(css, /\.playlist-nav-btn \{\s*flex-direction: row/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v51'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v52'/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1440,7 +1441,7 @@ test('39 controls row: modelled widths 320/360/390/430 all fit page padding', ()
     const total = transpose + view + icons + gaps;
     assert.ok(total <= content, `${w}px: controls ${total} <= content ${content}`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v51'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v52'/);
 });
 
 test('40 playlist page: Share/Print are icon buttons next to Add note, no overflow', () => {
@@ -1462,5 +1463,5 @@ test('40 playlist page: Share/Print are icon buttons next to Add note, no overfl
   for (const [w, content, a, b, icons, gaps] of tiers) {
     assert.ok(a + b + icons + gaps <= content, `${w}px playlist row fits`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v51'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v52'/);
 });

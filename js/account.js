@@ -232,6 +232,48 @@ export function createAccountClient(config, deps = {}) {
     get enabled() { return enabled; },
     get state() { return state; },
     get role() { return state.profile ? normalizeRole(state.profile.role) : null; },
+    userId() { return state.user?.id || state.profile?.id || null; },
+
+    /**
+     * Authenticated PostgREST call (playlist sync). Refreshes a stale
+     * session first; RLS scopes every row to the signed-in user.
+     * Throws Error with .status on HTTP failure, TypeError offline.
+     */
+    async rest(path, { method = 'GET', body, headers = {} } = {}) {
+      if (!enabled) {
+        const err = new Error('Accounts are not set up yet.');
+        err.status = 0;
+        throw err;
+      }
+      let session = loadSession();
+      if (!session) {
+        const err = new Error('Sign in first.');
+        err.status = 401;
+        throw err;
+      }
+      if (!sessionFresh(session)) {
+        session = await refreshSession(session);
+        storeSession(session);
+      }
+      const res = await fetchFn(`${base}${path}`, {
+        method,
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const err = new Error(data?.message || data?.msg || `HTTP ${res.status}`);
+        err.status = res.status;
+        err.code = data?.code || null;
+        throw err;
+      }
+      return data;
+    },
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     canAdd() { return canAdd(this.role); },
     canEdit() { return canEdit(this.role); },

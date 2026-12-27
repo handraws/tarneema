@@ -85,6 +85,7 @@ import { printSong, printPlaylist } from './print.js';
 import { createAccountClient, roleLabel, can as roleCan } from './account.js';
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
+import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -107,7 +108,9 @@ let stageReopen = false;
 let autoSaveTimer = null;
 let lastRouteKey = '';
 let sidebarOpen = false;
-let localPlaylists = []; // "My playlists" — this device only, never synced
+let localPlaylists = []; // My playlists — local mirror; syncs to the
+// signed-in account across devices, local-only for guests
+let playlistSync = null; // created once config + account client exist
 let duplicateGroups = []; // audit groups from data/duplicates.json (admin screen)
 let duplicatesLoaded = false;
 let reviewCurrentId = null; // song shown in the admin review queue
@@ -275,6 +278,9 @@ function playlistNavBar(playlist, index, positionText) {
 
 async function persistLocalPlaylists() {
   const ok = await saveLocalPlaylists(localPlaylists);
+  // Signed in: queue a playlist sync (offline changes replay on
+  // reconnect — they differ from the last-synced base).
+  playlistSync?.notifyLocalChange();
   if (!ok) {
     saveStatus = 'Warning: could not save my playlists on this device';
     renderHeader();
@@ -575,8 +581,20 @@ async function loadAll() {
   // background and re-render the header/sidebar when its state lands.
   account = createAccountClient(config);
   if (account.enabled) {
+    playlistSync = createPlaylistSync({
+      account,
+      getLocal: () => localPlaylists,
+      setLocal: async (playlists) => {
+        localPlaylists = playlists;
+        await saveLocalPlaylists(localPlaylists);
+        render();
+      },
+      onStatus: () => renderHeader(),
+    });
     account.onChange(() => {
       render();
+      // Signed in: pull/push playlists; signed out: back to local-only.
+      playlistSync.accountChanged();
       // Signed in (or role landed) with queued ops: replay them.
       if (pendingOps.length && navigator.onLine && accountRole()) syncQueued();
     });
@@ -605,6 +623,7 @@ async function loadAll() {
   // My playlists live outside the shared library: library updates, admin
   // saves and the offline queue never touch them.
   localPlaylists = await loadLocalPlaylists();
+  playlistSync?.poke();
   const queue = await loadQueue();
   pendingOps = normalizeOpsQueue(await loadOpsQueue());
 
@@ -834,7 +853,10 @@ function accountSection() {
       name && email ? h('p', { class: 'hint account-email' }, email) : null,
       status === 'unavailable'
         ? h('p', { class: 'hint' }, 'Sync unavailable right now — songs and local playlists still work.')
-        : null,
+        : playlistSync && syncStatusLabel(playlistSync.status)
+          ? h('p', { class: 'hint account-sync-status' },
+              `Playlists: ${syncStatusLabel(playlistSync.status)}`)
+          : null,
       h('button', {
         type: 'button', class: 'btn sidebar-tool-btn',
         onclick: async () => { await account.signOut(); renderHeader(); },
@@ -1925,7 +1947,9 @@ function playlistsView() {
   wrap.append(
     h('h1', { class: 'view-title' }, 'Playlists'),
     h('p', { class: 'hint playlists-section-hint' },
-      'Your own playlists, saved only on this device. They work offline and are not shared or synced.'),
+      account?.state?.status === 'signed-in'
+        ? `Your playlists, synced to your account across your devices${playlistSync && syncStatusLabel(playlistSync.status) ? ` · ${syncStatusLabel(playlistSync.status)}` : ''}. They also work offline.`
+        : 'Your own playlists, saved only on this device. They work offline and are not shared or synced. Sign in to sync them across your devices.'),
     h(
       'div',
       { class: 'library-controls' },
@@ -1938,7 +1962,7 @@ function playlistsView() {
   );
   if (!localPlaylists.length) {
     wrap.append(h('p', { class: 'empty-note playlists-empty' },
-      'No playlists on this device yet — create one, or use the playlist button on any song.'));
+      'No playlists yet — create one, or use the playlist button on any song.'));
   } else {
     const list = h('div', { class: 'song-list' });
     for (const playlist of localPlaylists) list.append(playlistCard(playlist));
@@ -2316,7 +2340,9 @@ function importPlaylistView(params) {
       h('a', { class: 'btn', href: '#/playlists' }, 'Not now'),
     ),
     h('p', { class: 'hint' },
-      'Saved only on this device, works offline. It does not change the sender’s playlist.'),
+      account?.state?.status === 'signed-in'
+        ? 'Saved to your account and synced across your devices. It does not change the sender’s playlist.'
+        : 'Saved only on this device, works offline. It does not change the sender’s playlist.'),
   );
   return wrap;
 }
@@ -2469,6 +2495,7 @@ window.addEventListener('hashchange', async () => {
 window.addEventListener('online', () => {
   renderHeader();
   syncQueued();
+  playlistSync?.poke();
 });
 window.addEventListener('offline', renderHeader);
 document.addEventListener('keydown', (e) => {
@@ -2562,7 +2589,10 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
       // Returning to the tab is when a stale UI is most noticeable:
       // check again whenever it becomes visible / regains focus.
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') checkForUpdate();
+        if (document.visibilityState === 'visible') {
+          checkForUpdate();
+          playlistSync?.poke();
+        }
       });
       window.addEventListener('focus', checkForUpdate);
     })

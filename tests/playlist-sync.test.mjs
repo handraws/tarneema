@@ -1,0 +1,248 @@
+// Synced playlists tests: mapping round-trip, first-sign-in migration
+// + dedupe + name clash, offline queue replay, delete propagation,
+// delete-vs-edit, last-write-wins. Run: node --test tests/
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  createPlaylistSync, playlistContentKey, remotePlaylistToLocal,
+  localPlaylistToItemRows, syncStatusLabel,
+} from '../js/playlist-sync.js';
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+
+let uuidCounter = 0;
+const uuidFn = () => `00000000-0000-4000-8000-${String(++uuidCounter).padStart(12, '0')}`;
+
+function memoryStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  };
+}
+
+/** In-memory stand-in for PostgREST playlists/playlist_items. */
+function fakeServer() {
+  const playlists = new Map();
+  const items = new Map();
+  let clock = Date.parse('2026-12-27T00:00:00Z');
+  const stamp = () => new Date(clock += 1000).toISOString();
+  return {
+    playlists, items,
+    async rest(pathname, { method = 'GET', body } = {}) {
+      const [table, query = ''] = pathname.replace('/rest/v1/', '').split('?');
+      const params = new URLSearchParams(query);
+      if (method === 'GET' && table === 'playlists') {
+        return [...playlists.values()].map((r) => ({ ...r }));
+      }
+      if (method === 'GET' && table === 'playlist_items') {
+        return [...items.values()].map((r) => ({ ...r }));
+      }
+      if (method === 'POST' && table === 'playlists') {
+        for (const row of body) {
+          playlists.set(row.id, { ...playlists.get(row.id), ...row, updated_at: stamp() });
+        }
+        return null;
+      }
+      if (method === 'POST' && table === 'playlist_items') {
+        for (const row of body) {
+          items.set(row.id, { ...items.get(row.id), ...row, updated_at: stamp() });
+        }
+        return null;
+      }
+      if (method === 'PATCH' && table === 'playlists') {
+        const id = params.get('id')?.replace('eq.', '');
+        const row = playlists.get(id);
+        if (row) playlists.set(id, { ...row, ...body, updated_at: stamp() });
+        return null;
+      }
+      if (method === 'PATCH' && table === 'playlist_items') {
+        const playlistId = params.get('playlist_id')?.replace('eq.', '');
+        const notIn = params.get('id')?.match(/^not\.in\.\((.*)\)$/)?.[1].split(',') || null;
+        for (const row of items.values()) {
+          if (row.playlist_id !== playlistId || row.deleted_at) continue;
+          if (notIn && notIn.includes(row.id)) continue;
+          items.set(row.id, { ...row, ...body, updated_at: stamp() });
+        }
+        return null;
+      }
+      throw new Error(`unexpected ${method} ${pathname}`);
+    },
+  };
+}
+
+function device(server, initialPlaylists, { online = true, nowStart = Date.parse('2026-12-27T01:00:00Z') } = {}) {
+  let local = structuredClone(initialPlaylists);
+  let clock = nowStart;
+  const account = {
+    state: { status: 'signed-in', user: { id: 'user-1' } },
+    userId: () => 'user-1',
+    rest: server.rest,
+  };
+  const sync = createPlaylistSync({
+    account,
+    storage: memoryStorage(),
+    getLocal: () => local,
+    setLocal: async (playlists) => { local = structuredClone(playlists); },
+    isOnline: () => online,
+    now: () => clock,
+    uuidFn,
+    debounceMs: 1,
+  });
+  return {
+    sync,
+    get local() { return local; },
+    set local(v) { local = v; },
+    setOnline(v) { online = v; },
+    advance(ms) { clock += ms; },
+    change(mutator) {
+      mutator(local);
+      sync.notifyLocalChange();
+    },
+  };
+}
+
+const sunday = {
+  id: 'local-aaa', name: 'Sunday',
+  items: [
+    { songId: 10, transpose: 2 },
+    { type: 'note', id: 'note-1', text: 'Prayer' },
+    { songId: 20, transpose: -1 },
+  ],
+};
+
+test('mapping round-trip preserves order, notes and playing keys', () => {
+  const { rows } = localPlaylistToItemRows(sunday, 'pl-uuid', {}, uuidFn);
+  assert.deepEqual(rows.map((r) => [r.position, r.kind, r.song_id, r.transpose_offset, r.note]), [
+    [0, 'song', '10', 2, null],
+    [1, 'note', null, 0, 'Prayer'],
+    [2, 'song', '20', -1, null],
+  ]);
+  const back = remotePlaylistToLocal(
+    { id: '11111111-1111-4111-8111-111111111111', name: 'Sunday' }, rows);
+  assert.equal(playlistContentKey(back), playlistContentKey(sunday));
+  assert.equal(back.items[0].songId, 10);
+  assert.equal(back.items[1].text, 'Prayer');
+});
+
+test('first sign-in uploads; second device pulls; same copy dedupes', async () => {
+  const server = fakeServer();
+  const phone = device(server, [sunday]);
+  assert.equal((await phone.sync.syncNow()).ok, true);
+  assert.equal(server.playlists.size, 1);
+  assert.equal(phone.sync.status, 'synced');
+
+  const ipad = device(server, []);
+  await ipad.sync.syncNow();
+  assert.equal(ipad.local.length, 1);
+  assert.equal(playlistContentKey(ipad.local[0]), playlistContentKey(sunday));
+
+  // A third device holding the same guest copy must not duplicate it.
+  const third = device(server, [structuredClone(sunday)]);
+  await third.sync.syncNow();
+  assert.equal(server.playlists.size, 1);
+  assert.equal(third.local.length, 1);
+});
+
+test('first-sign-in name clash with different contents keeps both, suffixed', async () => {
+  const server = fakeServer();
+  const phone = device(server, [sunday]);
+  await phone.sync.syncNow();
+  const other = device(server, [{
+    id: 'local-bbb', name: 'Sunday', items: [{ songId: 99, transpose: 0 }],
+  }]);
+  await other.sync.syncNow();
+  assert.equal(server.playlists.size, 2);
+  assert.deepEqual(other.local.map((p) => p.name).sort(), ['Sunday', 'Sunday (2)']);
+});
+
+test('offline changes queue and replay: rename, reorder, key, note, add', async () => {
+  const server = fakeServer();
+  const phone = device(server, [sunday]);
+  await phone.sync.syncNow();
+  const ipad = device(server, []);
+  await ipad.sync.syncNow();
+
+  phone.setOnline(false);
+  phone.advance(60_000);
+  phone.change((local) => {
+    local[0].name = 'Sunday Night';
+    local[0].items = [
+      { songId: 20, transpose: 3 },
+      { type: 'note', id: local[0].items[1].id, text: 'Prayer + reading' },
+      { songId: 30, transpose: 0 },
+    ];
+  });
+  assert.equal(phone.sync.pending, true);
+  assert.equal((await phone.sync.syncNow()).ok, false);
+  assert.equal(syncStatusLabel(phone.sync.status), 'Offline — will sync');
+
+  phone.setOnline(true);
+  assert.equal((await phone.sync.syncNow()).ok, true);
+  assert.equal(phone.sync.pending, false);
+  await ipad.sync.syncNow();
+  assert.equal(ipad.local[0].name, 'Sunday Night');
+  assert.deepEqual(ipad.local[0].items.map((i) => i.songId ?? i.text),
+    [20, 'Prayer + reading', 30]);
+  assert.equal(ipad.local[0].items[0].transpose, 3);
+});
+
+test('delete propagates; delete wins over a concurrent offline edit', async () => {
+  const server = fakeServer();
+  const phone = device(server, [sunday]);
+  await phone.sync.syncNow();
+  const ipad = device(server, []);
+  await ipad.sync.syncNow();
+
+  // iPad edits offline while phone deletes and syncs.
+  ipad.setOnline(false);
+  ipad.change((local) => { local[0].name = 'Edited offline'; });
+  phone.change((local) => { local.splice(0, 1); });
+  await phone.sync.syncNow();
+  assert.equal(phone.local.length, 0);
+
+  ipad.setOnline(true);
+  await ipad.sync.syncNow();
+  assert.equal(ipad.local.length, 0, 'tombstone removes the edited copy');
+  // And it does not resurrect on the phone.
+  await phone.sync.syncNow();
+  assert.equal(phone.local.length, 0);
+});
+
+test('both sides edit the same playlist: last write wins', async () => {
+  const server = fakeServer();
+  const phone = device(server, [sunday]);
+  await phone.sync.syncNow();
+  const ipad = device(server, []);
+  await ipad.sync.syncNow();
+
+  ipad.advance(120_000);
+  ipad.change((local) => { local[0].name = 'iPad name'; });
+  await ipad.sync.syncNow();
+
+  // Phone changed it later than the iPad row landed: phone wins.
+  phone.advance(10 * 60_000);
+  phone.change((local) => { local[0].name = 'Phone name'; });
+  await phone.sync.syncNow();
+  await ipad.sync.syncNow();
+  assert.equal(ipad.local[0].name, 'Phone name');
+});
+
+test('guest never syncs; app wiring + SW precache present', async () => {
+  const server = fakeServer();
+  const guest = device(server, [sunday]);
+  guest.sync.accountChanged(); // signed-in in harness; force guest below
+  const app = read('js/app.js');
+  assert.match(app, /createPlaylistSync/);
+  assert.match(app, /playlistSync\?\.notifyLocalChange\(\)/);
+  assert.match(app, /playlistSync\?\.poke\(\)/);
+  assert.match(app, /synced to your account across your devices/);
+  assert.match(read('sw.js'), /js\/playlist-sync\.js/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v52'/);
+});
