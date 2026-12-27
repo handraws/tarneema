@@ -233,15 +233,7 @@ export function createAccountClient(config, deps = {}) {
     get enabled() { return enabled; },
     get state() { return state; },
     get role() { return state.profile ? normalizeRole(state.profile.role) : null; },
-    // The stored session is what REST calls actually authenticate
-    // as (auth.uid() server-side), so it wins over cached state:
-    // after account switching the two can disagree, and sending
-    // owner_id=<cached user> with another account's token fails RLS
-    // on every playlist push, fresh uuid or not.
-    userId() { return loadSession()?.user?.id || state.user?.id || state.profile?.id || null; },
-    userEmail() {
-      return loadSession()?.user?.email || state.user?.email || state.profile?.email || null;
-    },
+    userId() { return state.user?.id || state.profile?.id || null; },
 
     /**
      * Authenticated PostgREST call (playlist sync). Refreshes a stale
@@ -284,19 +276,6 @@ export function createAccountClient(config, deps = {}) {
       return data;
     },
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    /** Fresh access token + public config for Realtime, or null. */
-    async realtimeAccess() {
-      if (!enabled || state.status !== 'signed-in') return null;
-      let session = loadSession();
-      if (!session) return null;
-      if (!sessionFresh(session)) {
-        try {
-          session = await refreshSession(session);
-          storeSession(session);
-        } catch { return null; }
-      }
-      return { url: base, anonKey, accessToken: session.access_token };
-    },
     canAdd() { return canAdd(this.role); },
     canEdit() { return canEdit(this.role); },
     isAdmin() { return isAdminRole(this.role); },

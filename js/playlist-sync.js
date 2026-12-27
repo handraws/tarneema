@@ -29,16 +29,7 @@
 //   contents keeps both: the uploading copy gets a " (2)" suffix.
 //   Same-name playlists created deliberately later are allowed.
 // - Playlists mapped to a different account on this device are never
-//   uploaded to the new account; they stay local-only. One recovery
-//   exception: a renamed local copy whose items exactly match an
-//   unclaimed playlist this account owns is re-mapped to that owned
-//   playlist (account switching had stranded the rename on the other
-//   account's copy), so the rename uploads under the correct owner.
-// - A local playlist mapped to a uuid this account cannot write
-//   (owned by someone else / invisible under RLS) must never wedge
-//   sync forever: owner pushes that fail with an ownership/conflict
-//   error are re-homed to a fresh uuid with fresh item ids, and one
-//   playlist's push failure never blocks the others.
+//   uploaded to the new account; they stay local-only.
 
 import { normalizeTranspose } from './music.js';
 import { isPlaylistNote, normalizeLocalPlaylists } from './store.js';
@@ -67,14 +58,6 @@ export function playlistItemKey(item) {
  * name + ordered items (song id + playing key, note text). Note ids
  * are excluded so the same setlist typed on two devices dedupes.
  */
-export function playlistItemsKey(playlist) {
-  const items = (playlist?.items || []).map((item) =>
-    isPlaylistNote(item)
-      ? ['note', String(item.text ?? '').trim()]
-      : ['song', String(item.songId), normalizeTranspose(item.transpose ?? 0)]);
-  return JSON.stringify(items);
-}
-
 export function playlistContentKey(playlist) {
   const items = (playlist?.items || []).map((item) =>
     isPlaylistNote(item)
@@ -110,11 +93,11 @@ export function remotePlaylistToLocal(row, itemRows) {
 }
 
 /** Local playlist -> playlist_items rows with stable item uuids. */
-export function localPlaylistToItemRows(playlist, playlistUuid, itemMap, uuidFn = makeUuid, forceFreshItemIds = false) {
+export function localPlaylistToItemRows(playlist, playlistUuid, itemMap, uuidFn = makeUuid) {
   const map = { ...(itemMap || {}) };
   const rows = (playlist.items || []).map((item, position) => {
     const key = playlistItemKey(item);
-    if (forceFreshItemIds || !isUuid(map[key])) map[key] = !forceFreshItemIds && isPlaylistNote(item) && isUuid(item.id) ? item.id : uuidFn();
+    if (!isUuid(map[key])) map[key] = isPlaylistNote(item) && isUuid(item.id) ? item.id : uuidFn();
     return isPlaylistNote(item)
       ? {
           id: map[key], playlist_id: playlistUuid, position, kind: 'note',
@@ -134,19 +117,7 @@ export function localPlaylistToItemRows(playlist, playlistUuid, itemMap, uuidFn 
 }
 
 export function emptySyncState() {
-  return {
-    map: {}, itemMap: {}, base: {}, localTimes: {}, pending: false,
-    lastSyncAt: null, lastError: null, pendingDeletes: [], pendingLeaves: [],
-  };
-}
-
-/** Brief, safe one-line reason for the sync status line. */
-export function briefSyncError(err) {
-  const raw = String(err?.message || err || 'unknown error')
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return (raw || 'unknown error').slice(0, 120);
+  return { map: {}, itemMap: {}, base: {}, localTimes: {}, pending: false, lastSyncAt: null };
 }
 
 export function parseSyncState(raw) {
@@ -160,22 +131,17 @@ export function parseSyncState(raw) {
       localTimes: s.localTimes && typeof s.localTimes === 'object' ? s.localTimes : {},
       pending: s.pending === true,
       lastSyncAt: s.lastSyncAt || null,
-      lastError: typeof s.lastError === 'string' ? s.lastError : null,
-      pendingDeletes: Array.isArray(s.pendingDeletes) ? s.pendingDeletes : [],
-      pendingLeaves: Array.isArray(s.pendingLeaves) ? s.pendingLeaves : [],
     };
   } catch {
     return emptySyncState();
   }
 }
 
-export function syncStatusLabel(status, reason = null) {
+export function syncStatusLabel(status) {
   switch (status) {
     case 'syncing': return 'Syncing…';
     case 'offline': return 'Offline — will sync';
-    case 'error': return reason
-      ? `Sync unavailable (${briefSyncError(reason)}) — will retry`
-      : 'Sync unavailable — will retry';
+    case 'error': return 'Sync unavailable — will retry';
     case 'synced': return 'Synced';
     default: return '';
   }
@@ -208,34 +174,12 @@ export function createPlaylistSync(deps) {
     try { deps.onStatus?.(status); } catch { /* UI only */ }
   }
   const userId = () => deps.account?.userId?.() || null;
-  const userEmail = () => deps.account?.userEmail?.()
-    || deps.account?.state?.profile?.email
-    || deps.account?.state?.user?.email || null;
   const signedIn = () => deps.account?.state?.status === 'signed-in' && !!userId();
 
   /** Record local change times (for last-write-wins) and schedule sync. */
   function notifyLocalChange() {
     if (applyingRemote) return;
     const uid = userId();
-    // Record deletions/leaves explicitly at delete time. Inferring
-    // them later from stale mappings is unsafe after account
-    // switching (a copy replaced under another account looks exactly
-    // like the owner deleted it).
-    if (uid && (!deps.isReady || deps.isReady())) {
-      const present = new Set(deps.getLocal().map((pl) => pl.id));
-      for (const [localId, entry] of Object.entries(state.map)) {
-        if (entry?.userId !== uid || present.has(localId)) continue;
-        const list = entry.role && entry.role !== 'owner'
-          ? state.pendingLeaves : state.pendingDeletes;
-        if (!list.some((x) => x.uuid === entry.uuid && x.userId === uid)) {
-          list.push({ uuid: entry.uuid, userId: uid });
-        }
-        delete state.map[localId];
-        delete state.base[entry.uuid];
-        delete state.localTimes[entry.uuid];
-        delete state.itemMap[entry.uuid];
-      }
-    }
     for (const playlist of deps.getLocal()) {
       const entry = state.map[playlist.id];
       const key = playlistContentKey(playlist);
@@ -256,29 +200,13 @@ export function createPlaylistSync(deps) {
     timer = setTimeout(() => { void syncNow(); }, ms);
   }
 
-  async function pushPlaylist(uid, playlist, uuid, role = 'owner', forceFreshItemIds = false) {
-    if (role === 'owner') {
-      await deps.account.rest('/rest/v1/playlists?on_conflict=id', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-        // Owner fields always come from the CURRENT signed-in
-        // account, never from a stale mapping/entry (account
-        // switching left other-account owner data on device).
-        body: [{
-          id: uuid, owner_id: uid, owner_email: userEmail(),
-          name: playlist.name, deleted_at: null,
-        }],
-      });
-    } else {
-      // Editor member: rename only — never touch owner_id/deleted_at.
-      await deps.account.rest(`/rest/v1/playlists?id=eq.${uuid}`, {
-        method: 'PATCH',
-        headers: { Prefer: 'return=minimal' },
-        body: { name: playlist.name },
-      });
-    }
-    const { rows, itemMap } = localPlaylistToItemRows(
-      playlist, uuid, forceFreshItemIds ? {} : state.itemMap[uuid], uuidFn, forceFreshItemIds);
+  async function pushPlaylist(uid, playlist, uuid) {
+    await deps.account.rest('/rest/v1/playlists?on_conflict=id', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: [{ id: uuid, owner_id: uid, name: playlist.name, deleted_at: null }],
+    });
+    const { rows, itemMap } = localPlaylistToItemRows(playlist, uuid, state.itemMap[uuid], uuidFn);
     state.itemMap[uuid] = itemMap;
     if (rows.length) {
       await deps.account.rest('/rest/v1/playlist_items?on_conflict=id', {
@@ -323,43 +251,10 @@ export function createPlaylistSync(deps) {
     setStatus('syncing');
     const uid = userId();
     try {
-      // Claim pending email invites first so newly shared playlists
-      // appear in this same pull. Missing tables (SQL not run yet)
-      // must not break personal sync: fall back to own rows only.
-      let sharedAvailable = true;
-      try {
-        await deps.account.rest('/rest/v1/rpc/claim_playlist_invites', {
-          method: 'POST', body: {},
-        });
-      } catch { /* claim failure alone must not hide shared playlists */ }
-      let memberRows = [];
-      try {
-        memberRows = await deps.account.rest('/rest/v1/playlist_members?select=*') || [];
-      } catch { sharedAvailable = false; }
-      if (!sharedAvailable
-        && Object.values(state.map).some(
-          (e) => e?.userId === uid && e.role && e.role !== 'owner')) {
-        // Shared rows are invisible this sync; merging now would read
-        // member playlists as "removed" and drop them locally. Fail
-        // the sync (retry later) instead of destroying local copies.
-        throw new Error('Shared playlists unavailable — will retry');
-      }
       const [remoteRows, remoteItems] = await Promise.all([
-        deps.account.rest(sharedAvailable
-          ? '/rest/v1/playlists?select=*'
-          : `/rest/v1/playlists?owner_id=eq.${uid}&select=*`),
+        deps.account.rest(`/rest/v1/playlists?owner_id=eq.${uid}&select=*`),
         deps.account.rest('/rest/v1/playlist_items?select=*&order=position.asc'),
       ]);
-      // My membership role per playlist + who else is on playlists I own.
-      const myRoleByUuid = new Map();
-      const memberCountByUuid = new Map();
-      for (const m of memberRows) {
-        memberCountByUuid.set(m.playlist_id, (memberCountByUuid.get(m.playlist_id) || 0) + 1);
-        if (m.user_id === uid) myRoleByUuid.set(m.playlist_id, m.role === 'viewer' ? 'viewer' : 'editor');
-      }
-      const roleForRow = (row) => (row.owner_id === uid
-        ? 'owner'
-        : (myRoleByUuid.get(row.id) || null));
       const itemsByPlaylist = new Map();
       for (const row of remoteItems || []) {
         if (!itemsByPlaylist.has(row.playlist_id)) itemsByPlaylist.set(row.playlist_id, []);
@@ -373,150 +268,20 @@ export function createPlaylistSync(deps) {
         }
       }
 
-      const syncErrors = [];
-      const suppressedRemote = new Set();
-      for (const pending of [...state.pendingDeletes]) {
-        if (pending.userId !== uid) continue;
-        suppressedRemote.add(pending.uuid);
-        try {
-          await pushDelete(pending.uuid);
-          state.pendingDeletes = state.pendingDeletes.filter((x) => x !== pending);
-        } catch (err) { syncErrors.push(err); }
-      }
-      for (const pending of [...state.pendingLeaves]) {
-        if (pending.userId !== uid) continue;
-        suppressedRemote.add(pending.uuid);
-        try {
-          await deps.account.rest(
-            `/rest/v1/playlist_members?playlist_id=eq.${pending.uuid}&user_id=eq.${uid}`,
-            { method: 'DELETE', headers: { Prefer: 'return=minimal' } });
-          state.pendingLeaves = state.pendingLeaves.filter((x) => x !== pending);
-        } catch (err) { syncErrors.push(err); }
-      }
-
       let local = [...deps.getLocal()];
       const firstSyncForUser = !Object.values(state.map).some((e) => e?.userId === uid)
         && Object.keys(state.base).length === 0;
 
       // -- Identity: map unmapped local playlists -------------------------
-      // Prune other accounts' mappings for local copies that no
-      // longer exist on this device (account switching replaced the
-      // copy): stale entries otherwise claim the remote playlist and
-      // make the owner look like they deleted it on sign-back.
-      const presentLocalIds = new Set(local.map((pl) => pl.id));
-      for (const [localId, entry] of Object.entries(state.map)) {
-        if (entry?.userId !== uid && !presentLocalIds.has(localId)) {
-          delete state.map[localId];
-        }
-      }
       const claimedRemote = new Set(
-        Object.entries(state.map)
-          .filter(([localId, e]) => e?.userId === uid && presentLocalIds.has(localId))
-          .map(([, e]) => e.uuid));
-      const findOwnItemsMatch = (playlist) => {
-        const itemsKey = playlistItemsKey(playlist);
-        for (const [uuid, remote] of remoteLocal) {
-          if (remoteByUuid.get(uuid)?.owner_id !== uid) continue;
-          if (claimedRemote.has(uuid)) continue;
-          if (playlistItemsKey(remote) === itemsKey) return uuid;
-        }
-        return null;
-      };
+        Object.values(state.map).filter((e) => e?.userId === uid).map((e) => e.uuid));
       for (const playlist of local) {
         const entry = state.map[playlist.id];
-        if (entry && entry.userId !== uid) {
-          // Renamed copy stranded on another account's mapping: if its
-          // items exactly match an unclaimed playlist THIS account
-          // owns, it is that playlist renamed — re-map so the rename
-          // uploads under the correct owner instead of sitting local
-          // while Share reports "only the owner".
-          const match = findOwnItemsMatch(playlist);
-          if (match) {
-            claimedRemote.delete(entry.uuid);
-            state.map[playlist.id] = {
-              uuid: match, userId: uid, role: 'owner', ownerId: uid,
-            };
-            claimedRemote.add(match);
-            state.base[match] = state.base[match]
-              ?? playlistContentKey(remoteLocal.get(match));
-            state.localTimes[match] = now();
-          }
-          continue;
-        }
-        if (entry) {
-          const remoteRow = remoteByUuid.get(entry.uuid) || null;
-          if (entry.ownerId && entry.ownerId !== uid
-            && !myRoleByUuid.has(entry.uuid)
-            && remoteRow?.owner_id !== uid
-            // A member/viewer copy with a synced base whose
-            // membership vanished was removed by the owner: it must
-            // drop locally, never re-home/re-upload as their own.
-            && !(entry.role && entry.role !== 'owner'
-              && state.base[entry.uuid] != null)) {
-            // Stale other-account owner on this mapping and no
-            // genuine membership: pushing to this uuid fails RLS
-            // forever. Re-home decisively to a fresh owned uuid.
-            suppressedRemote.add(entry.uuid);
-            claimedRemote.delete(entry.uuid);
-            delete state.base[entry.uuid];
-            delete state.localTimes[entry.uuid];
-            delete state.itemMap[entry.uuid];
-            const fresh = uuidFn();
-            state.map[playlist.id] = {
-              uuid: fresh, userId: uid, role: 'owner',
-              ownerId: uid, ownerEmail: userEmail(),
-            };
-            claimedRemote.add(fresh);
-            state.localTimes[fresh] = now();
-            continue;
-          }
-          if (remoteRow && remoteRow.owner_id !== uid
-            && !myRoleByUuid.has(entry.uuid)
-            && (!entry.role || entry.role === 'owner')) {
-            // Mapped to someone else's playlist with no membership:
-            // pushing here fails RLS forever. Re-home the local copy
-            // to a fresh owned uuid; don't pull the foreign row back
-            // as a duplicate this sync.
-            suppressedRemote.add(entry.uuid);
-            claimedRemote.delete(entry.uuid);
-            delete state.base[entry.uuid];
-            delete state.localTimes[entry.uuid];
-            delete state.itemMap[entry.uuid];
-            const fresh = uuidFn();
-            state.map[playlist.id] = {
-              uuid: fresh, userId: uid, role: 'owner', ownerId: uid,
-            };
-            claimedRemote.add(fresh);
-            state.localTimes[fresh] = now();
-          } else if (!remoteRow && state.base[entry.uuid] != null
-            && (!entry.role || entry.role === 'owner')) {
-            // Mapped uuid is invisible (owned by someone else under
-            // RLS, or hard-deleted). If an unclaimed owned playlist
-            // has identical items, this is that playlist renamed:
-            // claim it so the rename updates the right row.
-            const match = findOwnItemsMatch(playlist);
-            if (match && match !== entry.uuid) {
-              claimedRemote.delete(entry.uuid);
-              state.base[match] = state.base[entry.uuid];
-              delete state.base[entry.uuid];
-              delete state.localTimes[entry.uuid];
-              delete state.itemMap[entry.uuid];
-              state.map[playlist.id] = {
-                uuid: match, userId: uid, role: 'owner', ownerId: uid,
-              };
-              claimedRemote.add(match);
-              state.localTimes[match] = now();
-            }
-          }
-          continue;
-        }
+        if (entry) continue;
         const key = playlistContentKey(playlist);
         // Exact name+contents already in the account: same playlist.
         let match = null;
         for (const [uuid, remote] of remoteLocal) {
-          // Never dedupe a local copy into someone else's shared
-          // playlist — that would silently join the group.
-          if (remoteByUuid.get(uuid)?.owner_id !== uid) continue;
           if (!claimedRemote.has(uuid) && playlistContentKey(remote) === key) { match = uuid; break; }
         }
         if (match) {
@@ -527,9 +292,8 @@ export function createPlaylistSync(deps) {
         // First-sign-in name clash with different contents: keep both,
         // suffix the uploading copy. Later same-name playlists are fine.
         if (firstSyncForUser) {
-          const clash = [...remoteLocal.entries()].some(
-            ([uuid, r]) => remoteByUuid.get(uuid)?.owner_id === uid
-              && normalizeName(r.name) === normalizeName(playlist.name));
+          const clash = [...remoteLocal.values()].some(
+            (r) => normalizeName(r.name) === normalizeName(playlist.name));
           if (clash) {
             const names = new Set([
               ...local.map((p) => normalizeName(p.name)),
@@ -563,23 +327,13 @@ export function createPlaylistSync(deps) {
       const resultByUuid = new Map(); // uuid -> final local playlist
       const pushes = [];
       const deletes = [];
-      const leaves = [];
       for (const uuid of uuids) {
-        if (suppressedRemote.has(uuid) && !localByUuid.has(uuid)) continue;
         const localPl = localByUuid.get(uuid) || null;
         const remoteRow = remoteByUuid.get(uuid) || null;
         const remotePl = remoteLocal.get(uuid) || null;
         const baseKey = state.base[uuid] ?? null;
         const localKey = localPl ? playlistContentKey(localPl) : null;
         const remoteKey = remotePl ? playlistContentKey(remotePl) : null;
-        const entry = localPl ? state.map[localPl.id] : null;
-        const role = remoteRow ? roleForRow(remoteRow) : (entry?.role || 'owner');
-        if (entry && remoteRow) {
-          entry.role = role;
-          entry.ownerId = remoteRow.owner_id;
-          entry.memberCount = memberCountByUuid.get(uuid) || 0;
-          entry.ownerEmail = remoteRow.owner_email || entry.ownerEmail || null;
-        }
 
         if (remoteRow?.deleted_at) {
           // Deleted on another device: delete wins over local edits.
@@ -590,20 +344,10 @@ export function createPlaylistSync(deps) {
           continue;
         }
         if (!localPl) {
-          // Deleted-here only if THIS account had it mapped locally.
-          // Sync base is device-wide, so account switching must not
-          // read another account's base as "I deleted/left it".
-          const hadLocally = Object.values(state.map)
-            .some((e) => e?.userId === uid && e.uuid === uuid);
-          if (remotePl && !hadLocally) {
-            resultByUuid.set(uuid, remotePl); // new from another device / newly shared
-          } else if (remotePl && role === 'owner') {
-            deletes.push(uuid); // deleted here: propagate tombstone to everyone
-            delete state.base[uuid];
-            delete state.localTimes[uuid];
-            delete state.itemMap[uuid];
+          if (remotePl && baseKey === null) {
+            resultByUuid.set(uuid, remotePl); // new from another device
           } else if (remotePl) {
-            leaves.push(uuid); // member removed it here: leave, don't delete for all
+            deletes.push(uuid); // deleted here: propagate tombstone
             delete state.base[uuid];
             delete state.localTimes[uuid];
             delete state.itemMap[uuid];
@@ -611,21 +355,8 @@ export function createPlaylistSync(deps) {
           continue;
         }
         if (!remotePl) {
-          if (entry?.role && entry.role !== 'owner' && baseKey !== null) {
-            // Was shared with me, now invisible: owner removed me (or
-            // unshared). Drop locally; NEVER re-upload as my own.
-            delete state.base[uuid];
-            delete state.localTimes[uuid];
-            delete state.itemMap[uuid];
-            continue;
-          }
-          pushes.push([localPl, uuid, 'owner', false]); // new here (or remote row missing)
+          pushes.push([localPl, uuid]); // new here (or remote row missing)
           resultByUuid.set(uuid, localPl);
-          continue;
-        }
-        if (role === 'viewer') {
-          // View-only member: local edits never push; remote truth wins.
-          resultByUuid.set(uuid, { ...remotePl, id: localPl.id });
           continue;
         }
         const localChanged = baseKey !== null && localKey !== baseKey;
@@ -637,13 +368,13 @@ export function createPlaylistSync(deps) {
           // and no synced base: remote is the account truth unless
           // this device changed it after mapping (localTimes set).
           if ((state.localTimes[uuid] || 0) > Date.parse(remoteRow.updated_at || 0)) {
-            pushes.push([localPl, uuid, role, role !== 'owner' && myRoleByUuid.has(uuid)]);
+            pushes.push([localPl, uuid]);
             resultByUuid.set(uuid, localPl);
           } else {
             resultByUuid.set(uuid, { ...remotePl, id: localPl.id });
           }
         } else if (localChanged && !remoteChanged) {
-          pushes.push([localPl, uuid, role, role !== 'owner' && myRoleByUuid.has(uuid)]);
+          pushes.push([localPl, uuid]);
           resultByUuid.set(uuid, localPl);
         } else if (remoteChanged && !localChanged) {
           resultByUuid.set(uuid, { ...remotePl, id: localPl.id });
@@ -652,7 +383,7 @@ export function createPlaylistSync(deps) {
           const localAt = state.localTimes[uuid] || 0;
           const remoteAt = Date.parse(remoteRow.updated_at || 0) || 0;
           if (localAt > remoteAt) {
-            pushes.push([localPl, uuid, role, role !== 'owner' && myRoleByUuid.has(uuid)]);
+            pushes.push([localPl, uuid]);
             resultByUuid.set(uuid, localPl);
           } else {
             resultByUuid.set(uuid, { ...remotePl, id: localPl.id });
@@ -661,72 +392,8 @@ export function createPlaylistSync(deps) {
       }
 
       // -- Apply pushes/deletes, then the merged local mirror -------------
-      // One playlist's failure must never wedge the rest (a single
-      // wrong-owner mapping previously blocked every sync forever).
-      const failedPushUuids = new Set();
-      const isOwnershipError = (err) => [401, 403, 409].includes(err?.status)
-        || /row-level security|owner|permission|conflict|duplicate key/i
-          .test(err?.message || '');
-      for (const uuid of deletes) {
-        try { await pushDelete(uuid); } catch (err) {
-          syncErrors.push(err);
-          if (!state.pendingDeletes.some((x) => x.uuid === uuid && x.userId === uid)) {
-            state.pendingDeletes.push({ uuid, userId: uid });
-          }
-        }
-      }
-      for (const uuid of leaves) {
-        try {
-          await deps.account.rest(
-            `/rest/v1/playlist_members?playlist_id=eq.${uuid}&user_id=eq.${uid}`,
-            { method: 'DELETE', headers: { Prefer: 'return=minimal' } });
-        } catch (err) {
-          syncErrors.push(err);
-          if (!state.pendingLeaves.some((x) => x.uuid === uuid && x.userId === uid)) {
-            state.pendingLeaves.push({ uuid, userId: uid });
-          }
-        }
-      }
-      for (const [playlist, uuid, role, genuineMember] of pushes) {
-        try {
-          await pushPlaylist(uid, playlist, uuid, role);
-        } catch (err) {
-          if (genuineMember || !isOwnershipError(err)) {
-            // A genuine editor member's shared playlist must never
-            // fork into a personal copy; other errors retry as-is.
-            syncErrors.push(err);
-            failedPushUuids.add(uuid);
-            continue;
-          }
-          // RLS/ownership/conflict on a playlist this account should
-          // own (stale uuid/owner/role from account switching):
-          // re-home decisively — fresh uuid, fresh item ids, current
-          // owner_id/owner_email — and retry once in this same sync.
-          // Never retry the poisoned uuid.
-          try {
-            const fresh = uuidFn();
-            await pushPlaylist(uid, playlist, fresh, 'owner', true);
-            const entry = state.map[playlist.id];
-            if (entry) {
-              entry.uuid = fresh;
-              entry.userId = uid;
-              entry.role = 'owner';
-              entry.ownerId = uid;
-              entry.ownerEmail = userEmail();
-              entry.memberCount = 0;
-            }
-            resultByUuid.delete(uuid);
-            resultByUuid.set(fresh, playlist);
-            delete state.base[uuid];
-            delete state.localTimes[uuid];
-            delete state.itemMap[uuid];
-            state.localTimes[fresh] = state.localTimes[fresh] || now();
-          } catch (retryErr) {
-            syncErrors.push(retryErr);
-            failedPushUuids.add(uuid);
-          }
-        }
-      }
+      for (const uuid of deletes) await pushDelete(uuid);
+      for (const [playlist, uuid] of pushes) await pushPlaylist(uid, playlist, uuid);
 
       // Preserve this device's order; remote-only playlists append in
       // remote updated order. Other-account local playlists stay put.
@@ -740,10 +407,7 @@ export function createPlaylistSync(deps) {
             ordered.push(final);
             seen.add(entry.uuid);
           }
-        } else if (!entry?.uuid || !resultByUuid.has(entry.uuid)) {
-          // Other-account copy of a playlist this account also has
-          // (account switching on one device) is a duplicate: drop it
-          // so the owner/member never opens the wrong copy.
+        } else {
           ordered.push(playlist);
         }
       }
@@ -753,14 +417,7 @@ export function createPlaylistSync(deps) {
           .localeCompare(String(remoteByUuid.get(b[0])?.updated_at || '')));
       for (const [uuid, playlist] of remoteOnly) {
         ordered.push(playlist);
-        const row = remoteByUuid.get(uuid);
-        state.map[playlist.id] = {
-          uuid, userId: uid,
-          role: row ? roleForRow(row) : 'owner',
-          ownerId: row?.owner_id || uid,
-          memberCount: memberCountByUuid.get(uuid) || 0,
-          ownerEmail: row?.owner_email || null,
-        };
+        state.map[playlist.id] = { uuid, userId: uid };
         seen.add(uuid);
       }
       // Drop mappings for playlists deleted everywhere.
@@ -769,10 +426,6 @@ export function createPlaylistSync(deps) {
         if (entry?.userId === uid && !liveLocalIds.has(localId)) delete state.map[localId];
       }
       for (const [uuid, playlist] of resultByUuid) {
-        // Never advance base past a failed push: the next sync would
-        // read the stale remote as "changed" and overwrite the local
-        // edit (e.g. the rename) instead of retrying the upload.
-        if (failedPushUuids.has(uuid)) continue;
         state.base[uuid] = playlistContentKey(playlist);
         if (!pushes.some(([, u]) => u === uuid)) delete state.localTimes[uuid];
       }
@@ -783,23 +436,15 @@ export function createPlaylistSync(deps) {
         applyingRemote = true;
         try { await deps.setLocal(ordered); } finally { applyingRemote = false; }
       }
-      state.pending = syncErrors.length > 0;
+      state.pending = false;
       state.lastSyncAt = new Date(now()).toISOString();
-      state.lastError = syncErrors.length ? briefSyncError(syncErrors[0]) : null;
       saveState();
-      if (syncErrors.length) {
-        setStatus(!isOnline() || syncErrors[0] instanceof TypeError ? 'offline' : 'error');
-        try { deps.onStatus?.(status); } catch { /* UI only */ }
-        return { ok: false, reason: 'error', error: syncErrors[0] };
-      }
       setStatus('synced');
       return { ok: true, pushed: pushes.length, deleted: deletes.length };
     } catch (err) {
       state.pending = true;
-      state.lastError = briefSyncError(err);
       saveState();
       setStatus(!isOnline() || err instanceof TypeError ? 'offline' : 'error');
-      try { deps.onStatus?.(status); } catch { /* UI only */ }
       return { ok: false, reason: 'error', error: err };
     } finally {
       running = false;
@@ -810,7 +455,6 @@ export function createPlaylistSync(deps) {
   return {
     get status() { return status; },
     get pending() { return state.pending; },
-    get lastError() { return state.lastError; },
     notifyLocalChange,
     syncNow,
     /** Call on sign-in / sign-out / account state changes. */
@@ -821,125 +465,6 @@ export function createPlaylistSync(deps) {
     /** Call on reconnect / app open / tab visible. */
     poke() {
       if (signedIn()) void syncNow();
-    },
-    /** Sharing info for a local playlist, or null if not synced/shared-aware. */
-    shareInfo(localId) {
-      const entry = state.map[localId];
-      if (!entry) return null;
-      if (entry.userId !== userId()) {
-        // Another account's copy on this device: editable locally,
-        // but NOT owned by the signed-in account — never present it
-        // as shareable (that produced "only the owner" errors).
-        return {
-          uuid: entry.uuid, role: 'other',
-          ownerId: entry.ownerId || null, ownerEmail: entry.ownerEmail || null,
-          memberCount: 0, isShared: false, canEdit: true,
-        };
-      }
-      return {
-        uuid: entry.uuid,
-        role: entry.role || 'owner',
-        ownerId: entry.ownerId || userId(),
-        ownerEmail: entry.ownerEmail || null,
-        memberCount: entry.memberCount || 0,
-        isShared: (entry.role && entry.role !== 'owner') || (entry.memberCount || 0) > 0,
-        canEdit: !entry.role || entry.role !== 'viewer',
-      };
-    },
-    /** Owner invites by email; pending invite if they have no account yet. */
-    async invite(localId, email, role = 'editor') {
-      if (!signedIn()) throw new Error('Sign in first.');
-      // Wait out any in-flight sync so the mapping is settled.
-      for (let i = 0; i < 50 && running; i += 1) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      await syncNow(); // make sure the playlist exists server-side
-      const entry = state.map[localId];
-      if (!entry) throw new Error('Playlist has not synced yet — check your connection.');
-      if (entry.userId !== userId()) {
-        throw new Error('This playlist belongs to another account on this device — sign in as its owner to share it.');
-      }
-      if (entry.role && entry.role !== 'owner') {
-        throw new Error('Only the playlist owner can invite people.');
-      }
-      const rows = await deps.account.rest('/rest/v1/rpc/invite_to_playlist', {
-        method: 'POST',
-        body: {
-          p_playlist_id: entry.uuid,
-          p_email: String(email || '').trim().toLowerCase(),
-          p_role: role === 'viewer' ? 'viewer' : 'editor',
-        },
-      });
-      await syncNow();
-      return Array.isArray(rows) ? rows[0] : rows;
-    },
-    /** Members + pending invites for the sharing dialog (owner view). */
-    async listSharing(localId) {
-      const entry = state.map[localId];
-      if (!entry) return { members: [], invites: [] };
-      if (entry.userId !== userId()) {
-        throw new Error('This playlist belongs to another account on this device — sign in as its owner to see sharing.');
-      }
-      // Owner-only security-definer RPC is authoritative (direct
-      // table reads depend on RLS helper evaluation); fall back to
-      // direct reads until Andrew re-runs the updated SQL.
-      try {
-        const data = await deps.account.rest('/rest/v1/rpc/list_playlist_sharing', {
-          method: 'POST', body: { p_playlist_id: entry.uuid },
-        });
-        const row = Array.isArray(data) ? data[0] : data;
-        if (row && (Array.isArray(row.members) || Array.isArray(row.invites))) {
-          return { members: row.members || [], invites: row.invites || [] };
-        }
-      } catch (err) {
-        // Owner-only rejection from an existing RPC is real. A missing
-        // RPC (404 / PGRST202, updated SQL not re-run yet) — or any
-        // other RPC failure — falls back to direct RLS-scoped reads,
-        // which return the owner's member/invite rows under the
-        // original policies.
-        const missing = err?.status === 404 || err?.code === 'PGRST202'
-          || /could not find the function|function .* does not exist/i.test(err?.message || '');
-        if (!missing && /owner/i.test(err?.message || '')) throw err;
-      }
-      // One failing direct read must not hide the other: return
-      // whichever succeeds, throw only if both fail.
-      const [m, i] = await Promise.allSettled([
-        deps.account.rest(`/rest/v1/playlist_members?playlist_id=eq.${entry.uuid}&select=*`),
-        deps.account.rest(`/rest/v1/playlist_invites?playlist_id=eq.${entry.uuid}&select=*`),
-      ]);
-      if (m.status === 'rejected' && i.status === 'rejected') throw m.reason;
-      return {
-        members: m.status === 'fulfilled' ? (m.value || []) : [],
-        invites: i.status === 'fulfilled' ? (i.value || []) : [],
-      };
-    },
-    async removeMember(localId, memberUserId) {
-      const entry = state.map[localId];
-      await deps.account.rest(
-        `/rest/v1/playlist_members?playlist_id=eq.${entry.uuid}&user_id=eq.${memberUserId}`,
-        { method: 'DELETE', headers: { Prefer: 'return=minimal' } });
-      await syncNow();
-    },
-    async setMemberRole(localId, memberUserId, role) {
-      const entry = state.map[localId];
-      await deps.account.rest(
-        `/rest/v1/playlist_members?playlist_id=eq.${entry.uuid}&user_id=eq.${memberUserId}`,
-        { method: 'PATCH', headers: { Prefer: 'return=minimal' },
-          body: { role: role === 'viewer' ? 'viewer' : 'editor' } });
-      await syncNow();
-    },
-    async revokeInvite(localId, inviteId) {
-      await deps.account.rest(`/rest/v1/playlist_invites?id=eq.${inviteId}`,
-        { method: 'DELETE', headers: { Prefer: 'return=minimal' } });
-      await syncNow();
-    },
-    /** Member leaves: remove locally; sync deletes only my membership. */
-    async leave(localId) {
-      const next = deps.getLocal().filter((p) => p.id !== localId);
-      applyingRemote = true;
-      try { await deps.setLocal(next); } finally { applyingRemote = false; }
-      notifyLocalChange();
-      return syncNow();
     },
   };
 }

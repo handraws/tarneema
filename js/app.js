@@ -88,7 +88,6 @@ import { createAccountClient, roleLabel, can as roleCan } from './account.js';
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
-import { createRealtime } from './realtime.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -115,7 +114,6 @@ let localPlaylistsLoaded = false; // sync must wait for the mirror
 let localPlaylists = []; // My playlists — local mirror; syncs to the
 // signed-in account across devices, local-only for guests
 let playlistSync = null; // created once config + account client exist
-let realtime = null; // Supabase Realtime subscription while signed in
 let duplicateGroups = []; // audit groups from data/duplicates.json (admin screen)
 let duplicatesLoaded = false;
 let reviewCurrentId = null; // song shown in the admin review queue
@@ -456,7 +454,6 @@ const ctx = {
     return localPlaylists;
   },
   persistLocalPlaylists,
-  canEditPlaylist: (playlist) => playlistSync?.shareInfo(playlist.id)?.canEdit !== false,
   rerender: () => render(),
   rerenderHeader: () => renderHeader(),
   navigate: (hash) => {
@@ -598,19 +595,8 @@ async function loadAll() {
       },
       onStatus: () => renderHeader(),
     });
-    let realtimePokeTimer = null;
-    realtime = createRealtime({
-      getAccess: () => account.realtimeAccess(),
-      onEvent: () => {
-        // Instant shared-playlist updates: debounce bursts, then sync.
-        clearTimeout(realtimePokeTimer);
-        realtimePokeTimer = setTimeout(() => playlistSync?.poke(), 300);
-      },
-    });
     account.onChange(() => {
       render();
-      if (account.state.status === 'signed-in') realtime.start();
-      else realtime.stop();
       // Signed in: pull/push playlists; signed out: back to local-only.
       playlistSync.accountChanged();
       // Signed in (or role landed) with queued ops: replay them.
@@ -682,16 +668,14 @@ async function refreshLibraryIfChanged() {
   const active = document.activeElement;
   if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
   const now = Date.now();
-  if (now - lastLibraryRefresh < 15000) return;
+  if (now - lastLibraryRefresh < 20000) return;
   lastLibraryRefresh = now;
   try {
     const fresh = normalizeLibrary(await fetchJSON('data/library.json'));
     if (JSON.stringify(fresh) === JSON.stringify(library)) return;
     library = fresh;
     idbSetLibrary(fresh);
-    const y = window.scrollY;
     render();
-    window.scrollTo(0, y); // background update must not move the page
   } catch { /* offline/stale is fine; next return retries */ }
 }
 
@@ -968,7 +952,7 @@ function accountSection() {
         ? h('p', { class: 'hint' }, 'Sync unavailable right now — songs and local playlists still work.')
         : playlistSync && syncStatusLabel(playlistSync.status)
           ? h('p', { class: 'hint account-sync-status' },
-              `Playlists: ${syncStatusLabel(playlistSync.status, playlistSync.lastError)}`)
+              `Playlists: ${syncStatusLabel(playlistSync.status)}`)
           : null,
       h('button', {
         type: 'button', class: 'btn sidebar-tool-btn',
@@ -1943,8 +1927,7 @@ function songViewEl(id, params) {
       `${songNumber} of ${totalSongs}`);
     // Playing-key save: playlists are this-device only, so anyone can
     // save the playing key locally; it never syncs anywhere.
-    if (showChords() && item && ctx.canEditPlaylist(playlist)
-        && songView.transpose !== normalizeTranspose(item.transpose)) {
+    if (showChords() && item && songView.transpose !== normalizeTranspose(item.transpose)) {
       bar.append(
         h(
           'button',
@@ -2044,25 +2027,14 @@ function noteViewEl(params) {
 // Playlists views
 // ---------------------------------------------------------------------------
 
-function playlistShareLabel(playlist) {
-  const info = playlistSync?.shareInfo(playlist.id);
-  if (!info?.isShared) return null;
-  if (info.role === 'viewer') return 'Shared · view only';
-  if (info.role === 'editor') return 'Shared · you can edit';
-  return `Shared with ${info.memberCount} ${info.memberCount === 1 ? 'person' : 'people'}`;
-}
-
 function playlistCard(playlist) {
-  const shareLabel = playlistShareLabel(playlist);
   return h(
     'a',
     { class: 'song-card', href: `#/playlist/${encodeURIComponent(playlist.id)}` },
     h('span', { class: 'song-card-main' },
       h('span', { class: 'song-card-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
       h('span', { class: 'song-card-sub' },
-        `${playlistSongCount(playlist.items)} song${playlistSongCount(playlist.items) === 1 ? '' : 's'}`
-        + (shareLabel ? ` · ${shareLabel}` : ''))),
-    shareLabel ? h('span', { class: 'badge badge-shared' }, 'Shared') : null,
+        `${playlistSongCount(playlist.items)} song${playlistSongCount(playlist.items) === 1 ? '' : 's'}`)),
     h('span', { class: 'song-card-meta' }, '›'),
   );
 }
@@ -2106,7 +2078,7 @@ function playlistsView() {
     h('h1', { class: 'view-title' }, 'Playlists'),
     h('p', { class: 'hint playlists-section-hint' },
       account?.state?.status === 'signed-in'
-        ? `Your playlists, synced to your account across your devices${playlistSync && syncStatusLabel(playlistSync.status, playlistSync.lastError) ? ` · ${syncStatusLabel(playlistSync.status, playlistSync.lastError)}` : ''}. They also work offline.`
+        ? `Your playlists, synced to your account across your devices${playlistSync && syncStatusLabel(playlistSync.status) ? ` · ${syncStatusLabel(playlistSync.status)}` : ''}. They also work offline.`
         : 'Your own playlists, saved only on this device. They work offline and are not shared or synced. Sign in to sync them across your devices.'),
     h(
       'div',
@@ -2134,135 +2106,6 @@ function playlistsView() {
   return wrap;
 }
 
-/** Owner sharing dialog: invite by email (editor/viewer), see members
- *  and pending invites, change roles, remove/revoke. No toasts —
- *  status line inside the dialog. */
-async function shareWithPeopleDialog(playlist) {
-  const status = h('p', { class: 'hint', 'aria-live': 'polite' }, '');
-  const listEl = h('div', { class: 'share-people-list' }, h('p', { class: 'hint' }, 'Loading…'));
-  const emailInput = h('input', {
-    class: 'field-input', type: 'email', autocomplete: 'email',
-    placeholder: 'name@example.com', dir: 'ltr', inputmode: 'email',
-    'aria-label': 'Email to share with',
-  });
-  const roleSelect = h('select', { class: 'field-input share-role-select', 'aria-label': 'Access level' },
-    h('option', { value: 'editor' }, 'Can edit'),
-    h('option', { value: 'viewer' }, 'View only'));
-
-  const refreshList = async () => {
-    try {
-      const { members, invites } = await playlistSync.listSharing(playlist.id);
-      const rows = [];
-      for (const m of members) {
-        const sel = h('select', { class: 'field-input share-role-select', 'aria-label': `Access for ${m.email || ''}` },
-          h('option', { value: 'editor' }, 'Can edit'),
-          h('option', { value: 'viewer' }, 'View only'));
-        sel.value = m.role === 'viewer' ? 'viewer' : 'editor';
-        sel.addEventListener('change', async () => {
-          status.textContent = 'Saving…';
-          try {
-            await playlistSync.setMemberRole(playlist.id, m.user_id, sel.value);
-            status.textContent = 'Access updated.';
-          } catch { status.textContent = 'Could not update — check your connection.'; }
-          render();
-        });
-        rows.push(h('div', { class: 'share-person-row' },
-          h('span', { class: 'share-person-email', dir: 'ltr' }, m.email || '(member)'),
-          sel,
-          h('button', {
-            type: 'button', class: 'btn btn-small btn-ghost',
-            onclick: async () => {
-              const ok = await confirmDialog({
-                title: 'Remove person?',
-                message: `Remove ${m.email || 'this person'} from “${playlist.name}”? They will no longer see it.`,
-                confirmLabel: 'Remove', danger: true,
-              });
-              if (!ok) return;
-              try {
-                await playlistSync.removeMember(playlist.id, m.user_id);
-                status.textContent = 'Removed.';
-              } catch { status.textContent = 'Could not remove — check your connection.'; }
-              await refreshList(); render();
-            },
-          }, 'Remove')));
-      }
-      for (const inv of invites) {
-        rows.push(h('div', { class: 'share-person-row' },
-          h('span', { class: 'share-person-email', dir: 'ltr' },
-            `${inv.email} · invited (${inv.role === 'viewer' ? 'view only' : 'can edit'})`),
-          h('button', {
-            type: 'button', class: 'btn btn-small btn-ghost',
-            onclick: async () => {
-              try {
-                await playlistSync.revokeInvite(playlist.id, inv.id);
-                status.textContent = 'Invite cancelled.';
-              } catch { status.textContent = 'Could not cancel — check your connection.'; }
-              await refreshList(); render();
-            },
-          }, 'Cancel invite')));
-      }
-      listEl.replaceChildren(...(rows.length
-        ? rows
-        : [h('p', { class: 'hint' }, 'Not shared with anyone yet.')]));
-    } catch (err) {
-      listEl.replaceChildren(h('p', { class: 'hint' },
-        `Sharing is unavailable right now (${err?.message || 'unknown error'}) — check your connection and try again.`));
-    }
-  };
-
-  const inviteBtn = h('button', {
-    type: 'button', class: 'btn btn-primary',
-    onclick: async () => {
-      const email = emailInput.value.trim();
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
-        status.textContent = 'Enter a valid email address.';
-        emailInput.focus();
-        return;
-      }
-      inviteBtn.disabled = true;
-      status.textContent = 'Sharing…';
-      try {
-        const res = await playlistSync.invite(playlist.id, email, roleSelect.value);
-        status.textContent = res?.status === 'member'
-          ? `Shared with ${email} — it will appear in their Playlists.`
-          : `Invite saved for ${email} — they get access automatically when they sign in with that email.`;
-        emailInput.value = '';
-        await refreshList();
-        if (!listEl.textContent.toLowerCase().includes(email.toLowerCase())) {
-          // List query lagged the invite: show the person now and
-          // re-check shortly so the dialog never claims unshared.
-          const note = h('p', { class: 'hint' },
-            `${email} · ${res?.status === 'member' ? 'shared' : 'invited'} (${roleSelect.value === 'viewer' ? 'view only' : 'can edit'})`);
-          const empty = [...listEl.children].find(
-            (el) => el.textContent.includes('Not shared with anyone'));
-          if (empty) listEl.replaceChildren(note); else listEl.append(note);
-          setTimeout(() => { void refreshList(); }, 1500);
-        }
-        render();
-      } catch (err) {
-        status.textContent = /owner/i.test(err?.message || '')
-          ? 'Only the playlist owner can share it.'
-          : 'Could not share — check your connection and try again.';
-      } finally { inviteBtn.disabled = false; }
-    },
-  }, 'Invite');
-
-  const body = h('div', { class: 'share-people-dialog' },
-    h('p', { class: 'modal-message' },
-      'People you share with see this playlist in their Playlists. '
-      + '“Can edit” changes apply to everyone; “View only” cannot change it.'),
-    h('div', { class: 'share-invite-row' }, emailInput, roleSelect, inviteBtn),
-    status,
-    h('h3', { class: 'share-people-heading' }, 'Shared with'),
-    listEl);
-  void refreshList();
-  await openModal({
-    title: `Share “${playlist.name}”`,
-    body,
-    actions: [{ label: 'Done', kind: 'primary', onClick: (close) => close(true) }],
-  });
-}
-
 function playlistView(id) {
   const found = findPlaylist(id);
   const wrap = h('div', { class: 'view playlist-view' });
@@ -2275,11 +2118,6 @@ function playlistView(id) {
   }
   const { playlist } = found;
   const scope = 'local';
-  const shareInfo = playlistSync?.shareInfo(playlist.id) || null;
-  const signedIn = account?.state?.status === 'signed-in';
-  const isOwner = !shareInfo || shareInfo.role === 'owner';
-  const canEditPlaylist = !shareInfo || shareInfo.canEdit;
-  const isMember = !!shareInfo && (shareInfo.role === 'editor' || shareInfo.role === 'viewer');
   const changed = () => {
     persistLocalPlaylists();
     render();
@@ -2289,21 +2127,8 @@ function playlistView(id) {
       h('a', { class: 'btn btn-small btn-ghost back-link', href: '#/playlists' }, '‹ Playlists')),
     h('div', { class: 'playlist-title-row' },
       h('h1', { class: 'view-title playlist-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
-      playlistMenu(playlist, ctx, {
-        canRename: canEditPlaylist,
-        canDelete: isOwner || shareInfo?.role === 'other',
-        deleteMessage: shareInfo?.isShared
-          ? `Delete “${playlist.name}” for everyone it is shared with? This cannot be undone.`
-          : undefined,
-      })),
+      playlistMenu(playlist, ctx)),
   );
-  if (shareInfo?.isShared) {
-    wrap.append(h('p', { class: 'hint shared-playlist-info' },
-      isMember
-        ? `Shared playlist${shareInfo.ownerEmail ? ` · owner ${shareInfo.ownerEmail}` : ''}`
-          + (shareInfo.role === 'viewer' ? ' · view only' : ' · changes apply to everyone')
-        : `Shared with ${shareInfo.memberCount} ${shareInfo.memberCount === 1 ? 'person' : 'people'} · changes apply to everyone`));
-  }
   // One tidy row: Add song / Add note, then Share + Print icon buttons.
   const sharePlaylist = () => {
     const { url, tooLong } = playlistShareUrl(location.href, playlist);
@@ -2316,32 +2141,10 @@ function playlistView(id) {
   };
   wrap.append(
     h('div', { class: 'playlist-actions-row' },
-      canEditPlaylist ? playlistBar(playlist, ctx, scope) : null,
-      signedIn && isOwner
-        ? h('button', {
-            type: 'button', class: 'btn btn-small',
-            onclick: () => shareWithPeopleDialog(playlist),
-          }, 'Share with people')
-        : null,
-      isMember
-        ? h('button', {
-            type: 'button', class: 'btn btn-small btn-ghost',
-            onclick: async () => {
-              const ok = await confirmDialog({
-                title: 'Leave shared playlist?',
-                message: `Leave “${playlist.name}”? It stays for everyone else; you will no longer see it.`,
-                confirmLabel: 'Leave', danger: true,
-              });
-              if (!ok) return;
-              location.hash = '#/playlists';
-              await playlistSync.leave(playlist.id);
-              render();
-            },
-          }, 'Leave')
-        : null,
+      playlistBar(playlist, ctx, scope),
       h('button', {
         type: 'button', class: 'btn song-icon-btn playlist-action-icon-btn',
-        'aria-label': 'Share link (copy of playlist)', title: 'Share link', onclick: sharePlaylist,
+        'aria-label': 'Share playlist', title: 'Share playlist', onclick: sharePlaylist,
       }, shareIcon()),
       h('button', {
         type: 'button', class: 'btn song-icon-btn playlist-action-icon-btn',
@@ -2359,12 +2162,10 @@ function playlistView(id) {
     if (isPlaylistNote(item)) {
       list.append(
         h('div', { class: 'song-card playlist-item playlist-note-item' },
-          canEditPlaylist ? playlistRemoveButton(playlist, i, ctx) : null,
-          canEditPlaylist
-            ? playlistNoteButton(playlist, i, ctx)
-            : h('span', { class: 'playlist-note-text', dir: 'auto' }, item.text || ''),
+          playlistRemoveButton(playlist, i, ctx),
+          playlistNoteButton(playlist, i, ctx),
           playlistNoteOpenButton(playlist, i),
-          canEditPlaylist ? playlistDragHandle(playlist, i, ctx) : null),
+          playlistDragHandle(playlist, i, ctx)),
       );
       return;
     }
@@ -2374,10 +2175,10 @@ function playlistView(id) {
     if (!song) {
       list.append(
         h('div', { class: 'song-card song-card-missing playlist-item' },
-          canEditPlaylist ? playlistRemoveButton(playlist, i, ctx, '(song no longer in library)') : null,
+          playlistRemoveButton(playlist, i, ctx, '(song no longer in library)'),
           h('span', { class: 'song-card-main playlist-item-title' },
             h('span', { class: 'song-card-title' }, '(song no longer in library)')),
-          canEditPlaylist ? playlistDragHandle(playlist, i, ctx) : null),
+          playlistDragHandle(playlist, i, ctx)),
       );
       return;
     }
@@ -2386,8 +2187,8 @@ function playlistView(id) {
     const row = h(
       'div',
       { class: 'song-card playlist-item' },
-      canEditPlaylist ? playlistRemoveButton(playlist, i, ctx, song.title || '(untitled)') : null,
-      showChords() && canEditPlaylist ? playlistKeyPill(playlist, i, song, ctx) : null,
+      playlistRemoveButton(playlist, i, ctx, song.title || '(untitled)'),
+      showChords() ? playlistKeyPill(playlist, i, song, ctx) : null,
       h(
         'a',
         {
@@ -2403,7 +2204,7 @@ function playlistView(id) {
           h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
         ),
       ),
-      canEditPlaylist ? playlistDragHandle(playlist, i, ctx) : null,
+      playlistDragHandle(playlist, i, ctx),
     );
     list.append(row);
   });
@@ -2887,7 +2688,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     if (reloadingForUpdate) return;
     // Never yank the page away from an unsaved editor draft; the reload
     // happens on the next navigation once the draft is resolved.
-    if (hasUnsavedEditorChanges() || isModalOpen()) {
+    if (hasUnsavedEditorChanges()) {
       updateReloadPending = true;
       saveStatus = 'Update ready — it will apply when you finish editing';
       renderHeader();
@@ -2905,7 +2706,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
   // Exposed for the hashchange handler: apply a deferred update reload
   // once no dirty draft is in the way.
   maybeReloadForUpdate = () => {
-    if (updateReloadPending && !hasUnsavedEditorChanges() && !isModalOpen()) {
+    if (updateReloadPending && !hasUnsavedEditorChanges()) {
       updateReloadPending = false;
       reloadForUpdate();
     }
@@ -2942,9 +2743,6 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
       });
       const checkForUpdate = () => reg.update().catch(() => {});
       checkForUpdate();
-      setInterval(() => {
-        if (document.visibilityState === 'visible' && navigator.onLine) checkForUpdate();
-      }, 60000);
       // Returning to the tab is when a stale UI is most noticeable:
       // check again whenever it becomes visible / regains focus.
       document.addEventListener('visibilitychange', () => {
@@ -2974,15 +2772,5 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     }
   });
 }
-
-// Instant updates without close/reopen: while the app is visible and
-// online, poll the library (~25s; guarded + compare-before-render in
-// refreshLibraryIfChanged) and poke playlist sync as a Realtime
-// fallback. Pauses automatically when hidden/offline.
-setInterval(() => {
-  if (document.visibilityState !== 'visible' || !navigator.onLine) return;
-  refreshLibraryIfChanged();
-  playlistSync?.poke();
-}, 25000);
 
 loadAll();

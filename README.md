@@ -150,21 +150,15 @@ viewers but still receive every song update.
 
 ### Playlists
 
-Playlists are **personal to each account** unless shared. Signed in,
-they sync across that person's devices via Supabase (`playlists` /
-`playlist_items`, row-level security): create, rename,
+Playlists are **personal to each account**. Signed in, they sync
+across that person's devices via Supabase (`playlists` /
+`playlist_items`, row-level security own-row only): create, rename,
 delete, add/remove/reorder songs, notes between songs, and each
 song's playing key (including "Save key … to my playlist") all sync.
 Guests keep local-only playlists exactly as before. The device copy
 is the offline mirror — everything works with no reception, changes
 made offline replay on reconnect, and the Playlists header / sidebar
-Account section shows a quiet Synced / Syncing / Offline status;
-a sync error shows its brief reason there too. A local playlist
-stranded on another account's mapping by account switching (e.g. a
-rename made on that copy) is recovered automatically: it re-maps to
-the matching playlist the signed-in account owns, or re-homes to a
-fresh owned copy, instead of failing every sync with an ownership
-error. One playlist's push failure never blocks the others.
+Account section shows a quiet Synced / Syncing / Offline status.
 
 First sign-in uploads the device's existing playlists and merges
 with the account's: an exact name+contents match is the same
@@ -176,30 +170,6 @@ Share-link imports save to the account when signed in. Clearing the
 browser's site data deletes that device's mirror (signed-in playlists
 re-pull from the account). View preferences (theme, text/chord sizes,
 chord colour, stage zoom, wake lock) remain per-device, intentionally.
-
-**Shared playlists:** a signed-in owner taps "Share with people" on a
-playlist and invites by email, choosing Can edit (default) or View
-only per person. Existing users become members immediately; others
-get a pending invite claimed automatically when they sign in with
-that email. Editor changes (songs, order, keys, notes, rename) apply
-to everyone, offline edits replay like personal sync, and concurrent
-edits are last-write-wins per playlist. Viewers are read-only (UI and
-RLS). Owner delete removes it for everyone; a member's Leave, or the
-owner removing them, drops only that member. Requires running
-`supabase/shared-playlists.sql` once in the Supabase SQL editor
-(folded into `schema.sql` for fresh installs); before that, the app
-falls back to personal sync only. **Only the owner can add/remove
-people or change roles** (UI hides Share with people from members;
-RLS/RPCs enforce it server-side; members can only leave).
-
-**Instant updates (no close/reopen):** signed-in devices subscribe
-to Supabase Realtime on the playlist tables, so shared-playlist
-changes appear within moments; a 25s visible-app poll of
-`library.json` + playlist sync covers song edits from other devices
-and acts as the Realtime fallback, and the service worker checks
-for new app versions every minute while visible (reload deferred
-while editing or a dialog is open). Polling pauses when hidden or
-offline, and library swaps preserve scroll position.
 
 ## Offline behaviour
 
