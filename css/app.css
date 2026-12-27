@@ -1466,3 +1466,17 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .people-card, .activity-card { align-items: center; gap: 0.6rem; flex-wrap: wrap; }
 .people-role-select { min-height: 44px; }
 .people-status { margin: 0.5rem 0; }
+
+/* Shared playlists */
+.badge-shared { background: var(--accent); color: var(--accent-text); flex: 0 0 auto; }
+.shared-playlist-info { margin: -0.3rem 0 0.7rem; }
+.playlist-actions-row { flex-wrap: wrap; }
+.share-invite-row { display: flex; gap: 0.45rem; flex-wrap: wrap; margin: 0.6rem 0; }
+.share-invite-row .field-input[type="email"] { flex: 1 1 12rem; min-width: 0; }
+.share-role-select { flex: 0 0 auto; width: auto; }
+.share-people-heading { margin: 0.9rem 0 0.4rem; font-size: 1rem; }
+.share-person-row {
+  display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;
+  padding: 0.45rem 0; border-top: 1px solid var(--border);
+}
+.share-person-email { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }

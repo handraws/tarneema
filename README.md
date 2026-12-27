@@ -150,9 +150,9 @@ viewers but still receive every song update.
 
 ### Playlists
 
-Playlists are **personal to each account**. Signed in, they sync
-across that person's devices via Supabase (`playlists` /
-`playlist_items`, row-level security own-row only): create, rename,
+Playlists are **personal to each account** unless shared. Signed in,
+they sync across that person's devices via Supabase (`playlists` /
+`playlist_items`, row-level security): create, rename,
 delete, add/remove/reorder songs, notes between songs, and each
 song's playing key (including "Save key … to my playlist") all sync.
 Guests keep local-only playlists exactly as before. The device copy
@@ -170,6 +170,19 @@ Share-link imports save to the account when signed in. Clearing the
 browser's site data deletes that device's mirror (signed-in playlists
 re-pull from the account). View preferences (theme, text/chord sizes,
 chord colour, stage zoom, wake lock) remain per-device, intentionally.
+
+**Shared playlists:** a signed-in owner taps "Share with people" on a
+playlist and invites by email, choosing Can edit (default) or View
+only per person. Existing users become members immediately; others
+get a pending invite claimed automatically when they sign in with
+that email. Editor changes (songs, order, keys, notes, rename) apply
+to everyone, offline edits replay like personal sync, and concurrent
+edits are last-write-wins per playlist. Viewers are read-only (UI and
+RLS). Owner delete removes it for everyone; a member's Leave, or the
+owner removing them, drops only that member. Requires running
+`supabase/shared-playlists.sql` once in the Supabase SQL editor
+(folded into `schema.sql` for fresh installs); before that, the app
+falls back to personal sync only.
 
 ## Offline behaviour
 

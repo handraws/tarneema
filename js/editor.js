@@ -1623,7 +1623,9 @@ export function playlistNoteOpenButton(playlist, index) {
 }
 
 /** ⋮ menu next to the playlist name: Rename / Delete playlist. */
-export function playlistMenu(playlist, ctx) {
+export function playlistMenu(playlist, ctx, options = {}) {
+  const canRename = options.canRename !== false;
+  const canDelete = options.canDelete !== false;
   const menu = h('div', { class: 'playlist-menu', role: 'menu', hidden: true });
   const close = () => {
     menu.hidden = true;
@@ -1639,7 +1641,7 @@ export function playlistMenu(playlist, ctx) {
     role: 'menuitem',
     onclick: async () => { close(); await onclick(); },
   }, label);
-  menu.append(
+  if (canRename) menu.append(
     item('Rename', false, async () => {
       const name = await promptText({ title: 'Rename playlist', label: 'Playlist name', value: playlist.name });
       if (name && name.trim()) {
@@ -1647,11 +1649,12 @@ export function playlistMenu(playlist, ctx) {
         playlistChanged(ctx);
         ctx.rerender();
       }
-    }),
+    }));
+  if (canDelete) menu.append(
     item('Delete playlist', true, async () => {
       const ok = await confirmDialog({
         title: 'Delete playlist?',
-        message: `Delete “${playlist.name}” from this device? The songs themselves stay in the library.`,
+        message: options.deleteMessage || `Delete “${playlist.name}” from this device? The songs themselves stay in the library.`,
         confirmLabel: 'Delete playlist',
         danger: true,
       });
@@ -2024,7 +2027,10 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
  * always into this device's own playlists (admin included).
  */
 export async function addToPlaylistDialog(song, ctx) {
-  const groups = pickerTargets({ local: ctx.localPlaylists || [] });
+  const groups = pickerTargets({
+    // View-only shared playlists can't take new songs.
+    local: (ctx.localPlaylists || []).filter((p) => ctx.canEditPlaylist?.(p) !== false),
+  });
   let closeModal = () => {};
 
   const createAndAdd = async () => {

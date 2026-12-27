@@ -454,6 +454,7 @@ const ctx = {
     return localPlaylists;
   },
   persistLocalPlaylists,
+  canEditPlaylist: (playlist) => playlistSync?.shareInfo(playlist.id)?.canEdit !== false,
   rerender: () => render(),
   rerenderHeader: () => renderHeader(),
   navigate: (hash) => {
@@ -1927,7 +1928,8 @@ function songViewEl(id, params) {
       `${songNumber} of ${totalSongs}`);
     // Playing-key save: playlists are this-device only, so anyone can
     // save the playing key locally; it never syncs anywhere.
-    if (showChords() && item && songView.transpose !== normalizeTranspose(item.transpose)) {
+    if (showChords() && item && ctx.canEditPlaylist(playlist)
+        && songView.transpose !== normalizeTranspose(item.transpose)) {
       bar.append(
         h(
           'button',
@@ -2027,14 +2029,25 @@ function noteViewEl(params) {
 // Playlists views
 // ---------------------------------------------------------------------------
 
+function playlistShareLabel(playlist) {
+  const info = playlistSync?.shareInfo(playlist.id);
+  if (!info?.isShared) return null;
+  if (info.role === 'viewer') return 'Shared · view only';
+  if (info.role === 'editor') return 'Shared · you can edit';
+  return `Shared with ${info.memberCount} ${info.memberCount === 1 ? 'person' : 'people'}`;
+}
+
 function playlistCard(playlist) {
+  const shareLabel = playlistShareLabel(playlist);
   return h(
     'a',
     { class: 'song-card', href: `#/playlist/${encodeURIComponent(playlist.id)}` },
     h('span', { class: 'song-card-main' },
       h('span', { class: 'song-card-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
       h('span', { class: 'song-card-sub' },
-        `${playlistSongCount(playlist.items)} song${playlistSongCount(playlist.items) === 1 ? '' : 's'}`)),
+        `${playlistSongCount(playlist.items)} song${playlistSongCount(playlist.items) === 1 ? '' : 's'}`
+        + (shareLabel ? ` · ${shareLabel}` : ''))),
+    shareLabel ? h('span', { class: 'badge badge-shared' }, 'Shared') : null,
     h('span', { class: 'song-card-meta' }, '›'),
   );
 }
@@ -2106,6 +2119,125 @@ function playlistsView() {
   return wrap;
 }
 
+/** Owner sharing dialog: invite by email (editor/viewer), see members
+ *  and pending invites, change roles, remove/revoke. No toasts —
+ *  status line inside the dialog. */
+async function shareWithPeopleDialog(playlist) {
+  const status = h('p', { class: 'hint', 'aria-live': 'polite' }, '');
+  const listEl = h('div', { class: 'share-people-list' }, h('p', { class: 'hint' }, 'Loading…'));
+  const emailInput = h('input', {
+    class: 'field-input', type: 'email', autocomplete: 'email',
+    placeholder: 'name@example.com', dir: 'ltr', inputmode: 'email',
+    'aria-label': 'Email to share with',
+  });
+  const roleSelect = h('select', { class: 'field-input share-role-select', 'aria-label': 'Access level' },
+    h('option', { value: 'editor' }, 'Can edit'),
+    h('option', { value: 'viewer' }, 'View only'));
+
+  const refreshList = async () => {
+    try {
+      const { members, invites } = await playlistSync.listSharing(playlist.id);
+      const rows = [];
+      for (const m of members) {
+        const sel = h('select', { class: 'field-input share-role-select', 'aria-label': `Access for ${m.email || ''}` },
+          h('option', { value: 'editor' }, 'Can edit'),
+          h('option', { value: 'viewer' }, 'View only'));
+        sel.value = m.role === 'viewer' ? 'viewer' : 'editor';
+        sel.addEventListener('change', async () => {
+          status.textContent = 'Saving…';
+          try {
+            await playlistSync.setMemberRole(playlist.id, m.user_id, sel.value);
+            status.textContent = 'Access updated.';
+          } catch { status.textContent = 'Could not update — check your connection.'; }
+          render();
+        });
+        rows.push(h('div', { class: 'share-person-row' },
+          h('span', { class: 'share-person-email', dir: 'ltr' }, m.email || '(member)'),
+          sel,
+          h('button', {
+            type: 'button', class: 'btn btn-small btn-ghost',
+            onclick: async () => {
+              const ok = await confirmDialog({
+                title: 'Remove person?',
+                message: `Remove ${m.email || 'this person'} from “${playlist.name}”? They will no longer see it.`,
+                confirmLabel: 'Remove', danger: true,
+              });
+              if (!ok) return;
+              try {
+                await playlistSync.removeMember(playlist.id, m.user_id);
+                status.textContent = 'Removed.';
+              } catch { status.textContent = 'Could not remove — check your connection.'; }
+              await refreshList(); render();
+            },
+          }, 'Remove')));
+      }
+      for (const inv of invites) {
+        rows.push(h('div', { class: 'share-person-row' },
+          h('span', { class: 'share-person-email', dir: 'ltr' },
+            `${inv.email} · invited (${inv.role === 'viewer' ? 'view only' : 'can edit'})`),
+          h('button', {
+            type: 'button', class: 'btn btn-small btn-ghost',
+            onclick: async () => {
+              try {
+                await playlistSync.revokeInvite(playlist.id, inv.id);
+                status.textContent = 'Invite cancelled.';
+              } catch { status.textContent = 'Could not cancel — check your connection.'; }
+              await refreshList(); render();
+            },
+          }, 'Cancel invite')));
+      }
+      listEl.replaceChildren(...(rows.length
+        ? rows
+        : [h('p', { class: 'hint' }, 'Not shared with anyone yet.')]));
+    } catch {
+      listEl.replaceChildren(h('p', { class: 'hint' },
+        'Sharing is unavailable right now — check your connection and try again.'));
+    }
+  };
+
+  const inviteBtn = h('button', {
+    type: 'button', class: 'btn btn-primary',
+    onclick: async () => {
+      const email = emailInput.value.trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+        status.textContent = 'Enter a valid email address.';
+        emailInput.focus();
+        return;
+      }
+      inviteBtn.disabled = true;
+      status.textContent = 'Sharing…';
+      try {
+        const res = await playlistSync.invite(playlist.id, email, roleSelect.value);
+        status.textContent = res?.status === 'member'
+          ? `Shared with ${email} — it will appear in their Playlists.`
+          : `Invite saved for ${email} — they get access automatically when they sign in with that email.`;
+        emailInput.value = '';
+        await refreshList();
+        render();
+      } catch (err) {
+        status.textContent = /owner/i.test(err?.message || '')
+          ? 'Only the playlist owner can share it.'
+          : 'Could not share — check your connection and try again.';
+      } finally { inviteBtn.disabled = false; }
+    },
+  }, 'Invite');
+
+  const body = h('div', { class: 'share-people-dialog' },
+    h('p', { class: 'modal-message' },
+      'People you share with see this playlist in their Playlists. '
+      + '“Can edit” changes apply to everyone; “View only” cannot change it.'),
+    h('div', { class: 'share-invite-row' }, emailInput, roleSelect, inviteBtn),
+    status,
+    h('h3', { class: 'share-people-heading' }, 'Shared with'),
+    listEl);
+  void refreshList();
+  await openModal({
+    title: `Share “${playlist.name}”`,
+    body,
+    actions: [{ label: 'Done', kind: 'primary', onClick: (close) => close(true) }],
+  });
+}
+
 function playlistView(id) {
   const found = findPlaylist(id);
   const wrap = h('div', { class: 'view playlist-view' });
@@ -2118,6 +2250,11 @@ function playlistView(id) {
   }
   const { playlist } = found;
   const scope = 'local';
+  const shareInfo = playlistSync?.shareInfo(playlist.id) || null;
+  const signedIn = account?.state?.status === 'signed-in';
+  const isOwner = !shareInfo || shareInfo.role === 'owner';
+  const canEditPlaylist = !shareInfo || shareInfo.canEdit;
+  const isMember = !!shareInfo && shareInfo.role !== 'owner';
   const changed = () => {
     persistLocalPlaylists();
     render();
@@ -2127,8 +2264,21 @@ function playlistView(id) {
       h('a', { class: 'btn btn-small btn-ghost back-link', href: '#/playlists' }, '‹ Playlists')),
     h('div', { class: 'playlist-title-row' },
       h('h1', { class: 'view-title playlist-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
-      playlistMenu(playlist, ctx)),
+      playlistMenu(playlist, ctx, {
+        canRename: canEditPlaylist,
+        canDelete: isOwner,
+        deleteMessage: shareInfo?.isShared
+          ? `Delete “${playlist.name}” for everyone it is shared with? This cannot be undone.`
+          : undefined,
+      })),
   );
+  if (shareInfo?.isShared) {
+    wrap.append(h('p', { class: 'hint shared-playlist-info' },
+      isMember
+        ? `Shared playlist${shareInfo.ownerEmail ? ` · owner ${shareInfo.ownerEmail}` : ''}`
+          + (shareInfo.role === 'viewer' ? ' · view only' : ' · changes apply to everyone')
+        : `Shared with ${shareInfo.memberCount} ${shareInfo.memberCount === 1 ? 'person' : 'people'} · changes apply to everyone`));
+  }
   // One tidy row: Add song / Add note, then Share + Print icon buttons.
   const sharePlaylist = () => {
     const { url, tooLong } = playlistShareUrl(location.href, playlist);
@@ -2141,10 +2291,32 @@ function playlistView(id) {
   };
   wrap.append(
     h('div', { class: 'playlist-actions-row' },
-      playlistBar(playlist, ctx, scope),
+      canEditPlaylist ? playlistBar(playlist, ctx, scope) : null,
+      signedIn && isOwner
+        ? h('button', {
+            type: 'button', class: 'btn btn-small',
+            onclick: () => shareWithPeopleDialog(playlist),
+          }, 'Share with people')
+        : null,
+      isMember
+        ? h('button', {
+            type: 'button', class: 'btn btn-small btn-ghost',
+            onclick: async () => {
+              const ok = await confirmDialog({
+                title: 'Leave shared playlist?',
+                message: `Leave “${playlist.name}”? It stays for everyone else; you will no longer see it.`,
+                confirmLabel: 'Leave', danger: true,
+              });
+              if (!ok) return;
+              location.hash = '#/playlists';
+              await playlistSync.leave(playlist.id);
+              render();
+            },
+          }, 'Leave')
+        : null,
       h('button', {
         type: 'button', class: 'btn song-icon-btn playlist-action-icon-btn',
-        'aria-label': 'Share playlist', title: 'Share playlist', onclick: sharePlaylist,
+        'aria-label': 'Share link (copy of playlist)', title: 'Share link', onclick: sharePlaylist,
       }, shareIcon()),
       h('button', {
         type: 'button', class: 'btn song-icon-btn playlist-action-icon-btn',
@@ -2162,10 +2334,12 @@ function playlistView(id) {
     if (isPlaylistNote(item)) {
       list.append(
         h('div', { class: 'song-card playlist-item playlist-note-item' },
-          playlistRemoveButton(playlist, i, ctx),
-          playlistNoteButton(playlist, i, ctx),
+          canEditPlaylist ? playlistRemoveButton(playlist, i, ctx) : null,
+          canEditPlaylist
+            ? playlistNoteButton(playlist, i, ctx)
+            : h('span', { class: 'playlist-note-text', dir: 'auto' }, item.text || ''),
           playlistNoteOpenButton(playlist, i),
-          playlistDragHandle(playlist, i, ctx)),
+          canEditPlaylist ? playlistDragHandle(playlist, i, ctx) : null),
       );
       return;
     }
@@ -2175,10 +2349,10 @@ function playlistView(id) {
     if (!song) {
       list.append(
         h('div', { class: 'song-card song-card-missing playlist-item' },
-          playlistRemoveButton(playlist, i, ctx, '(song no longer in library)'),
+          canEditPlaylist ? playlistRemoveButton(playlist, i, ctx, '(song no longer in library)') : null,
           h('span', { class: 'song-card-main playlist-item-title' },
             h('span', { class: 'song-card-title' }, '(song no longer in library)')),
-          playlistDragHandle(playlist, i, ctx)),
+          canEditPlaylist ? playlistDragHandle(playlist, i, ctx) : null),
       );
       return;
     }
@@ -2187,8 +2361,8 @@ function playlistView(id) {
     const row = h(
       'div',
       { class: 'song-card playlist-item' },
-      playlistRemoveButton(playlist, i, ctx, song.title || '(untitled)'),
-      showChords() ? playlistKeyPill(playlist, i, song, ctx) : null,
+      canEditPlaylist ? playlistRemoveButton(playlist, i, ctx, song.title || '(untitled)') : null,
+      showChords() && canEditPlaylist ? playlistKeyPill(playlist, i, song, ctx) : null,
       h(
         'a',
         {
@@ -2204,7 +2378,7 @@ function playlistView(id) {
           h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
         ),
       ),
-      playlistDragHandle(playlist, i, ctx),
+      canEditPlaylist ? playlistDragHandle(playlist, i, ctx) : null,
     );
     list.append(row);
   });

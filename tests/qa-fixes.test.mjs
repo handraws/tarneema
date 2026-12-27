@@ -662,7 +662,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v62'/);
+  assert.match(sw, /CACHE_VERSION = 'v63'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -1401,11 +1401,11 @@ test('38 song header: Edit/Share/Print in overflow, slim nav, playlist row', () 
   assert.match(app, /`\$\{songNumber\} of \$\{totalSongs\}`/, 'nav shows count only, no playlist name repeat');
   assert.doesNotMatch(app, /playlist\.name\} · \$\{songNumber\}/);
   assert.match(app, /playlist-actions-row/, 'playlist Add/Share/Print share one row');
-  assert.match(app, /'aria-label': 'Share playlist'/);
+  assert.match(app, /'aria-label': 'Share link \(copy of playlist\)'/);
   assert.match(css, /\.song-controls \{\s*flex-wrap: nowrap/);
   assert.match(css, /\.overflow-menu-item \{\s*min-height: 44px/);
   assert.match(css, /\.playlist-nav-btn \{\s*flex-direction: row/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v62'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v63'/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1441,14 +1441,14 @@ test('39 controls row: modelled widths 320/360/390/430 all fit page padding', ()
     const total = transpose + view + icons + gaps;
     assert.ok(total <= content, `${w}px: controls ${total} <= content ${content}`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v62'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v63'/);
 });
 
 test('40 playlist page: Share/Print are icon buttons next to Add note, no overflow', () => {
   const app = read('js/app.js');
   const css = read('css/app.css');
   assert.doesNotMatch(app, /ariaLabel: 'Playlist actions'/);
-  assert.match(app, /'aria-label': 'Share playlist', title: 'Share playlist', onclick: sharePlaylist/);
+  assert.match(app, /'aria-label': 'Share link \(copy of playlist\)', title: 'Share link', onclick: sharePlaylist/);
   assert.match(app, /'aria-label': 'Print \/ PDF', title: 'Print \/ PDF'/);
   assert.match(app, /function shareIcon\(\)/);
   assert.match(app, /function printIcon\(\)/);
@@ -1463,5 +1463,5 @@ test('40 playlist page: Share/Print are icon buttons next to Add note, no overfl
   for (const [w, content, a, b, icons, gaps] of tiers) {
     assert.ok(a + b + icons + gaps <= content, `${w}px playlist row fits`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v62'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v63'/);
 });

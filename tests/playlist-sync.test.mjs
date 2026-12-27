@@ -31,18 +31,76 @@ function memoryStorage() {
 function fakeServer() {
   const playlists = new Map();
   const items = new Map();
+  const members = new Map(); // `${playlist_id}:${user_id}` -> row
+  const invites = new Map();
+  const users = new Map(); // userId -> email
   let clock = Date.parse('2026-12-27T00:00:00Z');
   const stamp = () => new Date(clock += 1000).toISOString();
   return {
-    playlists, items,
-    async rest(pathname, { method = 'GET', body } = {}) {
+    playlists, items, members, invites, users,
+    async rest(pathname, { method = 'GET', body, uid } = {}) {
       const [table, query = ''] = pathname.replace('/rest/v1/', '').split('?');
       const params = new URLSearchParams(query);
+      const readable = (pid) => !uid
+        || playlists.get(pid)?.owner_id === uid
+        || members.has(`${pid}:${uid}`);
+      if (method === 'POST' && table === 'rpc/claim_playlist_invites') {
+        const email = users.get(uid);
+        let n = 0;
+        for (const inv of [...invites.values()]) {
+          if (inv.email !== email) continue;
+          members.set(`${inv.playlist_id}:${uid}`,
+            { playlist_id: inv.playlist_id, user_id: uid, email, role: inv.role });
+          invites.delete(inv.id); n += 1;
+        }
+        return n;
+      }
+      if (method === 'POST' && table === 'rpc/invite_to_playlist') {
+        const pl = playlists.get(body.p_playlist_id);
+        if (!pl || pl.owner_id !== uid) throw new Error('Only the playlist owner can invite people');
+        const target = [...users.entries()].find(([, e]) => e === body.p_email);
+        if (target) {
+          members.set(`${pl.id}:${target[0]}`,
+            { playlist_id: pl.id, user_id: target[0], email: body.p_email, role: body.p_role });
+          return [{ status: 'member', email: body.p_email, role: body.p_role }];
+        }
+        const id = `invite-${invites.size + 1}`;
+        invites.set(id, { id, playlist_id: pl.id, email: body.p_email, role: body.p_role });
+        return [{ status: 'invited', email: body.p_email, role: body.p_role }];
+      }
       if (method === 'GET' && table === 'playlists') {
-        return [...playlists.values()].map((r) => ({ ...r }));
+        return [...playlists.values()].filter((r) => readable(r.id)).map((r) => ({ ...r }));
       }
       if (method === 'GET' && table === 'playlist_items') {
-        return [...items.values()].map((r) => ({ ...r }));
+        return [...items.values()].filter((r) => readable(r.playlist_id)).map((r) => ({ ...r }));
+      }
+      if (method === 'GET' && table === 'playlist_members') {
+        const pid = params.get('playlist_id')?.replace('eq.', '');
+        return [...members.values()]
+          .filter((m) => !pid || m.playlist_id === pid)
+          .filter((m) => !uid || m.user_id === uid || playlists.get(m.playlist_id)?.owner_id === uid)
+          .map((r) => ({ ...r }));
+      }
+      if (method === 'GET' && table === 'playlist_invites') {
+        const pid = params.get('playlist_id')?.replace('eq.', '');
+        return [...invites.values()].filter((i) => !pid || i.playlist_id === pid).map((r) => ({ ...r }));
+      }
+      if (method === 'DELETE' && table === 'playlist_members') {
+        const pid = params.get('playlist_id')?.replace('eq.', '');
+        const target = params.get('user_id')?.replace('eq.', '');
+        members.delete(`${pid}:${target}`);
+        return null;
+      }
+      if (method === 'DELETE' && table === 'playlist_invites') {
+        invites.delete(params.get('id')?.replace('eq.', ''));
+        return null;
+      }
+      if (method === 'PATCH' && table === 'playlist_members') {
+        const pid = params.get('playlist_id')?.replace('eq.', '');
+        const target = params.get('user_id')?.replace('eq.', '');
+        const row = members.get(`${pid}:${target}`);
+        if (row) members.set(`${pid}:${target}`, { ...row, ...body });
+        return null;
       }
       if (method === 'POST' && table === 'playlists') {
         for (const row of body) {
@@ -77,13 +135,14 @@ function fakeServer() {
   };
 }
 
-function device(server, initialPlaylists, { online = true, nowStart = Date.parse('2026-12-27T01:00:00Z') } = {}) {
+function device(server, initialPlaylists, { online = true, nowStart = Date.parse('2026-12-27T01:00:00Z'), userId = 'user-1', email = 'owner@example.com' } = {}) {
+  server.users.set(userId, email);
   let local = structuredClone(initialPlaylists);
   let clock = nowStart;
   const account = {
-    state: { status: 'signed-in', user: { id: 'user-1' } },
-    userId: () => 'user-1',
-    rest: server.rest,
+    state: { status: 'signed-in', user: { id: userId } },
+    userId: () => userId,
+    rest: (path, opts) => server.rest(path, { ...opts, uid: userId }),
   };
   const sync = createPlaylistSync({
     account,
@@ -244,7 +303,7 @@ test('guest never syncs; app wiring + SW precache present', async () => {
   assert.match(app, /playlistSync\?\.poke\(\)/);
   assert.match(app, /synced to your account across your devices/);
   assert.match(read('sw.js'), /js\/playlist-sync\.js/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v62'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v63'/);
 });
 
 test('sync before local mirror loads never tombstones playlists', async () => {
@@ -266,4 +325,113 @@ test('sync before local mirror loads never tombstones playlists', async () => {
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'not-ready');
   assert.equal(server.playlists.get(row.id).deleted_at, null);
+});
+
+test('shared: editor member edits reach owner; badge info correct', async () => {
+  const server = fakeServer();
+  const owner = device(server, [sunday]);
+  await owner.sync.syncNow();
+  const member = device(server, [], { userId: 'user-2', email: 'band@example.com' });
+  const res = await owner.sync.invite('local-aaa', 'band@example.com', 'editor');
+  assert.equal(res.status, 'member');
+  assert.equal(owner.sync.shareInfo('local-aaa').isShared, true);
+  assert.equal(owner.sync.shareInfo('local-aaa').memberCount, 1);
+
+  await member.sync.syncNow();
+  assert.equal(member.local.length, 1);
+  const info = member.sync.shareInfo(member.local[0].id);
+  assert.equal(info.role, 'editor');
+  assert.equal(info.isShared, true);
+
+  member.advance(60_000);
+  member.change((local) => {
+    local[0].name = 'Sunday (band edit)';
+    local[0].items.push({ songId: 30, transpose: 1 });
+  });
+  await member.sync.syncNow();
+  await owner.sync.syncNow();
+  assert.equal(owner.local[0].name, 'Sunday (band edit)');
+  assert.equal(owner.local[0].items.length, 4);
+  // Owner identity untouched by member push.
+  assert.equal([...server.playlists.values()][0].owner_id, 'user-1');
+});
+
+test('shared: pending invite claimed automatically on sign-in', async () => {
+  const server = fakeServer();
+  const owner = device(server, [sunday]);
+  await owner.sync.syncNow();
+  const res = await owner.sync.invite('local-aaa', 'new@example.com', 'viewer');
+  assert.equal(res.status, 'invited');
+  assert.equal(server.invites.size, 1);
+  const newcomer = device(server, [], { userId: 'user-9', email: 'new@example.com' });
+  await newcomer.sync.syncNow();
+  assert.equal(server.invites.size, 0);
+  assert.equal(newcomer.local.length, 1);
+  assert.equal(newcomer.sync.shareInfo(newcomer.local[0].id).role, 'viewer');
+});
+
+test('shared: viewer edits never push and revert to remote', async () => {
+  const server = fakeServer();
+  const owner = device(server, [sunday]);
+  await owner.sync.syncNow();
+  const viewer = device(server, [], { userId: 'user-3', email: 'view@example.com' });
+  await owner.sync.invite('local-aaa', 'view@example.com', 'viewer');
+  await viewer.sync.syncNow();
+  viewer.change((local) => { local[0].name = 'Viewer hack'; local[0].items = []; });
+  await viewer.sync.syncNow();
+  assert.equal(viewer.local[0].name, 'Sunday');
+  assert.equal(viewer.local[0].items.length, 3);
+  await owner.sync.syncNow();
+  assert.equal(owner.local[0].name, 'Sunday');
+});
+
+test('shared: member leave and owner-remove drop only that member', async () => {
+  const server = fakeServer();
+  const owner = device(server, [sunday]);
+  await owner.sync.syncNow();
+  const a = device(server, [], { userId: 'user-2', email: 'a@example.com' });
+  const b = device(server, [], { userId: 'user-3', email: 'b@example.com' });
+  await owner.sync.invite('local-aaa', 'a@example.com', 'editor');
+  await owner.sync.invite('local-aaa', 'b@example.com', 'editor');
+  await a.sync.syncNow(); await b.sync.syncNow();
+
+  await a.sync.leave(a.local[0].id);
+  assert.equal(a.local.length, 0);
+  assert.equal([...server.playlists.values()][0].deleted_at ?? null, null);
+  await owner.sync.syncNow();
+  assert.equal(owner.local.length, 1, 'owner keeps playlist after member leaves');
+
+  await owner.sync.removeMember('local-aaa', 'user-3');
+  await b.sync.syncNow();
+  assert.equal(b.local.length, 0, 'removed member loses playlist, not re-uploaded');
+  assert.equal(server.playlists.size, 1);
+});
+
+test('shared: owner delete tombstones for members', async () => {
+  const server = fakeServer();
+  const owner = device(server, [sunday]);
+  await owner.sync.syncNow();
+  const member = device(server, [], { userId: 'user-2', email: 'band@example.com' });
+  await owner.sync.invite('local-aaa', 'band@example.com', 'editor');
+  await member.sync.syncNow();
+  owner.change((local) => { local.splice(0, 1); });
+  await owner.sync.syncNow();
+  await member.sync.syncNow();
+  assert.equal(member.local.length, 0);
+});
+
+test('shared schema + UI wiring present', () => {
+  const sql = read('supabase/shared-playlists.sql');
+  for (const needle of [
+    'create table if not exists public.playlist_members',
+    'create table if not exists public.playlist_invites',
+    'claim_playlist_invites', 'invite_to_playlist',
+    'can_read_playlist', 'can_edit_playlist',
+    'enable row level security',
+  ]) assert.match(sql, new RegExp(needle.replace(/[()]/g, '\\$&')));
+  assert.match(read('supabase/schema.sql'), /playlist_members/);
+  const app = read('js/app.js');
+  assert.match(app, /Share with people/);
+  assert.match(app, /badge-shared/);
+  assert.match(app, /Leave shared playlist/);
 });
