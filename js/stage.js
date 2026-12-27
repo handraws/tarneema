@@ -211,6 +211,10 @@ export function openStage(opts) {
     // Notes ignore the song zoom (a Fit-shrunk zoom must not shrink a note).
     content.style.setProperty('--lyric-size', `${isNote ? prefs.lyricSize : (prefs.lyricSize * zoom) / 100}px`);
     content.style.setProperty('--chord-size', `${(prefs.chordSize * zoom) / 100}px`);
+    // Chord colour chosen in View must carry into Full screen too
+    // (the stage lives outside the song container that sets it).
+    if (prefs.chordColor) content.style.setProperty('--chord-color', prefs.chordColor);
+    else content.style.removeProperty('--chord-color');
     zoomLabel.textContent = `${zoom}%`;
     slider.value = zoom;
   }
