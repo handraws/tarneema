@@ -84,6 +84,7 @@ import {
   markSongReady,
 } from './admin-tools.js';
 import { printSong, printPlaylist } from './print.js';
+import { createAccountClient, roleLabel } from './account.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -109,6 +110,9 @@ let duplicateGroups = []; // audit groups from data/duplicates.json (admin scree
 let duplicatesLoaded = false;
 let reviewCurrentId = null; // song shown in the admin review queue
 let reviewReturn = false; // Done editing from the queue returns to it
+let account = null; // Supabase account client; null until config loads,
+                    // disabled (no UI, no network) unless config.json
+                    // carries supabaseUrl + supabaseAnonKey
 
 const libraryState = { query: '', keys: [], keysOpen: false, status: '', limit: 200 };
 const songView = { key: '', transpose: 0, viewMenuOpen: false };
@@ -553,6 +557,15 @@ async function loadAll() {
     /* keep placeholder config -> local preview mode */
   }
 
+  // Accounts are optional and must never block the library: start the
+  // client (handles ?code= sign-in callback, restores session) in the
+  // background and re-render the header/sidebar when its state lands.
+  account = createAccountClient(config);
+  if (account.enabled) {
+    account.onChange(() => renderHeader());
+    account.init().catch(() => { /* init never throws; belt and braces */ });
+  }
+
   let fetched = null;
   try {
     fetched = normalizeLibrary(await fetchJSON('data/library.json'));
@@ -819,6 +832,93 @@ async function adminDialog() {
 }
 
 // ---------------------------------------------------------------------------
+// Account (optional Supabase sign-in; guest mode unchanged)
+// ---------------------------------------------------------------------------
+
+async function signInDialog() {
+  if (!account?.enabled) return;
+  const emailInput = h('input', {
+    class: 'field-input', type: 'email', autocomplete: 'email',
+    placeholder: 'you@example.com', dir: 'ltr', inputmode: 'email',
+  });
+  const statusEl = h('p', { class: 'form-error account-status', role: 'alert', 'aria-live': 'polite' });
+  const sendLink = async () => {
+    statusEl.textContent = 'Sending…';
+    const res = await account.sendMagicLink(emailInput.value);
+    statusEl.textContent = res.ok
+      ? 'Check your email for a sign-in link.'
+      : res.message;
+    return false; // keep dialog open so the message is readable
+  };
+  emailInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); sendLink(); }
+  });
+  const body = h(
+    'div', { class: 'account-dialog' },
+    h('p', { class: 'modal-message' },
+      'No account needed to view songs — an account syncs your playlists ' +
+      'and favourites across your devices.'),
+    h('button', {
+      type: 'button', class: 'btn account-google-btn',
+      onclick: async () => {
+        statusEl.textContent = 'Opening Google…';
+        try { await account.signInWithGoogle(); }
+        catch { statusEl.textContent = "Couldn't open Google sign-in — try the email link."; }
+      },
+    }, 'Continue with Google'),
+    h('p', { class: 'hint account-or' }, 'or'),
+    field('Email', emailInput),
+    statusEl,
+  );
+  await openModal({
+    title: 'Sign in',
+    body,
+    actions: [
+      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+      { label: 'Email me a sign-in link', kind: 'primary', onClick: sendLink },
+    ],
+  });
+}
+
+function accountSection() {
+  if (!account?.enabled) return null;
+  const { status, user, profile } = account.state;
+  const wrap = (children) => h(
+    'div', { class: 'sidebar-settings sidebar-account' },
+    h('h2', { class: 'sidebar-heading' }, 'Account'),
+    ...children,
+  );
+  if (status === 'signed-in' || (status === 'unavailable' && user)) {
+    const name = profile?.display_name
+      || user?.user_metadata?.full_name || user?.user_metadata?.name || '';
+    const email = profile?.email || user?.email || '';
+    return wrap([
+      h('div', { class: 'account-user' },
+        h('span', { class: 'account-name' }, name || email),
+        h('span', { class: 'badge badge-role' }, roleLabel(account.role)),
+      ),
+      name && email ? h('p', { class: 'hint account-email' }, email) : null,
+      status === 'unavailable'
+        ? h('p', { class: 'hint' }, 'Sync unavailable right now — songs and local playlists still work.')
+        : null,
+      h('button', {
+        type: 'button', class: 'btn sidebar-tool-btn',
+        onclick: async () => { await account.signOut(); renderHeader(); },
+      }, 'Sign out'),
+    ].filter(Boolean));
+  }
+  return wrap([
+    h('button', {
+      type: 'button', class: 'btn sidebar-tool-btn',
+      onclick: () => signInDialog(),
+    }, 'Sign in to sync playlists'),
+    status === 'unavailable'
+      ? h('p', { class: 'hint' }, 'Sync unavailable right now — songs and local playlists still work.')
+      : h('p', { class: 'hint' }, 'Optional. Viewing songs never needs an account.'),
+  ]);
+}
+
+// ---------------------------------------------------------------------------
 // Header
 // ---------------------------------------------------------------------------
 
@@ -1077,6 +1177,7 @@ function renderHeader() {
                     'Import loads a songs JSON file (e.g. prepared from new Drive sheets). Ask Muse to check Drive for new sheets.'),
                 )
               : null,
+            accountSection(),
             h('span', { class: 'sidebar-spacer' }),
             h(
               'button',

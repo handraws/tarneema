@@ -1438,3 +1438,14 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
   .song-view-btn { padding-inline: 0.35rem; font-size: 0.82rem; }
   .song-done-btn { padding-inline: 0.45rem; font-size: 0.85rem; }
 }
+
+/* Account (optional sign-in) */
+.sidebar-account .sidebar-tool-btn { width: 100%; min-height: 44px; margin-top: 0.5rem; }
+.account-user { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.account-name { font-weight: 600; overflow-wrap: anywhere; }
+.badge-role { background: var(--surface-2); color: var(--accent); border: 1px solid var(--border); }
+.account-email { margin: 0.25rem 0 0; overflow-wrap: anywhere; }
+.account-dialog { display: flex; flex-direction: column; gap: 0.7rem; }
+.account-google-btn { width: 100%; min-height: 48px; }
+.account-or { text-align: center; margin: 0; }
+.account-status { color: var(--muted); }

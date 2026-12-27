@@ -1,0 +1,356 @@
+// Tarneema accounts (Phase 1 scaffold): optional Supabase sign-in.
+//
+// Design rules from the accounts plan:
+// - Guest mode is first-class and unchanged. Accounts only ADD sync
+//   (later phase); nothing here may block first paint or song viewing.
+// - Disabled unless config.json carries supabaseUrl + supabaseAnonKey.
+//   With either empty, accountsEnabled() is false, no UI renders, and
+//   no network call is ever made — the app is byte-for-byte today's.
+// - Backend paused/unreachable degrades quietly: a small "Sync
+//   unavailable" note in the sidebar Account section, no toasts, and
+//   the library/playlists keep working from local storage.
+// - Minimal fetch client instead of vendoring supabase-js: the auth
+//   surface we need (Google OAuth, magic link, refresh, sign out,
+//   profile read) is a handful of REST calls, and PKCE keeps the
+//   OAuth callback in the query string (?code=…) so it never collides
+//   with the app's hash routing. No build step, nothing to precache.
+
+export const ROLES = ['viewer', 'contributor', 'editor', 'admin'];
+
+const SESSION_KEY = 'tarneema.account.session';
+const VERIFIER_KEY = 'tarneema.account.pkce-verifier';
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested)
+// ---------------------------------------------------------------------------
+
+/** Accounts are on only when both public config values are present. */
+export function accountsEnabled(config) {
+  return Boolean(
+    config &&
+      typeof config.supabaseUrl === 'string' &&
+      config.supabaseUrl.trim() &&
+      typeof config.supabaseAnonKey === 'string' &&
+      config.supabaseAnonKey.trim(),
+  );
+}
+
+export function normalizeRole(role) {
+  return ROLES.includes(role) ? role : 'viewer';
+}
+
+export function roleRank(role) {
+  return ROLES.indexOf(normalizeRole(role));
+}
+
+/**
+ * Permission matrix (plan §3.4). Client-side gating only decides what
+ * UI to show — real enforcement is server-side (RLS + Edge Function).
+ * Guests (role null) get viewer-equivalent viewing with local data.
+ */
+export function can(role, action) {
+  const rank = roleRank(role);
+  switch (action) {
+    case 'view':
+    case 'ownPlaylists':
+    case 'share':
+    case 'print':
+      return true;
+    case 'addSong': // contributor and up; publishes directly (decided)
+      return rank >= roleRank('contributor');
+    case 'editSong':
+    case 'reviewQueue':
+      return rank >= roleRank('editor');
+    case 'deleteSong':
+    case 'duplicates':
+    case 'importRestore':
+    case 'manageRoles':
+    case 'database':
+      return rank >= roleRank('admin');
+    default:
+      return false;
+  }
+}
+
+export const canAdd = (role) => can(role, 'addSong');
+export const canEdit = (role) => can(role, 'editSong');
+export const isAdminRole = (role) => can(role, 'manageRoles');
+
+export function roleLabel(role) {
+  switch (normalizeRole(role)) {
+    case 'admin': return 'Admin';
+    case 'editor': return 'Editor';
+    case 'contributor': return 'Contributor';
+    default: return 'Viewer';
+  }
+}
+
+/** Session is usable until shortly before its access token expires. */
+export function sessionFresh(session, nowSeconds = Date.now() / 1000) {
+  return Boolean(
+    session &&
+      session.access_token &&
+      session.refresh_token &&
+      Number(session.expires_at) > nowSeconds + 30,
+  );
+}
+
+export function parseStoredSession(raw) {
+  if (!raw) return null;
+  try {
+    const s = JSON.parse(raw);
+    if (!s || typeof s !== 'object' || !s.access_token || !s.refresh_token) return null;
+    return s;
+  } catch {
+    return null;
+  }
+}
+
+function base64Url(bytes) {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function makeCodeVerifier(randomBytes) {
+  return base64Url(randomBytes(32));
+}
+
+export async function codeChallengeS256(verifier, subtle = globalThis.crypto?.subtle) {
+  const digest = await subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return base64Url(new Uint8Array(digest));
+}
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+/**
+ * deps are injectable for tests: fetchFn, storage (localStorage-like),
+ * locationLike ({ origin, pathname, search, hash }), navigate(url).
+ */
+export function createAccountClient(config, deps = {}) {
+  const enabled = accountsEnabled(config);
+  const base = enabled ? config.supabaseUrl.trim().replace(/\/+$/, '') : '';
+  const anonKey = enabled ? config.supabaseAnonKey.trim() : '';
+  const fetchFn = deps.fetchFn || ((...a) => globalThis.fetch(...a));
+  const storage = deps.storage || globalThis.localStorage;
+  const loc = deps.locationLike || globalThis.location;
+  const navigate = deps.navigate || ((url) => { globalThis.location.href = url; });
+  const listeners = new Set();
+
+  // status: 'disabled' | 'guest' | 'signed-in' | 'unavailable'
+  let state = { status: enabled ? 'guest' : 'disabled', user: null, profile: null };
+
+  function setState(next) {
+    state = { ...state, ...next };
+    for (const fn of listeners) {
+      try { fn(state); } catch { /* listener errors never break auth */ }
+    }
+  }
+
+  function redirectTo() {
+    // Return to the app root; the hash route the user was on is kept
+    // because the callback lands on origin+pathname and we restore it.
+    return `${loc.origin}${loc.pathname}`;
+  }
+
+  async function authFetch(path, { method = 'GET', body, token } = {}) {
+    const res = await fetchFn(`${base}${path}`, {
+      method,
+      headers: {
+        apikey: anonKey,
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      const err = new Error(data?.msg || data?.message || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function storeSession(session) {
+    try {
+      if (session) storage.setItem(SESSION_KEY, JSON.stringify(session));
+      else storage.removeItem(SESSION_KEY);
+    } catch { /* private mode etc. — session just won't persist */ }
+  }
+
+  function loadSession() {
+    try { return parseStoredSession(storage.getItem(SESSION_KEY)); }
+    catch { return null; }
+  }
+
+  async function fetchProfile(session) {
+    const rows = await authFetch(
+      `/rest/v1/profiles?id=eq.${encodeURIComponent(session.user?.id || '')}&select=id,email,display_name,role`,
+      { token: session.access_token },
+    );
+    return Array.isArray(rows) && rows[0] ? rows[0] : null;
+  }
+
+  async function adoptSession(session) {
+    storeSession(session);
+    let profile = null;
+    try {
+      profile = await fetchProfile(session);
+    } catch {
+      // Signed in but profile unreadable (paused backend, schema not
+      // pasted yet): stay signed in as viewer, flag sync unavailable.
+      setState({ status: 'unavailable', user: session.user, profile: null });
+      return state;
+    }
+    setState({ status: 'signed-in', user: session.user, profile });
+    return state;
+  }
+
+  async function refreshSession(session) {
+    const data = await authFetch('/auth/v1/token?grant_type=refresh_token', {
+      method: 'POST',
+      body: { refresh_token: session.refresh_token },
+    });
+    return {
+      access_token: data.access_token,
+      refresh_token: data.refresh_token,
+      expires_at: Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600),
+      user: data.user,
+    };
+  }
+
+  async function beginPkce() {
+    const verifier = makeCodeVerifier((n) => globalThis.crypto.getRandomValues(new Uint8Array(n)));
+    try { storage.setItem(VERIFIER_KEY, verifier); } catch { /* ignore */ }
+    return codeChallengeS256(verifier);
+  }
+
+  return {
+    get enabled() { return enabled; },
+    get state() { return state; },
+    get role() { return state.profile ? normalizeRole(state.profile.role) : null; },
+    onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    canAdd() { return canAdd(this.role); },
+    canEdit() { return canEdit(this.role); },
+    isAdmin() { return isAdminRole(this.role); },
+
+    /**
+     * Call once after config loads. Handles the ?code= OAuth/magic-link
+     * callback, restores a persisted session (refreshing if stale), and
+     * never throws — failures land in 'guest'/'unavailable'.
+     */
+    async init() {
+      if (!enabled) return state;
+      try {
+        // Implicit-flow callbacks (older magic links) land tokens in
+        // the hash, which would collide with hash routing — pick them
+        // up first, then clean the URL back to the library route.
+        const hashParams = new URLSearchParams((loc.hash || '').replace(/^#/, ''));
+        if (hashParams.get('access_token') && hashParams.get('refresh_token')) {
+          if (deps.replaceUrl) deps.replaceUrl(`${loc.pathname}#/`);
+          else globalThis.history?.replaceState(null, '', `${loc.pathname}#/`);
+          const userRes = await authFetch('/auth/v1/user', {
+            token: hashParams.get('access_token'),
+          }).catch(() => null);
+          return adoptSession({
+            access_token: hashParams.get('access_token'),
+            refresh_token: hashParams.get('refresh_token'),
+            expires_at: Number(hashParams.get('expires_at'))
+              || Math.floor(Date.now() / 1000) + Number(hashParams.get('expires_in') || 3600),
+            user: userRes,
+          });
+        }
+        const params = new URLSearchParams(loc.search || '');
+        const code = params.get('code');
+        if (code) {
+          let verifier = null;
+          try { verifier = storage.getItem(VERIFIER_KEY); } catch { /* ignore */ }
+          const data = await authFetch('/auth/v1/token?grant_type=pkce', {
+            method: 'POST',
+            body: { auth_code: code, code_verifier: verifier },
+          });
+          try { storage.removeItem(VERIFIER_KEY); } catch { /* ignore */ }
+          // Strip ?code= so a reload doesn't replay it; keep hash route.
+          if (deps.replaceUrl) deps.replaceUrl(`${loc.pathname}${loc.hash || ''}`);
+          else globalThis.history?.replaceState(null, '', `${loc.pathname}${loc.hash || ''}`);
+          return adoptSession({
+            access_token: data.access_token,
+            refresh_token: data.refresh_token,
+            expires_at: Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600),
+            user: data.user,
+          });
+        }
+        const session = loadSession();
+        if (!session) { setState({ status: 'guest', user: null, profile: null }); return state; }
+        if (sessionFresh(session)) return adoptSession(session);
+        try {
+          return adoptSession(await refreshSession(session));
+        } catch (err) {
+          if (err.status === 400 || err.status === 401) {
+            // Refresh token dead (revoked/expired): back to guest.
+            storeSession(null);
+            setState({ status: 'guest', user: null, profile: null });
+          } else {
+            // Backend paused/unreachable: keep the session for later,
+            // show who they are, flag sync unavailable.
+            setState({ status: 'unavailable', user: session.user || null, profile: null });
+          }
+          return state;
+        }
+      } catch {
+        setState({ status: 'unavailable', user: state.user, profile: state.profile });
+        return state;
+      }
+    },
+
+    async signInWithGoogle() {
+      if (!enabled) return;
+      const challenge = await beginPkce();
+      const url = new URL(`${base}/auth/v1/authorize`);
+      url.searchParams.set('provider', 'google');
+      url.searchParams.set('redirect_to', redirectTo());
+      url.searchParams.set('code_challenge', challenge);
+      url.searchParams.set('code_challenge_method', 's256');
+      navigate(url.toString());
+    },
+
+    /** Resolves { ok } or { ok:false, message } — friendly, no raw errors. */
+    async sendMagicLink(email) {
+      if (!enabled) return { ok: false, message: 'Accounts are not set up yet.' };
+      const clean = String(email || '').trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+        return { ok: false, message: 'Enter a valid email address.' };
+      }
+      try {
+        const challenge = await beginPkce();
+        await authFetch(`/auth/v1/otp?redirect_to=${encodeURIComponent(redirectTo())}`, {
+          method: 'POST',
+          body: {
+            email: clean,
+            create_user: true,
+            code_challenge: challenge,
+            code_challenge_method: 's256',
+          },
+        });
+        return { ok: true };
+      } catch {
+        return { ok: false, message: "Couldn't send the link — check the email and try again." };
+      }
+    },
+
+    async signOut() {
+      const session = loadSession();
+      storeSession(null);
+      setState({ status: enabled ? 'guest' : 'disabled', user: null, profile: null });
+      if (enabled && session?.access_token) {
+        // Best effort server-side; local sign-out already done.
+        try {
+          await authFetch('/auth/v1/logout', { method: 'POST', token: session.access_token });
+        } catch { /* offline/paused — local session is gone either way */ }
+      }
+    },
+  };
+}
