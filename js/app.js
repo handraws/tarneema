@@ -108,6 +108,7 @@ let stageReopen = false;
 let autoSaveTimer = null;
 let lastRouteKey = '';
 let sidebarOpen = false;
+let localPlaylistsLoaded = false; // sync must wait for the mirror
 let localPlaylists = []; // My playlists — local mirror; syncs to the
 // signed-in account across devices, local-only for guests
 let playlistSync = null; // created once config + account client exist
@@ -583,6 +584,7 @@ async function loadAll() {
   if (account.enabled) {
     playlistSync = createPlaylistSync({
       account,
+      isReady: () => localPlaylistsLoaded,
       getLocal: () => localPlaylists,
       setLocal: async (playlists) => {
         localPlaylists = playlists;
@@ -623,6 +625,7 @@ async function loadAll() {
   // My playlists live outside the shared library: library updates, admin
   // saves and the offline queue never touch them.
   localPlaylists = await loadLocalPlaylists();
+  localPlaylistsLoaded = true;
   playlistSync?.poke();
   const queue = await loadQueue();
   pendingOps = normalizeOpsQueue(await loadOpsQueue());

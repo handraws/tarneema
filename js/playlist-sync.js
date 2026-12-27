@@ -237,6 +237,10 @@ export function createPlaylistSync(deps) {
   }
 
   async function syncNow() {
+    // Never sync before the device mirror has loaded: an empty
+    // not-yet-loaded list looks exactly like "deleted everything"
+    // and would tombstone the account's playlists.
+    if (deps.isReady && !deps.isReady()) return { ok: false, reason: 'not-ready' };
     if (!signedIn()) { setStatus('guest'); return { ok: false, reason: 'guest' }; }
     if (running) { rerun = true; return { ok: false, reason: 'running' }; }
     if (!isOnline()) {

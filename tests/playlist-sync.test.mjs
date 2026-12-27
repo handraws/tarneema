@@ -244,5 +244,26 @@ test('guest never syncs; app wiring + SW precache present', async () => {
   assert.match(app, /playlistSync\?\.poke\(\)/);
   assert.match(app, /synced to your account across your devices/);
   assert.match(read('sw.js'), /js\/playlist-sync\.js/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v54'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v55'/);
+});
+
+test('sync before local mirror loads never tombstones playlists', async () => {
+  const server = fakeServer();
+  const phone = device(server, [sunday]);
+  await phone.sync.syncNow();
+  const [row] = [...server.playlists.values()];
+  // Simulate reopening the app: sync state persisted, mirror not loaded yet.
+  let ready = false;
+  const reopened = createPlaylistSync({
+    account: { state: { status: 'signed-in', user: { id: 'user-1' } }, userId: () => 'user-1', rest: server.rest },
+    storage: memoryStorage(),
+    getLocal: () => [],
+    setLocal: async () => {},
+    isReady: () => ready,
+    uuidFn,
+  });
+  const res = await reopened.syncNow();
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'not-ready');
+  assert.equal(server.playlists.get(row.id).deleted_at, null);
 });
