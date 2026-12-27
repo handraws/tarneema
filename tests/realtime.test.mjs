@@ -68,6 +68,6 @@ test('instant updates wiring: polling, SW checks, SQL publication', () => {
   assert.match(sql, /replica identity full/);
   assert.match(sql, /Only the playlist owner can invite/);
   assert.match(read('supabase/schema.sql'), /list_playlist_sharing/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v66'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v67'/);
   assert.match(read('sw.js'), /js\/realtime\.js/);
 });

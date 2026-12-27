@@ -158,7 +158,13 @@ song's playing key (including "Save key … to my playlist") all sync.
 Guests keep local-only playlists exactly as before. The device copy
 is the offline mirror — everything works with no reception, changes
 made offline replay on reconnect, and the Playlists header / sidebar
-Account section shows a quiet Synced / Syncing / Offline status.
+Account section shows a quiet Synced / Syncing / Offline status;
+a sync error shows its brief reason there too. A local playlist
+stranded on another account's mapping by account switching (e.g. a
+rename made on that copy) is recovered automatically: it re-maps to
+the matching playlist the signed-in account owns, or re-homes to a
+fresh owned copy, instead of failing every sync with an ownership
+error. One playlist's push failure never blocks the others.
 
 First sign-in uploads the device's existing playlists and merges
 with the account's: an exact name+contents match is the same

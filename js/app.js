@@ -968,7 +968,7 @@ function accountSection() {
         ? h('p', { class: 'hint' }, 'Sync unavailable right now — songs and local playlists still work.')
         : playlistSync && syncStatusLabel(playlistSync.status)
           ? h('p', { class: 'hint account-sync-status' },
-              `Playlists: ${syncStatusLabel(playlistSync.status)}`)
+              `Playlists: ${syncStatusLabel(playlistSync.status, playlistSync.lastError)}`)
           : null,
       h('button', {
         type: 'button', class: 'btn sidebar-tool-btn',
@@ -2106,7 +2106,7 @@ function playlistsView() {
     h('h1', { class: 'view-title' }, 'Playlists'),
     h('p', { class: 'hint playlists-section-hint' },
       account?.state?.status === 'signed-in'
-        ? `Your playlists, synced to your account across your devices${playlistSync && syncStatusLabel(playlistSync.status) ? ` · ${syncStatusLabel(playlistSync.status)}` : ''}. They also work offline.`
+        ? `Your playlists, synced to your account across your devices${playlistSync && syncStatusLabel(playlistSync.status, playlistSync.lastError) ? ` · ${syncStatusLabel(playlistSync.status, playlistSync.lastError)}` : ''}. They also work offline.`
         : 'Your own playlists, saved only on this device. They work offline and are not shared or synced. Sign in to sync them across your devices.'),
     h(
       'div',
@@ -2279,7 +2279,7 @@ function playlistView(id) {
   const signedIn = account?.state?.status === 'signed-in';
   const isOwner = !shareInfo || shareInfo.role === 'owner';
   const canEditPlaylist = !shareInfo || shareInfo.canEdit;
-  const isMember = !!shareInfo && shareInfo.role !== 'owner';
+  const isMember = !!shareInfo && (shareInfo.role === 'editor' || shareInfo.role === 'viewer');
   const changed = () => {
     persistLocalPlaylists();
     render();
@@ -2291,7 +2291,7 @@ function playlistView(id) {
       h('h1', { class: 'view-title playlist-title', dir: 'auto' }, playlist.name || '(untitled playlist)'),
       playlistMenu(playlist, ctx, {
         canRename: canEditPlaylist,
-        canDelete: isOwner,
+        canDelete: isOwner || shareInfo?.role === 'other',
         deleteMessage: shareInfo?.isShared
           ? `Delete “${playlist.name}” for everyone it is shared with? This cannot be undone.`
           : undefined,
