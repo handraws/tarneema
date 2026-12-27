@@ -548,6 +548,27 @@ a.song-card:hover { border-color: var(--accent); }
   border-inline-start: 1px solid var(--border);
   padding-inline-start: 2.2rem;
 }
+/* Full screen divider: clearly visible in both themes (the plain
+   --border hairline is too faint on the light stage background). */
+.stage-content .song-sections.two-column .song-column + .song-column {
+  border-inline-start: 1px solid color-mix(in srgb, var(--muted) 55%, transparent);
+}
+/* Portrait phones: two-column Fit is allowed here too, so the gutter
+   must not eat the columns. No flex gap; each column pads toward the
+   centre divider instead, keeping both text widths equal and the
+   divider dead centre. Tighter page padding and section spacing give
+   the split the most room to actually enlarge the text. */
+@media (max-width: 719px) {
+  .stage-scroll { padding-inline: 0.65rem; }
+  .stage-content .song-sections.two-column { gap: 0; }
+  .stage-content .song-sections.two-column .song-column:first-child {
+    padding-inline-end: 0.7rem;
+  }
+  .stage-content .song-sections.two-column .song-column + .song-column {
+    padding-inline-start: 0.7rem;
+  }
+  .stage-content .song-sections.two-column .song-section { margin-bottom: 1.1em; }
+}
 
 @media (max-width: 560px) {
   .app-main { padding-inline: 0.8rem; }

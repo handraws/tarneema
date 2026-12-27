@@ -11,14 +11,21 @@ import { normalizeTranspose } from './music.js';
 const MIN_ZOOM = 15;
 const MAX_ZOOM = 250;
 // Layout: single column flowing down is the default everywhere. Full
-// screen only splits side-by-side when fitting the whole song in one
-// column would shrink text below SINGLE_COLUMN_MIN_FIT (60% of the
-// chosen lyric size is about the smallest comfortably readable on stage),
-// two columns gives a materially larger fit, and each column is wide
-// enough for lyric lines (so never on a portrait phone).
+// screen only splits side-by-side (with a centre divider) when fitting
+// the whole song in one column would shrink text below
+// SINGLE_COLUMN_MIN_FIT (60% of the chosen lyric size is about the
+// smallest comfortably readable on stage) AND two columns give a
+// materially larger measured fit. That includes portrait phones: a long
+// song whose lines are short fits far larger split in two (e.g. 36%
+// single -> 50%+ two-column) than squeezed into one narrow column with
+// the other half of the screen empty. The measured-gain check is what
+// protects songs with long lines, where halving the column width just
+// wraps every line and gains nothing. The viewport floor only rules out
+// absurdly narrow windows where two columns could not be read at all.
 export const SINGLE_COLUMN_MIN_FIT = 60;
-export const TWO_COLUMN_MIN_VIEWPORT = 720;
-export const TWO_COLUMN_MIN_GAIN = 15; // percentage points
+export const TWO_COLUMN_MIN_VIEWPORT = 320;
+export const TWO_COLUMN_MIN_GAIN = 10; // percentage points
+export const TWO_COLUMN_MIN_RATIO = 1.2;
 
 /**
  * Decide Full screen layout. Pure, for unit tests.
@@ -30,7 +37,7 @@ export function decideLayout({ singleFitZoom, twoFitZoom, viewportWidth }) {
   if (!twoFitZoom) return 'single';
   const materiallyLarger =
     twoFitZoom >= singleFitZoom + TWO_COLUMN_MIN_GAIN &&
-    twoFitZoom >= singleFitZoom * 1.25;
+    twoFitZoom >= singleFitZoom * TWO_COLUMN_MIN_RATIO;
   return materiallyLarger ? 'two' : 'single';
 }
 const clampZoom = (z) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(z)));

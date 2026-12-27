@@ -212,6 +212,7 @@ const search = await import('../js/search.js');
 const editor = await import('../js/editor.js');
 const ui = await import('../js/ui.js');
 const render = await import('../js/render.js');
+const stage = await import('../js/stage.js');
 let storeSeq = 0;
 const freshStore = () => import(`../js/store.js?case=${++storeSeq}`);
 
@@ -661,7 +662,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v42'/);
+  assert.match(sw, /CACHE_VERSION = 'v43'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -1094,4 +1095,85 @@ test('modal keyboard: sheet pinned to visual viewport, actions outside scroll bo
   // Chord dialog Enter-to-save kept.
   const ed = read('js/editor.js');
   assert.match(ed, /async function chordDialog[\s\S]*?e\.key === 'Enter'[\s\S]*?btn-primary/);
+});
+
+// ---------------------------------------------------------------------------
+// Full screen Fit: two-column split on portrait phones too
+// ---------------------------------------------------------------------------
+
+test('stage Fit: long song splits two-column on a 390px phone, short stays single', () => {
+  // Screenshot case: 6 sections x 4 short Arabic lines, Fit was 36%
+  // single-column on a portrait phone. Halving the height (12 lines +
+  // 3 labels per column instead of 24 + 6) roughly doubles the height
+  // budget; even allowing for some extra wrapping in the narrower
+  // columns the measured two-column fit lands far above 36%.
+  const line = (text) => text.split(' ').map((w) => ({ text: w, chords: ['Am'] }));
+  const arSong = {
+    id: 9991, title: 'افتح يارب عيون', originalKey: 'Am', language: 'ar',
+    sections: Array.from({ length: 6 }, (_, s) => ({
+      label: s === 1 ? 'قرار' : `مقطع ${s + 1}`,
+      lines: Array.from({ length: 4 }, () => line('افتح يارب عيون شعبك يشوفك انت')),
+    })),
+  };
+  const [first, second] = render.splitSectionsIntoColumns(arSong.sections);
+  const colLines = (col) => col.reduce((n, g) => n + g.lines.length, 0);
+  assert.equal(colLines(first), 12, 'first column: half the lines');
+  assert.equal(colLines(second), 12, 'second column: half the lines');
+  assert.deepEqual(first.map((g) => g.sectionIndex), [0, 1, 2], 'sections 1-3 first');
+  assert.deepEqual(second.map((g) => g.sectionIndex), [3, 4, 5], 'sections 4-6 second, none merged');
+
+  // Height model: rows = lines + label/section gaps. Two-column rows
+  // are half of single, so fit zoom scales ~x2 before wrapping; apply
+  // a pessimistic 1.35x wrap penalty for the narrower columns.
+  const rows = (col) => colLines(col) + col.length * 0.9;
+  const singleRows = rows([...first, ...second]);
+  const twoRows = Math.max(rows(first), rows(second));
+  const modelledTwoFit = Math.floor(36 * (singleRows / twoRows) / 1.35);
+  assert.ok(modelledTwoFit >= 50, `modelled two-column fit ${modelledTwoFit}% >> 36%`);
+  assert.equal(
+    stage.decideLayout({ singleFitZoom: 36, twoFitZoom: modelledTwoFit, viewportWidth: 390 }),
+    'two',
+    'portrait phone (390x844) now splits instead of staying at 36%',
+  );
+
+  // Rendered order + divider structure: Arabic first column is the
+  // right one (dir=rtl, read down then across to the left); the second
+  // .song-column carries the centre divider via CSS.
+  const arWrap = render.renderSections(arSong, { columns: 2 });
+  assert.equal(arWrap.getAttribute('dir'), 'rtl');
+  assert.match(arWrap.className, /two-column/);
+  const arCols = arWrap.querySelectorAll('.song-column');
+  assert.equal(arCols.length, 2, 'two columns rendered');
+  assert.match(arCols[0].textContent, /مقطع 1/, 'first (right) column starts the song');
+  assert.match(arCols[1].textContent, /مقطع 6/, 'second (left) column ends the song');
+
+  // English: first column left (dir=ltr), same DOM order.
+  const enSong = { ...arSong, id: 9992, language: 'en', title: 'Open my eyes' };
+  const enWrap = render.renderSections(enSong, { columns: 2 });
+  assert.equal(enWrap.getAttribute('dir'), 'ltr');
+  assert.equal(enWrap.querySelectorAll('.song-column').length, 2);
+
+  // Short / readable songs stay single column everywhere.
+  assert.equal(stage.decideLayout({ singleFitZoom: 80, twoFitZoom: 140, viewportWidth: 390 }), 'single');
+  assert.equal(stage.decideLayout({ singleFitZoom: 60, twoFitZoom: 110, viewportWidth: 390 }), 'single');
+  // Long-line songs where splitting gains little (wrapping eats it)
+  // stay single: need >= +10 points AND >= 1.2x.
+  assert.equal(stage.decideLayout({ singleFitZoom: 36, twoFitZoom: 44, viewportWidth: 390 }), 'single');
+  assert.equal(stage.decideLayout({ singleFitZoom: 50, twoFitZoom: 59, viewportWidth: 390 }), 'single');
+  assert.equal(stage.decideLayout({ singleFitZoom: 50, twoFitZoom: 60, viewportWidth: 390 }), 'two');
+  // Landscape / iPad behaviour preserved; absurdly narrow windows don't split.
+  assert.equal(stage.decideLayout({ singleFitZoom: 36, twoFitZoom: 65, viewportWidth: 1024 }), 'two');
+  assert.equal(stage.decideLayout({ singleFitZoom: 36, twoFitZoom: 65, viewportWidth: 300 }), 'single');
+  assert.equal(stage.TWO_COLUMN_MIN_VIEWPORT, 320);
+
+  // CSS contract: visible centre divider + narrow-screen gutter that
+  // keeps both text widths equal (no flex gap, pad toward divider).
+  const css = read('css/app.css');
+  assert.match(css, /\.stage-content \.song-sections\.two-column \.song-column \+ \.song-column \{\s*border-inline-start: 1px solid color-mix/);
+  assert.match(css, /@media \(max-width: 719px\) \{[\s\S]*?\.stage-content \.song-sections\.two-column \{ gap: 0; \}/);
+  assert.match(css, /\.song-column:first-child \{\s*padding-inline-end: 0\.7rem;/);
+  // Manual zoom scales the chosen layout; only Fit/viewport re-decides.
+  const stageSrc = read('js/stage.js');
+  assert.match(stageSrc, /function setZoom[\s\S]*?fitActive = false;/);
+  assert.doesNotMatch(stageSrc, /TWO_COLUMN_MIN_VIEWPORT = 720/);
 });
