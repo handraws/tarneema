@@ -662,7 +662,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v48'/);
+  assert.match(sw, /CACHE_VERSION = 'v49'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -888,12 +888,12 @@ test('Done editing auto-saves: changed/delete/add sync, no-change does not', () 
   // (local preview already saved via overlay -> dirty false -> no-op).
   assert.match(app, /function saveAfterDoneEditing\(\) \{\s*if \(dirty\) void saveChanges\(\);\s*\}/);
   // Changed song / new song: insert (add) then markDirty then auto-save.
-  assert.match(app, /library\.songs\.push\(song\);[\s\S]*?if \(changed\) markDirty\(\);[\s\S]*?if \(changed\) saveAfterDoneEditing\(\);/);
+  assert.match(app, /library\.songs\.push\(song\);[\s\S]*?if \(changed\) \{[\s\S]*?markDirty\(isNew[\s\S]*?if \(changed\) saveAfterDoneEditing\(\);/);
   // No-change Done: auto-save is behind the same `changed` guard, so
   // nothing is saved and no Save tap is left behind.
   assert.doesNotMatch(app, /if \(!changed\) saveAfterDoneEditing/);
   // Delete-on-Done syncs too; deleting a never-committed new song doesn't.
-  assert.match(app, /library\.songs = library\.songs\.filter[\s\S]*?markDirty\(\);\s*saveAfterDoneEditing\(\);/);
+  assert.match(app, /library\.songs = library\.songs\.filter[\s\S]*?markDirty\(\{ op: 'delete-song'[\s\S]*?saveAfterDoneEditing\(\);/);
   assert.match(app, /Deleting a never-committed new song saves nothing/);
   // Exactly the two Done call sites (edit/add + delete).
   assert.equal((app.match(/saveAfterDoneEditing\(\);/g) || []).length, 3, 'delete + changed + review-queue return');
@@ -903,9 +903,9 @@ test('Done editing auto-saves: changed/delete/add sync, no-change does not', () 
   // Failure: status shown, dirty never cleared in the catch, header
   // Save remains available for retry while dirty and not editing.
   const catchBlock = app.slice(app.indexOf('} catch (err) {'), app.indexOf('} finally {'));
-  assert.match(catchBlock, /Save failed:/);
+  assert.match(catchBlock, /opErrorMessage\(err\)/);
   assert.doesNotMatch(catchBlock, /dirty = false/);
-  assert.match(app, /admin && dirty && !localPreview\(\) && !editingSongId/);
+  assert.match(app, /canSave\(\) && dirty && !localPreview\(\) && !editingSongId/);
   assert.match(app, /saving \? 'Saving…' : 'Save'/);
   // Save requested mid-flight re-runs once instead of being lost.
   assert.match(app, /if \(saving\) \{[\s\S]*?saveAgain = true;/);
@@ -1336,7 +1336,7 @@ test('37 print: builders, key line, page breaks, CSS contract', async () => {
   assert.match(app, /#\/import-playlist\?d=/);
   assert.match(app, /Save as new playlist/);
   assert.match(app, /Import songs \(JSON\)/);
-  assert.match(app, /parts\[0\] === 'review' && isAdmin\(\)/, 'review queue admin-gated');
+  assert.match(app, /parts\[0\] === 'review' && canReview\(\)/, 'review queue editor/admin-gated');
 });
 
 // ---------------------------------------------------------------------------
@@ -1392,7 +1392,7 @@ test('38 overflow menu: toggle, item click, outside tap and Escape close', async
 test('38 song header: Edit/Share/Print in overflow, slim nav, playlist row', () => {
   const app = read('js/app.js');
   const css = read('css/app.css');
-  assert.match(app, /overflowMenu\(\[\s*\.\.\.\(isAdmin\(\) \? \[\{\s*label: '✎ Edit song'/);
+  assert.match(app, /overflowMenu\(\[\s*\.\.\.\(canEditSongs\(\) \? \[\{\s*label: '✎ Edit song'/);
   assert.match(app, /label: 'Share',/);
   assert.match(app, /label: 'Print',/);
   assert.doesNotMatch(app, /\}, 'Share'\)/);
@@ -1405,7 +1405,7 @@ test('38 song header: Edit/Share/Print in overflow, slim nav, playlist row', () 
   assert.match(css, /\.song-controls \{\s*flex-wrap: nowrap/);
   assert.match(css, /\.overflow-menu-item \{\s*min-height: 44px/);
   assert.match(css, /\.playlist-nav-btn \{\s*flex-direction: row/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v48'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v49'/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1441,7 +1441,7 @@ test('39 controls row: modelled widths 320/360/390/430 all fit page padding', ()
     const total = transpose + view + icons + gaps;
     assert.ok(total <= content, `${w}px: controls ${total} <= content ${content}`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v48'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v49'/);
 });
 
 test('40 playlist page: Share/Print are icon buttons next to Add note, no overflow', () => {
@@ -1463,5 +1463,5 @@ test('40 playlist page: Share/Print are icon buttons next to Add note, no overfl
   for (const [w, content, a, b, icons, gaps] of tiers) {
     assert.ok(a + b + icons + gaps <= content, `${w}px playlist row fits`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v48'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v49'/);
 });

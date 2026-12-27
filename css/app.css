@@ -1449,3 +1449,8 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .account-google-btn { width: 100%; min-height: 48px; }
 .account-or { text-align: center; margin: 0; }
 .account-status { color: var(--muted); }
+
+/* People + Activity (admin) */
+.people-card, .activity-card { align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.people-role-select { min-height: 44px; }
+.people-status { margin: 0.5rem 0; }

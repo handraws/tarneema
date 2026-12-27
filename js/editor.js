@@ -1268,8 +1268,9 @@ export function renderSongEditor(librarySong, ctx) {
   );
   wrap.append(presetRow);
 
-  // --- Delete song ---------------------------------------------------------
-  wrap.append(
+  // --- Delete song (admin/legacy only; a new-song draft can always be
+  // discarded by its contributor/editor creator) ---------------------------
+  if (ctx.canDeleteSongs || session.isNew) wrap.append(
     h(
       'div',
       { class: 'editor-danger' },

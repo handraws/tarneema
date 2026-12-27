@@ -222,3 +222,22 @@ python3 -m http.server 8000
 ```
 
 Note the service worker only registers on `http://localhost` or HTTPS.
+
+## Accounts and role-based editing
+
+Optional Supabase sign-in (sidebar Account) adds roles: **Viewer**
+(view only), **Contributor** (add new songs, published directly),
+**Editor** (add + edit + review queue), **Admin** (Andrew only:
+delete, duplicates, import/restore, People role management, Activity
+audit log with revert). Guests/viewers never see edit controls or
+needs-review states.
+
+Saves from signed-in helpers go as single operations to the
+`library-ops` Edge Function (`supabase/functions/library-ops/index.ts`),
+which verifies the JWT, reads the role from `profiles` server-side,
+validates the song, applies the op to the latest `data/library.json`
+on GitHub with a server-side `GITHUB_TOKEN` secret, retries commit
+conflicts, rate-limits (contributor 20 adds/day, editor 100
+edits/day), and audit-logs before/after. Offline ops queue on-device
+and replay in order. The legacy per-device GitHub token unlock
+(**🔒 Legacy admin**) remains as a transition fallback.

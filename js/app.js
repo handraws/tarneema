@@ -6,7 +6,9 @@
 //   #/playlists
 //   #/playlist/:id          (local-… My playlist on this device only)
 //   #/duplicates            (admin only — duplicate-song review queue)
-//   #/review                (admin only — needs-review queue)
+//   #/review                (editor/admin — needs-review queue)
+//   #/people                (admin only — role management)
+//   #/activity              (editor own / admin all — audit log)
 //   #/import-playlist?d=…   (shared playlist link — save as new playlist)
 
 import { h, openModal, confirmDialog, field, overflowMenu } from './ui.js';
@@ -37,6 +39,9 @@ import {
   adjacentPlaylistItemIndex,
   resolvePlaylistSongIndex,
   parseRouteIndex,
+  loadOpsQueue,
+  saveOpsQueue,
+  clearOpsQueue,
 } from './store.js';
 import { configReady, validatePat, saveLibraryToGitHub } from './github.js';
 import {
@@ -84,7 +89,9 @@ import {
   markSongReady,
 } from './admin-tools.js';
 import { printSong, printPlaylist } from './print.js';
-import { createAccountClient, roleLabel } from './account.js';
+import { createAccountClient, roleLabel, can as roleCan } from './account.js';
+import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
+import { peopleView, activityView } from './people.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -110,6 +117,7 @@ let duplicateGroups = []; // audit groups from data/duplicates.json (admin scree
 let duplicatesLoaded = false;
 let reviewCurrentId = null; // song shown in the admin review queue
 let reviewReturn = false; // Done editing from the queue returns to it
+let pendingOps = []; // role-based ops queued for the Edge Function
 let account = null; // Supabase account client; null until config loads,
                     // disabled (no UI, no network) unless config.json
                     // carries supabaseUrl + supabaseAnonKey
@@ -138,7 +146,18 @@ function clearListScroll() {
 }
 
 const localPreview = () => !configReady(config);
-const isAdmin = () => (localPreview() ? isLocalAdmin() : !!getPat());
+// Legacy token unlock (transition fallback): full admin on this device.
+const legacyAdmin = () => (localPreview() ? isLocalAdmin() : !!getPat());
+const accountRole = () => account?.role || null;
+// Role-based permissions; legacy unlock counts as admin everywhere.
+const canAddSongs = () => legacyAdmin() || roleCan(accountRole(), 'addSong');
+const canEditSongs = () => legacyAdmin() || roleCan(accountRole(), 'editSong');
+const canReview = () => legacyAdmin() || roleCan(accountRole(), 'reviewQueue');
+const canAdminTools = () => legacyAdmin() || roleCan(accountRole(), 'duplicates');
+const isRoleAdmin = () => roleCan(accountRole(), 'manageRoles');
+// Back-compat name: full-admin surfaces (duplicates/import/restore).
+const isAdmin = () => canAdminTools();
+const canSave = () => legacyAdmin() || pendingOps.length > 0;
 // Vocalist mode: Show Chords off hides chords AND every key surface.
 const showChords = () => prefs.showChords !== false;
 // IDs may be numbers or strings depending on the export; compare loosely.
@@ -347,8 +366,15 @@ function applyViewPrefs(node) {
 // Editing context handed to editor.js
 // ---------------------------------------------------------------------------
 
-function markDirty() {
+function queueLibraryOp(op, payload) {
+  if (localPreview()) return;
+  pendingOps = [...pendingOps, makeOp(op, payload)];
+  saveOpsQueue(pendingOps);
+}
+
+function markDirty(opEntry = null) {
   syncPlaylistMirrors();
+  if (opEntry && !localPreview()) queueLibraryOp(opEntry.op, opEntry.payload);
   if (localPreview()) {
     // Local preview autosaves to the on-device overlay.
     saveOverlay(library).then((ok) => {
@@ -367,7 +393,9 @@ function markDirty() {
       saveStatus = 'Offline — edits queued, will sync to your other devices when online';
       saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
     } else {
-      saveStatus = 'Unsaved changes — saving shortly…';
+      saveStatus = pendingOps.length
+        ? 'Unsaved changes — saving shortly…'
+        : 'Unsaved changes — saving shortly…';
       // Draft snapshot so edits survive a reload before the auto-save fires.
       saveQueue({ library, syncPending: false, queuedAt: new Date().toISOString() });
       scheduleAutoSave();
@@ -382,10 +410,10 @@ function markDirty() {
  * on one device show up on the others. The Save button still saves now.
  */
 function scheduleAutoSave() {
-  if (localPreview() || !isAdmin()) return;
+  if (localPreview() || !canSave()) return;
   clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(() => {
-    if (dirty && navigator.onLine && isAdmin()) saveChanges();
+    if (dirty && navigator.onLine && canSave()) saveChanges();
   }, 6000);
 }
 
@@ -429,9 +457,13 @@ const ctx = {
     return localPreview();
   },
   markDirty,
+  queueLibraryOp,
   get isAdmin() {
     return isAdmin();
   },
+  get canAddSongs() { return canAddSongs(); },
+  get canEditSongs() { return canEditSongs(); },
+  get canDeleteSongs() { return canAdminTools(); },
   get showChords() {
     return showChords();
   },
@@ -509,7 +541,7 @@ const ctx = {
     if (pendingDelete && song) {
       if (!isNew) {
         library.songs = library.songs.filter((x) => !sameId(x.id, song.id));
-        markDirty();
+        markDirty({ op: 'delete-song', payload: { songId: song.id } });
         saveAfterDoneEditing(); // delete syncs straight away too
       }
       // Deleting a never-committed new song saves nothing at all.
@@ -520,7 +552,11 @@ const ctx = {
       // The new song joins the library only now, on Done editing.
       library.songs.push(song);
     }
-    if (changed) markDirty();
+    if (changed) {
+      markDirty(isNew
+        ? { op: 'add-song', payload: { song: JSON.parse(JSON.stringify(song)) } }
+        : { op: 'edit-song', payload: { song: JSON.parse(JSON.stringify(song)) } });
+    }
     if (reviewReturn) {
       reviewReturn = false;
       songView.key = '';
@@ -562,7 +598,11 @@ async function loadAll() {
   // background and re-render the header/sidebar when its state lands.
   account = createAccountClient(config);
   if (account.enabled) {
-    account.onChange(() => renderHeader());
+    account.onChange(() => {
+      render();
+      // Signed in (or role landed) with queued ops: replay them.
+      if (pendingOps.length && navigator.onLine && accountRole()) syncQueued();
+    });
     account.init().catch(() => { /* init never throws; belt and braces */ });
   }
 
@@ -590,6 +630,7 @@ async function loadAll() {
   localPlaylists = await loadLocalPlaylists();
   const overlay = localPreview() ? await loadOverlay() : null;
   const queue = !localPreview() ? await loadQueue() : null;
+  pendingOps = normalizeOpsQueue(!localPreview() ? await loadOpsQueue() : []);
 
   if (overlay) {
     library = normalizeLibrary(overlay);
@@ -609,9 +650,10 @@ async function loadAll() {
       'Could not load data/library.json. If this is a fresh deploy, add the library file; ' +
       'if you are offline, open the app once while online so it can cache the library.';
   }
+  if (pendingOps.length) dirty = true;
   render();
-  if (queue && queue.syncPending && navigator.onLine && isAdmin()) syncQueued();
-  else if (queue && dirty && navigator.onLine && isAdmin()) scheduleAutoSave();
+  if (navigator.onLine && canSave() && (pendingOps.length || (queue && queue.syncPending))) syncQueued();
+  else if (queue && dirty && navigator.onLine && canSave()) scheduleAutoSave();
 }
 
 async function reloadLibraryFromSource() {
@@ -649,33 +691,97 @@ async function saveChanges() {
     render();
     return;
   }
-  if (!isAdmin()) return;
+  if (!canSave()) {
+    if (dirty) {
+      saveStatus = 'Sign in with an editor/admin account (or unlock legacy admin) to save.';
+      renderHeader();
+    }
+    return;
+  }
   library.updatedAt = new Date().toISOString();
   if (!navigator.onLine) {
     dirty = true; // queued, not saved yet — Save stays available
     await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
+    await saveOpsQueue(pendingOps);
     saveStatus = 'Offline — edits queued, will sync when the connection returns';
     renderHeader();
     return;
   }
   saving = true;
-  saveStatus = 'Saving to GitHub…';
+  saveStatus = pendingOps.length && accountRole() ? 'Saving…' : 'Saving to GitHub…';
   renderHeader();
   try {
-    await saveLibraryToGitHub(config, getPat(), library);
-    await clearQueue();
-    // If Done editing committed more changes mid-save, stay dirty so
-    // the queued re-run in `finally` commits those too.
-    dirty = saveAgain;
-    idbSetLibrary(library);
-    saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
-  } catch (err) {
-    if (err instanceof TypeError || !navigator.onLine) {
-      // Network failure: queue for automatic sync on reconnect.
-      await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-      saveStatus = 'Could not reach GitHub — queued, will sync when online';
+    // Role path first: replay queued operations through the Edge
+    // Function, which re-checks the role server-side per op. Ops the
+    // signed-in role cannot perform stay queued (legacy token below
+    // can still save them as a whole-library commit).
+    if (pendingOps.length && account?.enabled && accountRole()) {
+      const replayable = [];
+      const held = [];
+      for (const entry of pendingOps) {
+        if (canPerformOp(accountRole(), entry.op)) replayable.push(entry);
+        else held.push(entry);
+      }
+      if (replayable.length) {
+        const { remaining, error } = await replayOps(replayable, (op, payload) =>
+          account.callLibraryOp(op, payload));
+        pendingOps = [...remaining, ...held];
+        await saveOpsQueue(pendingOps);
+        if (error) {
+          // Duplicate title on add: the contributor already confirmed
+          // in the Add dialog if it existed then; a race means asking
+          // once more, then retrying with allowDuplicate.
+          const failed = remaining[0];
+          if (error.code === 'duplicate-title' && failed?.op === 'add-song') {
+            const anyway = await confirmDialog({
+              title: 'Song already exists',
+              message: `${error.message} Add another song with this title anyway?`,
+              confirmLabel: 'Add anyway',
+              cancelLabel: 'Keep on this device',
+            });
+            if (anyway) {
+              failed.payload = { ...failed.payload, allowDuplicate: true };
+              await saveOpsQueue(pendingOps);
+              saving = false;
+              return saveChanges();
+            }
+          }
+          throw error;
+        }
+      }
+    }
+    if (!pendingOps.length) {
+      await clearOpsQueue();
+      await clearQueue();
+      dirty = saveAgain;
+      idbSetLibrary(library);
+      saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+    } else if (legacyAdmin()) {
+      // Legacy fallback: whole-library commit with the device token.
+      await saveLibraryToGitHub(config, getPat(), library);
+      pendingOps = [];
+      await clearOpsQueue();
+      await clearQueue();
+      dirty = saveAgain;
+      idbSetLibrary(library);
+      saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
     } else {
-      saveStatus = `Save failed: ${err.message}`;
+      // Queued ops exist but this role cannot perform them and no
+      // legacy token: keep everything on-device, say so plainly.
+      dirty = true;
+      await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
+      saveStatus = 'Your account role does not allow that change — it is kept on this device.';
+    }
+  } catch (err) {
+    dirty = true;
+    await saveOpsQueue(pendingOps);
+    if (err instanceof TypeError || !navigator.onLine) {
+      await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
+      saveStatus = 'Could not reach the server — queued, will sync when online';
+    } else {
+      saveStatus = opErrorMessage(err);
+      // Keep the snapshot so edits survive reload while Save retries.
+      await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
     }
   } finally {
     saving = false;
@@ -688,10 +794,11 @@ async function saveChanges() {
 }
 
 async function syncQueued() {
+  if (saving || localPreview() || !canSave()) return;
   const queue = await loadQueue();
-  if (!queue || !queue.syncPending || saving || localPreview() || !isAdmin()) return;
+  if (!pendingOps.length && !(queue && queue.syncPending)) return;
   // The in-memory library is at least as new as the queued snapshot (it was
-  // loaded from it, or edited since), so commit it rather than rewinding.
+  // loaded from it, or edited since), so save it rather than rewinding.
   dirty = true;
   await saveChanges();
 }
@@ -701,7 +808,7 @@ async function syncQueued() {
 // ---------------------------------------------------------------------------
 
 async function adminDialog() {
-  if (isAdmin()) {
+  if (legacyAdmin()) {
     if (editingSongId && hasUnsavedEditorChanges()) {
       // Locking would discard the unsaved draft (nothing saves before
       // Done editing), so confirm that first.
@@ -781,15 +888,17 @@ async function adminDialog() {
     h(
       'p',
       { class: 'modal-message' },
-      `Paste a GitHub fine-grained personal access token for ${config.owner}/${config.repo} ` +
-        'with Contents: Read and write. It is stored only in this device’s localStorage ' +
-        'and sent only to api.github.com.',
+      'Legacy fallback during the accounts transition: signing in as ' +
+        'Admin/Editor is the normal way to edit now. Or paste a GitHub ' +
+        `fine-grained token for ${config.owner}/${config.repo} with ` +
+        'Contents: Read and write. It is stored only in this device’s ' +
+        'localStorage and sent only to api.github.com.',
     ),
     field('GitHub token', patInput),
     errorEl,
   );
   await openModal({
-    title: 'Admin unlock',
+    title: 'Legacy admin unlock',
     body,
     actions: [
       { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
@@ -809,7 +918,7 @@ async function adminDialog() {
             if (err instanceof TypeError) {
               // Offline: accept now, GitHub will verify on first save.
               setPat(pat);
-              saveStatus = 'Admin unlocked (token not verified — offline)';
+              saveStatus = 'Legacy admin unlocked (token not verified — offline)';
               close('unlocked');
               render();
               return;
@@ -818,7 +927,7 @@ async function adminDialog() {
             return false;
           }
           setPat(pat);
-          saveStatus = 'Admin unlocked';
+          saveStatus = 'Legacy admin unlocked';
           close('unlocked');
           render();
           if (navigator.onLine) {
@@ -943,8 +1052,12 @@ function renderHeader() {
       ? 'duplicates'
       : parts[0] === 'review'
         ? 'review'
-        : 'library';
-  const admin = isAdmin();
+        : parts[0] === 'people'
+          ? 'people'
+          : parts[0] === 'activity'
+            ? 'activity'
+            : 'library';
+  const admin = canAdminTools();
   const closeSidebar = () => {
     if (!sidebarOpen) return;
     sidebarOpen = false;
@@ -1015,9 +1128,9 @@ function renderHeader() {
             'Offline',
           )
         : null,
-      admin && localPreview() ? h('span', { class: 'badge badge-local' }, 'Local preview') : null,
+      legacyAdmin() && localPreview() ? h('span', { class: 'badge badge-local' }, 'Local preview') : null,
       saveStatus ? h('span', { class: 'save-status', 'aria-live': 'polite' }, saveStatus) : null,
-      admin && dirty && !localPreview() && !editingSongId
+      canSave() && dirty && !localPreview() && !editingSongId
         ? h(
             'button',
             { type: 'button', class: 'btn btn-small btn-primary', disabled: saving, onclick: () => { resetEditorSelection(); render(); saveChanges(); } },
@@ -1080,12 +1193,18 @@ function renderHeader() {
                     section === 'duplicates',
                   )
                 : null,
-              admin
+              canReview()
                 ? navItem(
                     '#/review',
                     `Review queue (${reviewQueueSongs(library.songs).length})`,
                     section === 'review',
                   )
+                : null,
+              isRoleAdmin()
+                ? navItem('#/people', 'People', section === 'people')
+                : null,
+              roleCan(accountRole(), 'reviewQueue')
+                ? navItem('#/activity', 'Activity', section === 'activity')
                 : null,
             ),
             h(
@@ -1189,7 +1308,7 @@ function renderHeader() {
                   adminDialog();
                 },
               },
-              admin ? '🔓 Lock admin' : '🔒 Admin',
+              legacyAdmin() ? '🔓 Lock legacy admin' : '🔒 Legacy admin',
             ),
           )
         : null,
@@ -1349,9 +1468,9 @@ function libraryView() {
       )
     : null;
 
-  // Status filter is admin-only: public viewers never see review states.
+  // Status filter is editor/admin-only: viewers never see review states.
   let statusSelect = null;
-  if (isAdmin()) {
+  if (canReview()) {
     const presentStatuses = [...new Set(library.songs.map((s) => s.status).filter(Boolean))];
     statusSelect = h('select', { class: 'filter-select', 'aria-label': 'Filter by status' });
     statusSelect.append(h('option', { value: '' }, 'Status'));
@@ -1375,7 +1494,7 @@ function libraryView() {
     { class: 'library-controls' },
     searchWrap,
     h('div', { class: 'filter-row' }, keysBtn, statusSelect,
-      isAdmin()
+      canAddSongs()
         ? h('button', { type: 'button', class: 'btn btn-primary', onclick: () => addSongDialog(ctx) }, '+ Add song')
         : null),
     keysPanel,
@@ -1389,7 +1508,7 @@ function libraryView() {
     if (chordsOn && libraryState.keys.length) {
       results = results.filter(({ song }) => libraryState.keys.includes(normalizeKey(song.originalKey || '')));
     }
-    if (isAdmin() && libraryState.status) {
+    if (canReview() && libraryState.status) {
       results = results.filter(({ song }) => song.status === libraryState.status);
     }
     countEl.textContent =
@@ -1414,7 +1533,7 @@ function libraryView() {
           h('span', { class: 'song-card-title', dir: 'auto' }, song.title || '(untitled)'),
           // Needs-review badge: admin only, tucked under the title so the
           // key/playlist cluster stays clean for everyone.
-          isAdmin() && song.status === 'needs-review'
+          canReview() && song.status === 'needs-review'
             ? h('span', { class: 'badge badge-review song-card-badge' }, '⚠ Needs review')
             : null,
           matchType === 'lyrics'
@@ -1638,7 +1757,8 @@ function songViewEl(id, params) {
     // playlist playing key, then the original key.
     songView.transpose = parseTranspose(rawT, item ? item.transpose : 0);
   }
-  const editing = isAdmin() && editingSongId === id;
+  const editing = editingSongId === id &&
+    (canEditSongs() || (canAddSongs() && pendingNewSong() && sameId(pendingNewSong().id, id)));
   const dir = songDirection(song);
 
   const prevIndex = playlist ? adjacentPlaylistItemIndex(playlist.items, index, -1) : -1;
@@ -1776,7 +1896,7 @@ function songViewEl(id, params) {
   // Secondary actions in one ⋮ menu: Edit (admin), Share, Print.
   if (!editing) {
     controls.append(overflowMenu([
-      ...(isAdmin() ? [{
+      ...(canEditSongs() ? [{
         label: '✎ Edit song',
         onClick: () => ctx.setEditing(true),
       }] : []),
@@ -1802,7 +1922,7 @@ function songViewEl(id, params) {
 
   // Needs-review panel (only for needs-review songs), collapsed.
   const reasons = song.reviewReasons || [];
-  if (isAdmin() && !editing && song.status === 'needs-review') {
+  if (canReview() && !editing && song.status === 'needs-review') {
     wrap.append(
       h(
         'details',
@@ -2124,7 +2244,11 @@ async function importSongsFromFile() {
   });
   if (!confirmed) return;
   const result = applySongImport(library, plan);
-  markDirty();
+  const upserts = [
+    ...(plan.update || []).map((u) => library.songs.find((s) => sameId(s.id, u.existing?.id))).filter(Boolean),
+    ...(result.added ? library.songs.slice(-result.added) : []),
+  ];
+  markDirty({ op: 'import-songs', payload: { songs: JSON.parse(JSON.stringify(upserts)) } });
   if (dirty) void saveChanges();
   saveStatus = `Imported: ${result.added} added, ${result.updated} updated`;
   render();
@@ -2156,7 +2280,7 @@ async function restoreBackupFromFile() {
   });
   if (!confirmed) return;
   library = normalizeLibrary(restored);
-  markDirty();
+  markDirty({ op: 'restore-library', payload: { library: JSON.parse(JSON.stringify(library)) } });
   if (dirty) void saveChanges();
   saveStatus = 'Backup restored';
   render();
@@ -2182,8 +2306,8 @@ function reviewQueueView() {
   reviewCurrentId = song.id;
   const reasons = song.reviewReasons || [];
   const dir = songDirection(song);
-  const syncAndRender = () => {
-    markDirty();
+  const syncAndRender = (opEntry = null) => {
+    markDirty(opEntry);
     if (dirty) void saveChanges();
     render();
   };
@@ -2213,9 +2337,12 @@ function reviewQueueView() {
                 type: 'checkbox',
                 'aria-label': `Mark resolved: ${reason}`,
                 onchange: () => {
-                  const { nowReady } = tickOffReviewReason(song, i);
+                  const { removed, nowReady } = tickOffReviewReason(song, i);
                   if (nowReady) goNextAfterResolve();
-                  syncAndRender();
+                  syncAndRender({
+                    op: 'review-tick',
+                    payload: { songId: song.id, reasonIndex: i, reason: removed },
+                  });
                 },
               });
               return h('li', {}, h('label', { class: 'review-tick' }, tick,
@@ -2246,7 +2373,7 @@ function reviewQueueView() {
           }
           goNextAfterResolve();
           markSongReady(song);
-          syncAndRender();
+          syncAndRender({ op: 'mark-ready', payload: { songId: song.id } });
         },
       }, '✓ Mark ready'),
       h('button', {
@@ -2366,7 +2493,20 @@ function render() {
   else if (parts[0] === 'note') view = noteViewEl(params);
   else if (parts[0] === 'playlists') view = playlistsView();
   else if (parts[0] === 'playlist' && parts[1]) view = playlistView(parts[1]);
-  else if (parts[0] === 'review' && isAdmin()) view = reviewQueueView();
+  else if (parts[0] === 'review' && canReview()) view = reviewQueueView();
+  else if (parts[0] === 'people' && isRoleAdmin()) {
+    view = peopleView({
+      callOp: (op, payload) => account.callLibraryOp(op, payload),
+      currentUserId: account?.state?.user?.id,
+      rerender: () => render(),
+    });
+  } else if (parts[0] === 'activity' && roleCan(accountRole(), 'reviewQueue')) {
+    view = activityView({
+      callOp: (op, payload) => account.callLibraryOp(op, payload),
+      canRevert: isRoleAdmin(),
+      onReverted: () => reloadLibraryFromSource(),
+    });
+  }
   else if (parts[0] === 'import-playlist') view = importPlaylistView(params);
   else if (parts[0] === 'duplicates' && isAdmin()) {
     view = duplicatesView({
@@ -2374,6 +2514,7 @@ function render() {
       localPlaylists,
       persistLocalPlaylists,
       markDirty,
+      queueLibraryOp,
       // Decisions sync immediately, like Done editing (offline queues,
       // failure keeps the header Save for retry).
       saveNow: () => { if (dirty) void saveChanges(); },

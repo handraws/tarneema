@@ -408,3 +408,20 @@ export function idbGetLibrary() {
 export function idbSetLibrary(library) {
   return idbSet('library', library);
 }
+
+// ---- Queued library operations (role-based editing) -------------------------
+// Ops waiting for the library-ops Edge Function (offline edits, failed
+// saves). IndexedDB because a restore-library op can carry megabytes;
+// localStorage fallback only if IndexedDB is unavailable.
+
+export async function loadOpsQueue() {
+  return (await idbGet('opsQueue')) ?? readJSON(PREFIX + 'opsQueue', null);
+}
+export async function saveOpsQueue(ops) {
+  if (await idbSet('opsQueue', ops)) return true;
+  return writeJSON(PREFIX + 'opsQueue', ops);
+}
+export async function clearOpsQueue() {
+  await idbSet('opsQueue', null);
+  writeJSON(PREFIX + 'opsQueue', null);
+}

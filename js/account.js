@@ -341,6 +341,49 @@ export function createAccountClient(config, deps = {}) {
       }
     },
 
+    /**
+     * Call the library-ops Edge Function with the session JWT. The
+     * function verifies the token and the caller's role server-side;
+     * the client role is never sent. Resolves the function's JSON,
+     * throws an Error with .status/.code on failure (403 role,
+     * 409 conflict/duplicate, 429 rate limit, TypeError offline).
+     */
+    async callLibraryOp(op, payload = {}) {
+      if (!enabled) {
+        const err = new Error('Accounts are not set up yet.');
+        err.status = 0;
+        throw err;
+      }
+      let session = loadSession();
+      if (!session) {
+        const err = new Error('Sign in first.');
+        err.status = 401;
+        throw err;
+      }
+      if (!sessionFresh(session)) {
+        session = await refreshSession(session);
+        storeSession(session);
+      }
+      const res = await fetchFn(`${base}/functions/v1/library-ops`, {
+        method: 'POST',
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ op, payload }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok === false) {
+        const err = new Error(data?.error || `HTTP ${res.status}`);
+        err.status = res.status;
+        err.code = data?.code || null;
+        err.data = data;
+        throw err;
+      }
+      return data;
+    },
+
     async signOut() {
       const session = loadSession();
       storeSession(null);

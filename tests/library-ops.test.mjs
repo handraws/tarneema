@@ -1,0 +1,182 @@
+// Role-based editing tests: op permission matrix, offline queue replay,
+// mocked Edge Function client, and static Edge Function guarantees.
+// Run: node --test tests/
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  OP_MIN_ROLE, canPerformOp, makeOp, normalizeOpsQueue, replayOps,
+  opErrorMessage,
+} from '../js/library-ops.js';
+import { createAccountClient } from '../js/account.js';
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+const config = JSON.parse(read('config.json'));
+
+test('op matrix: contributor adds, editor edits/reviews, admin everything', () => {
+  const matrix = {
+    viewer: [],
+    contributor: ['add-song'],
+    editor: ['add-song', 'edit-song', 'review-tick', 'mark-ready', 'audit-list'],
+    admin: Object.keys(OP_MIN_ROLE),
+  };
+  for (const [role, allowed] of Object.entries(matrix)) {
+    for (const op of Object.keys(OP_MIN_ROLE)) {
+      assert.equal(canPerformOp(role, op), allowed.includes(op), `${role} ${op}`);
+    }
+  }
+  assert.equal(canPerformOp(null, 'add-song'), false);
+  assert.equal(canPerformOp('admin', 'nonsense'), false);
+  assert.equal(canPerformOp('contributor', 'edit-song'), false);
+  assert.equal(canPerformOp('editor', 'delete-song'), false);
+  assert.equal(canPerformOp('editor', 'set-role'), false);
+});
+
+test('ops queue: make + normalize drops junk', () => {
+  const op = makeOp('add-song', { song: { title: 'x' } }, 1000);
+  assert.equal(op.op, 'add-song');
+  assert.ok(op.id.startsWith('op-1000-'));
+  const queue = normalizeOpsQueue([
+    op, null, { op: 'bogus', payload: {} }, { op: 'edit-song' },
+    { op: 'delete-song', payload: { songId: 3 } },
+  ]);
+  assert.deepEqual(queue.map((e) => e.op), ['add-song', 'delete-song']);
+  assert.deepEqual(normalizeOpsQueue('nope'), []);
+});
+
+test('replay: in order, stops at first failure, keeps remainder', async () => {
+  const sent = [];
+  const queue = [
+    makeOp('add-song', { n: 1 }), makeOp('edit-song', { n: 2 }),
+    makeOp('edit-song', { n: 3 }),
+  ];
+  const ok = await replayOps(queue, async (op, payload) => { sent.push(payload.n); });
+  assert.deepEqual(sent, [1, 2, 3]);
+  assert.equal(ok.sent, 3);
+  assert.deepEqual(ok.remaining, []);
+
+  const boom = new Error('nope'); boom.status = 403;
+  const failed = await replayOps(queue, async (op, payload) => {
+    if (payload.n === 2) throw boom;
+  });
+  assert.equal(failed.sent, 1);
+  assert.deepEqual(failed.remaining.map((e) => e.payload.n), [2, 3]);
+  assert.equal(failed.error, boom);
+  assert.match(opErrorMessage(boom), /role does not allow/);
+  const conflict = new Error('exists'); conflict.status = 409;
+  assert.match(opErrorMessage(conflict), /Save conflict/);
+  const limited = new Error('limit'); limited.status = 429;
+  assert.match(opErrorMessage(limited), /Daily limit/);
+});
+
+function fakeStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  };
+}
+const loc = { origin: 'https://handraws.github.io', pathname: '/tarneema/', search: '', hash: '#/' };
+const session = {
+  access_token: 'jwt-123', refresh_token: 'refresh-123',
+  expires_at: Math.floor(Date.now() / 1000) + 3600,
+  user: { id: 'u1', email: 'a@example.com' },
+};
+
+test('callLibraryOp posts op+JWT to the Edge Function, never a role', async () => {
+  let seen = null;
+  const client = createAccountClient(config, {
+    fetchFn: async (url, init) => {
+      seen = { url, init };
+      return { ok: true, json: async () => ({ ok: true, op: 'add-song', songId: 's1' }) };
+    },
+    storage: fakeStorage({ 'tarneema.account.session': JSON.stringify(session) }),
+    locationLike: loc,
+  });
+  const data = await client.callLibraryOp('add-song', { song: { title: 'x' } });
+  assert.equal(data.songId, 's1');
+  assert.match(seen.url, /\/functions\/v1\/library-ops$/);
+  assert.equal(seen.init.headers.Authorization, 'Bearer jwt-123');
+  assert.equal(seen.init.headers.apikey, config.supabaseAnonKey);
+  const body = JSON.parse(seen.init.body);
+  assert.deepEqual(Object.keys(body).sort(), ['op', 'payload']);
+  assert.equal(body.op, 'add-song');
+});
+
+test('callLibraryOp surfaces 403/409 with code; signed-out rejected locally', async () => {
+  const client = createAccountClient(config, {
+    fetchFn: async () => ({
+      ok: false, status: 409,
+      json: async () => ({ ok: false, code: 'duplicate-title', error: 'Already exists.' }),
+    }),
+    storage: fakeStorage({ 'tarneema.account.session': JSON.stringify(session) }),
+    locationLike: loc,
+  });
+  await assert.rejects(client.callLibraryOp('add-song', {}), (err) => {
+    assert.equal(err.status, 409);
+    assert.equal(err.code, 'duplicate-title');
+    return true;
+  });
+  const guest = createAccountClient(config, {
+    fetchFn: async () => { throw new Error('must not be called'); },
+    storage: fakeStorage(), locationLike: loc,
+  });
+  await assert.rejects(guest.callLibraryOp('add-song', {}), /Sign in first/);
+});
+
+test('Edge Function: server-side role checks, audit, GitHub proxy', () => {
+  const fn = read('supabase/functions/library-ops/index.ts');
+  // JWT verified + role from profiles, never from the request body.
+  assert.match(fn, /auth\/v1\/user/);
+  assert.match(fn, /profiles\?id=eq\./);
+  assert.doesNotMatch(fn, /caller\.role = payload|role: payload\.role/);
+  // Full op matrix present.
+  for (const op of Object.keys(OP_MIN_ROLE)) assert.match(fn, new RegExp(`"${op}"`));
+  assert.match(fn, /"add-song": "contributor"/);
+  assert.match(fn, /"edit-song": "editor"/);
+  assert.match(fn, /"delete-song": "admin"/);
+  assert.match(fn, /403, "forbidden"/);
+  assert.match(fn, /409,\s*\n?\s*"duplicate-title"/);
+  assert.match(fn, /429, "rate-limit"/);
+  // GitHub commit with server-side token secret + conflict retry x3.
+  assert.match(fn, /Deno\.env\.get\("GITHUB_TOKEN"\)/);
+  assert.match(fn, /attempt < 3/);
+  assert.match(fn, /api\.github\.com\/repos/);
+  // Audit before/after + revert + self/last-admin guards.
+  assert.match(fn, /writeAudit/);
+  assert.match(fn, /applyRevert/);
+  assert.match(fn, /self-demote/);
+  assert.match(fn, /last-admin/);
+  // CORS locked to the app origin; no secrets baked in.
+  assert.match(fn, /https:\/\/handraws\.github\.io/);
+  assert.doesNotMatch(fn, /sb_secret|github_pat_|service_role.*=.*"/);
+  // Song validation: title, chords, caps.
+  assert.match(fn, /no-title/);
+  assert.match(fn, /bad-chord/);
+  assert.match(fn, /512 \* 1024/);
+});
+
+test('app gates UI by role and routes People/Activity', () => {
+  const app = read('js/app.js');
+  assert.match(app, /canAddSongs\(\)/);
+  assert.match(app, /canEditSongs\(\)/);
+  assert.match(app, /canReview\(\)/);
+  assert.match(app, /#\/people/);
+  assert.match(app, /#\/activity/);
+  assert.match(app, /Legacy admin/);
+  assert.match(app, /op: 'add-song'/);
+  assert.match(app, /op: 'edit-song'/);
+  assert.match(app, /op: 'delete-song'/);
+  assert.match(app, /op: 'review-tick'/);
+  assert.match(read('js/duplicates.js'), /duplicates-resolve/);
+  assert.match(read('js/people.js'), /list-people/);
+  assert.match(read('js/people.js'), /audit-revert/);
+  assert.match(read('sw.js'), /js\/library-ops\.js/);
+  assert.match(read('sw.js'), /js\/people\.js/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v49'/);
+});

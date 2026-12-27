@@ -306,7 +306,18 @@ export function duplicatesView(ctx) {
             undoStack.pop();
             undoDuplicateAction({ library, localPlaylists: ctx.localPlaylists, record: last.record });
             await ctx.persistLocalPlaylists();
-            ctx.markDirty();
+            ctx.markDirty({
+              op: 'duplicates-resolve',
+              payload: last.record.type === 'keep-both'
+                ? { deleteIds: [], unresolveKey: last.record.resolvedKey }
+                : {
+                    deleteIds: [],
+                    restoreSongs: (last.record.deleted || []).map(({ song, index }) => ({
+                      song: JSON.parse(JSON.stringify(song)), index,
+                    })),
+                    unresolveKey: last.record.resolvedKey || undefined,
+                  },
+            });
             ctx.saveNow();
             ctx.rerender();
           },
@@ -315,10 +326,10 @@ export function duplicatesView(ctx) {
     );
   }
 
-  const finish = async (record, label) => {
+  const finish = async (record, label, opEntry = null) => {
     undoStack.push({ record, label });
     await ctx.persistLocalPlaylists();
-    ctx.markDirty();
+    ctx.markDirty(opEntry);
     ctx.saveNow(); // sync immediately, like Done editing
     ctx.rerender();
   };
@@ -388,7 +399,8 @@ export function duplicatesView(ctx) {
               resolveKey: group.key,
             });
             await finish(record,
-              `Kept «${song.title || '(untitled)'}», deleted ${losers.length} cop${losers.length === 1 ? 'y' : 'ies'}.`);
+              `Kept «${song.title || '(untitled)'}», deleted ${losers.length} cop${losers.length === 1 ? 'y' : 'ies'}.`,
+              { op: 'duplicates-resolve', payload: { deleteIds: losers.map((x) => x.id), resolvedKey: group.key } });
           },
           onDeleteThis: async () => {
             // Delete just this copy; the rest of the group stays queued.
@@ -401,7 +413,8 @@ export function duplicatesView(ctx) {
               keeperId: keeper.id,
               deleteIds: [song.id],
             });
-            await finish(record, `Deleted «${song.title || '(untitled)'}».`);
+            await finish(record, `Deleted «${song.title || '(untitled)'}».`,
+              { op: 'duplicates-resolve', payload: { deleteIds: [song.id] } });
           },
         }),
       );
@@ -417,6 +430,7 @@ export function duplicatesView(ctx) {
             await finish(
               { type: 'keep-both', resolvedKey: group.key },
               `Keeping ${group.members.length === 2 ? 'both' : `all ${group.members.length}`} copies.`,
+              { op: 'duplicates-resolve', payload: { deleteIds: [], resolvedKey: group.key } },
             );
           },
         }, group.members.length === 2 ? 'Keep both' : `Keep all ${group.members.length}`),
