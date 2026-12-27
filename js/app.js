@@ -5,7 +5,6 @@
 //   #/note?pl=:pid&i=1     (a playlist note, as a stop between songs)
 //   #/playlists
 //   #/playlist/:id          (local-… My playlist on this device only)
-//   #/duplicates            (admin only — duplicate-song review queue)
 //   #/review                (editor/admin — needs-review queue)
 //   #/people                (admin only — role management)
 //   #/activity              (editor own / admin all — audit log)
@@ -60,7 +59,6 @@ import {
   draftTitleIssue,
 } from './editor.js';
 import { openStage } from './stage.js';
-import { duplicatesView, visibleDuplicateGroups } from './duplicates.js';
 import {
   playlistShareUrl,
   songShareUrl,
@@ -114,8 +112,6 @@ let localPlaylistsLoaded = false; // sync must wait for the mirror
 let localPlaylists = []; // My playlists — local mirror; syncs to the
 // signed-in account across devices, local-only for guests
 let playlistSync = null; // created once config + account client exist
-let duplicateGroups = []; // audit groups from data/duplicates.json (admin screen)
-let duplicatesLoaded = false;
 let reviewCurrentId = null; // song shown in the admin review queue
 let reviewReturn = false; // Done editing from the queue returns to it
 let pendingOps = []; // role-based ops queued for the Edge Function
@@ -614,15 +610,6 @@ async function loadAll() {
     if (fetched) fetched = normalizeLibrary(fetched);
   }
 
-  // Duplicate-review groups (admin screen data; best-effort so a deploy
-  // without the file still loads — the screen just shows none).
-  try {
-    const dupData = await fetchJSON('data/duplicates.json');
-    duplicateGroups = Array.isArray(dupData?.groups) ? dupData.groups : [];
-  } catch {
-    duplicateGroups = [];
-  }
-  duplicatesLoaded = true;
 
   // My playlists live outside the shared library: library updates, admin
   // saves and the offline queue never touch them.
@@ -1192,17 +1179,6 @@ function renderHeader() {
               { class: 'sidebar-nav', 'aria-label': 'Main' },
               navItem('#/', 'Library', section === 'library'),
               navItem('#/playlists', 'Playlists', section === 'playlists'),
-              // Duplicates review is admin-only: public viewers never
-              // see the entry (or the screen — see routing).
-              admin
-                ? navItem(
-                    '#/duplicates',
-                    duplicatesLoaded
-                      ? `Duplicates (${visibleDuplicateGroups(duplicateGroups, library.songs, library.duplicatesResolved).length})`
-                      : 'Duplicates',
-                    section === 'duplicates',
-                  )
-                : null,
               canReview()
                 ? navItem(
                     '#/review',
@@ -2560,21 +2536,7 @@ function render() {
     });
   }
   else if (parts[0] === 'import-playlist') view = importPlaylistView(params);
-  else if (parts[0] === 'duplicates' && isAdmin()) {
-    view = duplicatesView({
-      library,
-      localPlaylists,
-      persistLocalPlaylists,
-      markDirty,
-      queueLibraryOp,
-      // Decisions sync immediately, like Done editing (offline queues,
-      // failure keeps the header Save for retry).
-      saveNow: () => { if (dirty) void saveChanges(); },
-      rerender: () => render(),
-      groups: duplicateGroups,
-      groupsLoaded: duplicatesLoaded,
-    });
-  } else view = libraryView();
+  else view = libraryView();
   main.replaceChildren(view);
   if (routeChanged) {
     lastRouteKey = routeKey;

@@ -662,7 +662,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v70'/);
+  assert.match(sw, /CACHE_VERSION = 'v71'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -991,24 +991,6 @@ test('duplicates: keep-one deletes + resolves, undo restores everything', async 
   assert.deepEqual(library.duplicatesResolved, []);
 });
 
-test('duplicates: shipped data + admin-only wiring', () => {
-  const data = JSON.parse(read('data/duplicates.json'));
-  assert.equal(data.groups.length, 55);
-  for (const g of data.groups) {
-    assert.ok(g.members.length >= 2);
-    assert.ok(g.members.includes(g.recommendedKeepId), `keeper in group ${g.key}`);
-    assert.equal(g.key, [...g.members].sort((a, b) => a - b).join('-'));
-  }
-  const app = read('js/app.js');
-  assert.match(app, /parts\[0\] === 'duplicates' && isAdmin\(\)/, 'route admin-gated');
-  assert.match(app, /admin\s*\n?\s*\? navItem\(\s*\n?\s*'#\/duplicates'/, 'sidebar entry admin-only');
-  const dupSrc = read('js/duplicates.js');
-  assert.match(dupSrc, /left to review/);
-  assert.match(dupSrc, /Previously: keep both/);
-  const sw = read('sw.js');
-  assert.match(sw, /js\/duplicates\.js/);
-  assert.match(sw, /data\/duplicates\.json/);
-});
 
 test('modal keyboard: sheet pinned to visual viewport, actions outside scroll body', async () => {
   // Geometry: Android keyboard overlays layout viewport (844 tall),
@@ -1405,7 +1387,7 @@ test('38 song header: Edit/Share/Print in overflow, slim nav, playlist row', () 
   assert.match(css, /\.song-controls \{\s*flex-wrap: nowrap/);
   assert.match(css, /\.overflow-menu-item \{\s*min-height: 44px/);
   assert.match(css, /\.playlist-nav-btn \{\s*flex-direction: row/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v70'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v71'/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1441,7 +1423,7 @@ test('39 controls row: modelled widths 320/360/390/430 all fit page padding', ()
     const total = transpose + view + icons + gaps;
     assert.ok(total <= content, `${w}px: controls ${total} <= content ${content}`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v70'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v71'/);
 });
 
 test('40 playlist page: Share/Print are icon buttons next to Add note, no overflow', () => {
@@ -1463,5 +1445,5 @@ test('40 playlist page: Share/Print are icon buttons next to Add note, no overfl
   for (const [w, content, a, b, icons, gaps] of tiers) {
     assert.ok(a + b + icons + gaps <= content, `${w}px playlist row fits`);
   }
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v70'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v71'/);
 });
