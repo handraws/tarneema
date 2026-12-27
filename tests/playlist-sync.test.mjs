@@ -36,8 +36,9 @@ function fakeServer() {
   const users = new Map(); // userId -> email
   let clock = Date.parse('2026-12-27T00:00:00Z');
   const stamp = () => new Date(clock += 1000).toISOString();
+  const flags = { missingListRpc: false };
   return {
-    playlists, items, members, invites, users,
+    playlists, items, members, invites, users, flags,
     async rest(pathname, { method = 'GET', body, uid } = {}) {
       const [table, query = ''] = pathname.replace('/rest/v1/', '').split('?');
       const params = new URLSearchParams(query);
@@ -69,6 +70,10 @@ function fakeServer() {
         return [{ status: 'invited', email: body.p_email, role: body.p_role }];
       }
       if (method === 'POST' && table === 'rpc/list_playlist_sharing') {
+        if (flags.missingListRpc) {
+          const err = new Error('Could not find the function public.list_playlist_sharing(p_playlist_id) in the schema cache');
+          err.status = 404; err.code = 'PGRST202'; throw err;
+        }
         const pl = playlists.get(body.p_playlist_id);
         if (!pl || pl.owner_id !== uid) throw new Error('Only the playlist owner can view sharing');
         return {
@@ -311,7 +316,7 @@ test('guest never syncs; app wiring + SW precache present', async () => {
   assert.match(app, /playlistSync\?\.poke\(\)/);
   assert.match(app, /synced to your account across your devices/);
   assert.match(read('sw.js'), /js\/playlist-sync\.js/);
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v64'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v65'/);
 });
 
 test('sync before local mirror loads never tombstones playlists', async () => {
@@ -502,4 +507,19 @@ test('shared: account switching on one device leaves no duplicate copy', async (
     'owner sign-back must not duplicate either');
   const sharing = await ownerSync2.listSharing(local[0].id);
   assert.equal(sharing.members.length, 1);
+});
+
+test('shared: listSharing falls back to direct reads when RPC missing (SQL not re-run)', async () => {
+  const server = fakeServer();
+  server.flags.missingListRpc = true;
+  const owner = device(server, [sunday], { userId: 'user-1', email: 'owner@example.com' });
+  device(server, [], { userId: 'user-2', email: 'band@example.com' });
+  await owner.sync.syncNow();
+  await owner.sync.invite('local-aaa', 'band@example.com', 'editor');
+  await owner.sync.invite('local-aaa', 'pending@example.com', 'viewer');
+  const sharing = await owner.sync.listSharing('local-aaa');
+  assert.equal(sharing.members.length, 1);
+  assert.equal(sharing.members[0].email, 'band@example.com');
+  assert.equal(sharing.invites.length, 1);
+  assert.equal(sharing.invites[0].email, 'pending@example.com');
 });

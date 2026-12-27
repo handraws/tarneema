@@ -605,15 +605,26 @@ export function createPlaylistSync(deps) {
           return { members: row.members || [], invites: row.invites || [] };
         }
       } catch (err) {
-        // Owner-only rejection is real; only a missing RPC (SQL not
-        // re-run yet) falls back to direct RLS-scoped reads.
-        if (/owner/i.test(err?.message || '')) throw err;
+        // Owner-only rejection from an existing RPC is real. A missing
+        // RPC (404 / PGRST202, updated SQL not re-run yet) — or any
+        // other RPC failure — falls back to direct RLS-scoped reads,
+        // which return the owner's member/invite rows under the
+        // original policies.
+        const missing = err?.status === 404 || err?.code === 'PGRST202'
+          || /could not find the function|function .* does not exist/i.test(err?.message || '');
+        if (!missing && /owner/i.test(err?.message || '')) throw err;
       }
-      const [members, invites] = await Promise.all([
+      // One failing direct read must not hide the other: return
+      // whichever succeeds, throw only if both fail.
+      const [m, i] = await Promise.allSettled([
         deps.account.rest(`/rest/v1/playlist_members?playlist_id=eq.${entry.uuid}&select=*`),
         deps.account.rest(`/rest/v1/playlist_invites?playlist_id=eq.${entry.uuid}&select=*`),
       ]);
-      return { members: members || [], invites: invites || [] };
+      if (m.status === 'rejected' && i.status === 'rejected') throw m.reason;
+      return {
+        members: m.status === 'fulfilled' ? (m.value || []) : [],
+        invites: i.status === 'fulfilled' ? (i.value || []) : [],
+      };
     },
     async removeMember(localId, memberUserId) {
       const entry = state.map[localId];
