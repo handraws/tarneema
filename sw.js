@@ -19,13 +19,14 @@
 //   an update finishes installing); install also skipWaiting()s, and
 //   activate claims clients, so updates apply without a manual reload.
 
-const CACHE_VERSION = 'v43';
+const CACHE_VERSION = 'v44';
 const CACHE = `tarneema-${CACHE_VERSION}`;
 
 const SHELL = [
   './',
   'index.html',
   'css/app.css',
+  'css/print.css',
   'js/app.js',
   'js/ui.js',
   'js/render.js',
@@ -36,6 +37,9 @@ const SHELL = [
   'js/store.js',
   'js/github.js',
   'js/duplicates.js',
+  'js/share.js',
+  'js/admin-tools.js',
+  'js/print.js',
   'manifest.webmanifest',
   'config.json',
   'icons/icon.svg',

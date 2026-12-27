@@ -1,0 +1,222 @@
+/* Tarneema — printing. Loaded alongside css/app.css; everything here is
+   scoped to print (plus hiding #print-root on screen), so the app UI is
+   untouched. Print is always light: white paper, black lyrics, dark
+   red/brown chords, whatever theme the app is in. The sheet markup is
+   built by js/print.js and reuses render.js classes (.song-sections,
+   .song-section, .section-label, .song-line, .segment, .chord-row,
+   .chord, .segment-word). */
+
+/* The print sheet never shows in the app itself. */
+@media screen {
+  #print-root { display: none !important; }
+}
+
+@page {
+  margin: 14mm 12mm;
+}
+
+@media print {
+  /* Force a light page even from the dark theme. */
+  html, body {
+    background: #fff !important;
+    color: #000 !important;
+    color-scheme: light;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  /* Hide all app chrome (header, main, stage, modal, sidebar roots…):
+     only the print sheet reaches paper. */
+  body > *:not(#print-root) { display: none !important; }
+
+  #print-root {
+    display: block !important;
+    position: static;
+    width: auto;
+    margin: 0;
+    padding: 0;
+    background: #fff;
+    color: #000;
+    font-family: var(--font, system-ui, -apple-system, "Segoe UI", Roboto,
+      "Noto Sans Arabic", "Noto Kufi Arabic", sans-serif);
+    /* Paper sizes for the shared song markup: render.js/app.css read
+       these variables, so overriding them here rescales chords+lyrics. */
+    --lyric-size: 13pt;
+    --chord-size: 10pt;
+    /* Light-theme values for any app.css rule that still applies. */
+    --bg: #fff;
+    --surface: #fff;
+    --surface-2: #fff;
+    --text: #000;
+    --muted: #444;
+    --border: #bbb;
+    --accent: #7a2e0e;
+    --accent-strong: #7a2e0e;
+    --chord-color: #8b1a1a;
+    --shadow: none;
+  }
+  /* No screen decoration (gradients, card shadows, pills) on paper. */
+  #print-root * {
+    background: transparent !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  /* ---------- Playlist cover ---------- */
+  .print-playlist-cover {
+    border-bottom: 2px solid #000;
+    padding-bottom: 10pt;
+    margin-bottom: 18pt;
+    break-inside: avoid;
+    break-after: avoid;
+  }
+  .print-playlist-title {
+    font-size: 26pt;
+    line-height: 1.2;
+    margin: 0;
+    text-align: start;
+    overflow-wrap: break-word;
+  }
+  .print-playlist-count {
+    font-size: 12pt;
+    color: #444;
+    margin: 4pt 0 0;
+  }
+
+  /* ---------- Song sheet ---------- */
+  .print-song {
+    /* Keep a short song on one page; a song taller than a page still
+       breaks (browsers override avoid when it cannot fit). */
+    break-inside: avoid;
+    page-break-inside: avoid;
+    text-align: start;
+  }
+  /* …except the first song of a playlist, which flows on from the
+     cover header instead of leaving the cover page mostly blank. */
+  .print-playlist .print-song:first-of-type {
+    break-inside: auto;
+    page-break-inside: auto;
+  }
+  /* Each following song starts on a fresh page. js/print.js adds
+     .print-page-break; the sibling rule covers bare song lists. */
+  .print-page-break,
+  .print-song + .print-song {
+    break-before: page;
+    page-break-before: always;
+  }
+  .print-song[dir="rtl"] { text-align: right; }
+  .print-song[dir="ltr"] { text-align: left; }
+
+  .print-song-header {
+    border-bottom: 1px solid #bbb;
+    padding-bottom: 6pt;
+    margin-bottom: 12pt;
+    break-inside: avoid;
+    break-after: avoid;
+  }
+  .print-song-title {
+    font-size: 20pt;
+    line-height: 1.25;
+    margin: 0;
+    text-align: start;
+    overflow-wrap: break-word;
+  }
+  .print-song-number {
+    color: #444;
+    unicode-bidi: isolate;
+  }
+  .print-song-key {
+    font-size: 11pt;
+    font-weight: 600;
+    color: #444;
+    margin: 3pt 0 0;
+  }
+  /* Key text itself is LTR ("Key: Bm (original Am)"), but it aligns to
+     the song's reading edge. */
+  .print-song[dir="rtl"] .print-song-key { text-align: right; }
+  .print-song[dir="ltr"] .print-song-key { text-align: left; }
+
+  /* ---------- Notes between songs ---------- */
+  .print-note {
+    font-size: 12pt;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    border-inline-start: 3px solid #8b1a1a;
+    padding: 2pt 0 2pt 10pt;
+    padding-inline-start: 10pt;
+    padding-inline-end: 0;
+    margin: 0 0 16pt;
+    break-inside: avoid;
+  }
+
+  /* ---------- Shared song markup (render.js) on paper ---------- */
+  #print-root .song-sections {
+    font-size: var(--lyric-size);
+    color: #000;
+  }
+  #print-root .song-section {
+    margin-bottom: 16pt;
+    /* Keep a section together where it fits; longer sections break. */
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  #print-root .section-label {
+    display: block;
+    font-size: 10pt;
+    font-weight: 700;
+    /* No letter-spacing: it breaks Arabic letter joining. */
+    letter-spacing: normal;
+    color: #555;
+    border: 0;
+    padding: 0;
+    margin: 0 0 6pt;
+    text-align: start;
+    break-after: avoid;
+  }
+  #print-root .song-line {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 0.38em;
+    row-gap: 0.55em;
+    align-items: flex-end;
+    margin-bottom: 0.55em;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  #print-root .song-line-lyrics-only {
+    row-gap: 0.15em;
+    margin-bottom: 0.35em;
+  }
+  #print-root .segment {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-width: 0.4em;
+  }
+  #print-root .chord-row {
+    display: inline-flex;
+    gap: 0.45em;
+    align-items: baseline;
+    min-height: calc(var(--chord-size) * 1.35);
+    font-size: var(--chord-size);
+    line-height: 1.35;
+  }
+  #print-root .chord {
+    color: #8b1a1a !important;
+    font-weight: 700;
+    white-space: nowrap;
+    unicode-bidi: isolate;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  #print-root .segment-word {
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  #print-root .empty-note {
+    color: #444;
+    padding: 0;
+    text-align: start;
+  }
+}

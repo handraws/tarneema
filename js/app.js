@@ -6,6 +6,8 @@
 //   #/playlists
 //   #/playlist/:id          (local-… My playlist on this device only)
 //   #/duplicates            (admin only — duplicate-song review queue)
+//   #/review                (admin only — needs-review queue)
+//   #/import-playlist?d=…   (shared playlist link — save as new playlist)
 
 import { h, openModal, confirmDialog, field } from './ui.js';
 import { renderSections, transposePill, songDirection, currentKeyOf } from './render.js';
@@ -61,6 +63,27 @@ import {
 } from './editor.js';
 import { openStage } from './stage.js';
 import { duplicatesView, visibleDuplicateGroups } from './duplicates.js';
+import {
+  playlistShareUrl,
+  songShareUrl,
+  decodePlaylistShare,
+  materializeSharedPlaylist,
+  showShareLinkDialog,
+} from './share.js';
+import {
+  backupFilename,
+  downloadBackup,
+  validateImportedSongs,
+  planSongImport,
+  applySongImport,
+  validateBackupLibrary,
+  reviewQueueSongs,
+  reviewQueueState,
+  advanceReviewQueue,
+  tickOffReviewReason,
+  markSongReady,
+} from './admin-tools.js';
+import { printSong, printPlaylist } from './print.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -84,6 +107,8 @@ let sidebarOpen = false;
 let localPlaylists = []; // "My playlists" — this device only, never synced
 let duplicateGroups = []; // audit groups from data/duplicates.json (admin screen)
 let duplicatesLoaded = false;
+let reviewCurrentId = null; // song shown in the admin review queue
+let reviewReturn = false; // Done editing from the queue returns to it
 
 const libraryState = { query: '', keys: [], keysOpen: false, status: '', limit: 200 };
 const songView = { key: '', transpose: 0, viewMenuOpen: false };
@@ -482,6 +507,13 @@ const ctx = {
       library.songs.push(song);
     }
     if (changed) markDirty();
+    if (reviewReturn) {
+      reviewReturn = false;
+      songView.key = '';
+      if (changed) saveAfterDoneEditing();
+      location.hash = '#/review';
+      return;
+    }
     // Re-initialise transpose from the (possibly new) original key /
     // playlist playing key instead of keeping a pre-edit transpose.
     songView.key = '';
@@ -795,11 +827,13 @@ function currentSongId() {
 function renderHeader() {
   const header = document.getElementById('app-header');
   const { parts } = currentRoute();
-  const section = ['playlists', 'playlist', 'note'].includes(parts[0])
+  const section = ['playlists', 'playlist', 'note', 'import-playlist'].includes(parts[0])
     ? 'playlists'
     : parts[0] === 'duplicates'
       ? 'duplicates'
-      : 'library';
+      : parts[0] === 'review'
+        ? 'review'
+        : 'library';
   const admin = isAdmin();
   const closeSidebar = () => {
     if (!sidebarOpen) return;
@@ -936,6 +970,13 @@ function renderHeader() {
                     section === 'duplicates',
                   )
                 : null,
+              admin
+                ? navItem(
+                    '#/review',
+                    `Review queue (${reviewQueueSongs(library.songs).length})`,
+                    section === 'review',
+                  )
+                : null,
             ),
             h(
               'div',
@@ -1005,6 +1046,27 @@ function renderHeader() {
               saveStatus ? h('p', { class: 'hint sidebar-status', 'aria-live': 'polite' }, saveStatus) : null,
               !navigator.onLine ? h('p', { class: 'hint' }, 'Offline — library available from cache.') : null,
             ),
+            admin
+              ? h(
+                  'div',
+                  { class: 'sidebar-settings sidebar-admin-tools' },
+                  h('h2', { class: 'sidebar-heading' }, 'Admin tools'),
+                  h('button', {
+                    type: 'button', class: 'btn sidebar-tool-btn',
+                    onclick: () => { closeSidebar(); downloadBackup(library); saveStatus = 'Backup downloaded'; renderHeader(); },
+                  }, '⬇ Backup library'),
+                  h('button', {
+                    type: 'button', class: 'btn sidebar-tool-btn',
+                    onclick: () => { closeSidebar(); importSongsFromFile(); },
+                  }, 'Import songs (JSON)'),
+                  h('button', {
+                    type: 'button', class: 'btn sidebar-tool-btn',
+                    onclick: () => { closeSidebar(); restoreBackupFromFile(); },
+                  }, 'Restore backup'),
+                  h('p', { class: 'hint' },
+                    'Import loads a songs JSON file (e.g. prepared from new Drive sheets). Ask Muse to check Drive for new sheets.'),
+                )
+              : null,
             h('span', { class: 'sidebar-spacer' }),
             h(
               'button',
@@ -1598,6 +1660,26 @@ function songViewEl(id, params) {
       playlistAddIcon(),
     ),
   );
+  if (!editing) {
+    controls.append(
+      h('button', {
+        type: 'button', class: 'btn',
+        'aria-label': `Share link to ${song.title || 'song'}`,
+        onclick: () => showShareLinkDialog({
+          title: 'Share song',
+          url: songShareUrl(location.href, song.id, songView.transpose),
+          message: songView.transpose
+            ? `Opens “${song.title || '(untitled)'}” in ${currentKeyOf(song, songView.transpose)}.`
+            : `Opens “${song.title || '(untitled)'}” in its original key.`,
+        }),
+      }, 'Share'),
+      h('button', {
+        type: 'button', class: 'btn',
+        'aria-label': `Print ${song.title || 'song'}`,
+        onclick: () => printSong(song, { transpose: songView.transpose, showChords: showChords() }),
+      }, 'Print'),
+    );
+  }
   wrap.append(controls);
 
   // Needs-review panel (only for needs-review songs), collapsed.
@@ -1784,6 +1866,26 @@ function playlistView(id) {
       playlistMenu(playlist, ctx)),
   );
   wrap.append(playlistBar(playlist, ctx, scope));
+  wrap.append(
+    h('div', { class: 'playlist-actions' },
+      h('button', {
+        type: 'button', class: 'btn btn-small',
+        onclick: () => {
+          const { url, tooLong } = playlistShareUrl(location.href, playlist);
+          showShareLinkDialog({
+            title: 'Share playlist',
+            url,
+            tooLong,
+            message: `Anyone opening this link can save “${playlist.name}” (${playlistSongCount(playlist.items)} songs) as a new playlist on their device.`,
+          });
+        },
+      }, 'Share playlist'),
+      h('button', {
+        type: 'button', class: 'btn btn-small',
+        onclick: () => printPlaylist(playlist, (id) => songById(id), { showChords: showChords() }),
+      }, 'Print / PDF'),
+    ),
+  );
   if (!playlist.items.length) {
     wrap.append(h('p', { class: 'empty-note' }, 'This playlist is empty.'));
   }
@@ -1843,6 +1945,267 @@ function playlistView(id) {
   return wrap;
 }
 
+
+// ---------------------------------------------------------------------------
+// Admin tools: backup / import / restore (sidebar, admin only)
+// ---------------------------------------------------------------------------
+
+function pickJsonFile() {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'application/json,.json';
+    input.addEventListener('change', async () => {
+      const file = input.files && input.files[0];
+      if (!file) return resolve(null);
+      try {
+        resolve(JSON.parse(await file.text()));
+      } catch {
+        await openModal({
+          title: 'Could not read file',
+          body: h('p', { class: 'modal-message' }, 'That file is not valid JSON.'),
+          actions: [{ label: 'OK', kind: 'primary', onClick: (close) => close(true) }],
+        });
+        resolve(null);
+      }
+    });
+    input.click();
+  });
+}
+
+async function importSongsFromFile() {
+  const data = await pickJsonFile();
+  if (data === null) return;
+  const { ok, songs, errors } = validateImportedSongs(data);
+  if (!ok || !songs.length) {
+    await openModal({
+      title: 'Import songs (JSON)',
+      body: h('div', {},
+        h('p', { class: 'modal-message' },
+          ok ? 'No songs found in that file.' : 'That file could not be imported:'),
+        ...(errors || []).map((e) => h('p', { class: 'hint' }, e))),
+      actions: [{ label: 'OK', kind: 'primary', onClick: (close) => close(true) }],
+    });
+    return;
+  }
+  const plan = planSongImport(library.songs, songs);
+  const { counts } = plan;
+  const confirmed = await confirmDialog({
+    title: 'Import songs?',
+    message:
+      `${counts.add} new song${counts.add === 1 ? '' : 's'} will be added, ` +
+      `${counts.update} existing song${counts.update === 1 ? '' : 's'} updated (matched by id or title, content replaced), ` +
+      `${counts.unchanged} unchanged` +
+      (counts.skipped ? `, ${counts.skipped} skipped as duplicates in the file` : '') +
+      '. This syncs like a normal edit.',
+    confirmLabel: 'Import',
+    cancelLabel: 'Cancel',
+  });
+  if (!confirmed) return;
+  const result = applySongImport(library, plan);
+  markDirty();
+  if (dirty) void saveChanges();
+  saveStatus = `Imported: ${result.added} added, ${result.updated} updated`;
+  render();
+}
+
+async function restoreBackupFromFile() {
+  const data = await pickJsonFile();
+  if (data === null) return;
+  const { ok, library: restored, errors } = validateBackupLibrary(data);
+  if (!ok) {
+    await openModal({
+      title: 'Restore backup',
+      body: h('div', {},
+        h('p', { class: 'modal-message' }, 'That file is not a valid Tarneema backup:'),
+        ...(errors || []).map((e) => h('p', { class: 'hint' }, e))),
+      actions: [{ label: 'OK', kind: 'primary', onClick: (close) => close(true) }],
+    });
+    return;
+  }
+  const confirmed = await confirmDialog({
+    title: 'Restore backup?',
+    message:
+      `This replaces the whole library (${library.songs.length} songs) with the backup ` +
+      `(${restored.songs.length} songs) and syncs it to everyone. ` +
+      `Tip: download a fresh backup first (${backupFilename()}). Playlists on this device are not affected.`,
+    confirmLabel: 'Restore',
+    cancelLabel: 'Cancel',
+    danger: true,
+  });
+  if (!confirmed) return;
+  library = normalizeLibrary(restored);
+  markDirty();
+  if (dirty) void saveChanges();
+  saveStatus = 'Backup restored';
+  render();
+}
+
+// ---------------------------------------------------------------------------
+// Review queue (admin only): step through needs-review songs one at a time
+// ---------------------------------------------------------------------------
+
+function reviewQueueView() {
+  const wrap = h('div', { class: 'view review-queue-view' });
+  const state = reviewQueueState(library.songs, reviewCurrentId);
+  if (!state.song) {
+    reviewCurrentId = null;
+    wrap.append(
+      h('h1', { class: 'view-title' }, 'Review queue'),
+      h('p', { class: 'empty-note' }, '🎉 All clear — no songs need review.'),
+      h('a', { class: 'btn', href: '#/' }, 'Back to library'),
+    );
+    return wrap;
+  }
+  const song = state.song;
+  reviewCurrentId = song.id;
+  const reasons = song.reviewReasons || [];
+  const dir = songDirection(song);
+  const syncAndRender = () => {
+    markDirty();
+    if (dirty) void saveChanges();
+    render();
+  };
+  // Capture where to land BEFORE a tick/mark-ready removes this song
+  // from the queue (afterwards there is no position to advance from).
+  const nextId = advanceReviewQueue(library.songs, song.id, 1);
+  const prevId = advanceReviewQueue(library.songs, song.id, -1);
+  const goNextAfterResolve = () => { reviewCurrentId = nextId ?? prevId ?? null; };
+
+  wrap.append(
+    h('div', { class: 'song-topbar' },
+      h('a', { class: 'btn btn-small btn-ghost back-link', href: '#/' }, '‹ Exit queue')),
+    h('h1', { class: 'view-title' }, 'Review queue'),
+    h('p', { class: 'result-count', 'aria-live': 'polite' },
+      `${state.position} of ${state.total} left to review`),
+    h('h2', { class: 'song-title review-song-title', dir }, song.title || '(untitled)'),
+    showChords() && song.originalKey
+      ? h('p', { class: 'hint' }, `Original key: ${normalizeKey(song.originalKey)}`)
+      : null,
+    h('div', { class: 'review-panel review-queue-panel' },
+      h('p', { class: 'review-queue-heading' },
+        reasons.length ? 'Tick off each check as you verify it:' : 'No reasons recorded for this song.'),
+      reasons.length
+        ? h('ul', { class: 'review-reasons review-tick-list' },
+            ...reasons.map((reason, i) => {
+              const tick = h('input', {
+                type: 'checkbox',
+                'aria-label': `Mark resolved: ${reason}`,
+                onchange: () => {
+                  const { nowReady } = tickOffReviewReason(song, i);
+                  if (nowReady) goNextAfterResolve();
+                  syncAndRender();
+                },
+              });
+              return h('li', {}, h('label', { class: 'review-tick' }, tick,
+                h('span', { dir: 'auto' }, reason)));
+            }))
+        : null,
+    ),
+    h('div', { class: 'review-queue-actions' },
+      h('button', {
+        type: 'button', class: 'btn', disabled: prevId === null,
+        onclick: () => { reviewCurrentId = prevId; render(); },
+      }, '‹ Prev'),
+      h('button', {
+        type: 'button', class: 'btn',
+        onclick: () => { reviewReturn = true; ctx.openSong(song.id, { edit: true }); },
+      }, '✎ Edit song'),
+      h('button', {
+        type: 'button', class: 'btn btn-primary',
+        onclick: async () => {
+          if (reasons.length) {
+            const ok = await confirmDialog({
+              title: 'Mark ready?',
+              message: `“${song.title || '(untitled)'}” still has ${reasons.length} unchecked reason${reasons.length === 1 ? '' : 's'}. Mark it ready anyway?`,
+              confirmLabel: 'Mark ready',
+              cancelLabel: 'Keep reviewing',
+            });
+            if (!ok) return;
+          }
+          goNextAfterResolve();
+          markSongReady(song);
+          syncAndRender();
+        },
+      }, '✓ Mark ready'),
+      h('button', {
+        type: 'button', class: 'btn', disabled: nextId === null,
+        onclick: () => { reviewCurrentId = nextId; render(); },
+      }, 'Skip ›'),
+    ),
+  );
+  const container = h('div', { class: 'song-container' });
+  applyViewPrefs(container);
+  container.append(renderSections(song, { transpose: 0, showChords: showChords() }));
+  wrap.append(container);
+  return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Shared playlist link landing: preview + save as a new local playlist
+// ---------------------------------------------------------------------------
+
+function importPlaylistView(params) {
+  const wrap = h('div', { class: 'view import-playlist-view' });
+  const decoded = decodePlaylistShare(params.get('d') || '');
+  if (!decoded) {
+    wrap.append(
+      h('h1', { class: 'view-title' }, 'Shared playlist'),
+      h('p', { class: 'empty-note' },
+        'This playlist link could not be read — it may have been cut off when it was sent. Ask for the link again.'),
+      h('a', { class: 'btn', href: '#/playlists' }, 'Go to my playlists'),
+    );
+    return wrap;
+  }
+  const preview = materializeSharedPlaylist(
+    decoded, library.songs, localPlaylists.map((p) => p.name));
+  wrap.append(
+    h('h1', { class: 'view-title' }, 'Shared playlist'),
+    h('h2', { class: 'song-title', dir: 'auto' }, decoded.name || '(untitled playlist)'),
+    h('p', { class: 'result-count' },
+      `${preview.songCount} song${preview.songCount === 1 ? '' : 's'}` +
+      (preview.noteCount ? ` · ${preview.noteCount} note${preview.noteCount === 1 ? '' : 's'}` : '')),
+    preview.missing.length
+      ? h('p', { class: 'banner banner-warn' },
+          `${preview.missing.length} song${preview.missing.length === 1 ? ' is' : 's are'} no longer in the library and will be skipped.`)
+      : null,
+    h('div', { class: 'song-list import-preview-list' },
+      ...decoded.items.map((item) => {
+        if (item.type === 'note') {
+          return h('div', { class: 'song-card playlist-note-item import-preview-note' },
+            h('span', { class: 'song-card-main', dir: 'auto' }, `📝 ${item.text}`));
+        }
+        const song = songById(item.songId);
+        const dir = song ? songDirection(song) : 'ltr';
+        return h('div', { class: 'song-card' },
+          h('span', { class: 'song-card-main', dir, lang: dir === 'rtl' ? 'ar' : 'en' },
+            h('span', { class: 'song-card-title', dir: 'auto' },
+              song ? song.title || '(untitled)' : '(song no longer in library)')),
+          song && showChords()
+            ? h('span', { class: 'key-chip' }, currentKeyOf(song, item.transpose || 0))
+            : null);
+      })),
+    h('div', { class: 'review-queue-actions' },
+      h('button', {
+        type: 'button', class: 'btn btn-primary',
+        disabled: !preview.playlist.items.length,
+        onclick: async () => {
+          // Re-materialise at save time so the name is still unique.
+          const { playlist } = materializeSharedPlaylist(
+            decoded, library.songs, localPlaylists.map((p) => p.name));
+          localPlaylists.push(playlist);
+          await persistLocalPlaylists();
+          location.hash = `#/playlist/${encodeURIComponent(playlist.id)}`;
+        },
+      }, 'Save as new playlist'),
+      h('a', { class: 'btn', href: '#/playlists' }, 'Not now'),
+    ),
+    h('p', { class: 'hint' },
+      'Saved only on this device, works offline. It does not change the sender’s playlist.'),
+  );
+  return wrap;
+}
+
 // ---------------------------------------------------------------------------
 // Render / routing
 // ---------------------------------------------------------------------------
@@ -1882,6 +2245,8 @@ function render() {
   else if (parts[0] === 'note') view = noteViewEl(params);
   else if (parts[0] === 'playlists') view = playlistsView();
   else if (parts[0] === 'playlist' && parts[1]) view = playlistView(parts[1]);
+  else if (parts[0] === 'review' && isAdmin()) view = reviewQueueView();
+  else if (parts[0] === 'import-playlist') view = importPlaylistView(params);
   else if (parts[0] === 'duplicates' && isAdmin()) {
     view = duplicatesView({
       library,

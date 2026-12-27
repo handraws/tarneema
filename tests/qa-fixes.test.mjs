@@ -662,7 +662,7 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 
 test('11 SW v34: library-updated implemented, no-store shell/navigation', () => {
   const sw = read('sw.js');
-  assert.match(sw, /CACHE_VERSION = 'v43'/);
+  assert.match(sw, /CACHE_VERSION = 'v44'/);
   assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
@@ -896,7 +896,7 @@ test('Done editing auto-saves: changed/delete/add sync, no-change does not', () 
   assert.match(app, /library\.songs = library\.songs\.filter[\s\S]*?markDirty\(\);\s*saveAfterDoneEditing\(\);/);
   assert.match(app, /Deleting a never-committed new song saves nothing/);
   // Exactly the two Done call sites (edit/add + delete).
-  assert.equal((app.match(/saveAfterDoneEditing\(\);/g) || []).length, 2);
+  assert.equal((app.match(/saveAfterDoneEditing\(\);/g) || []).length, 3, 'delete + changed + review-queue return');
   // Offline: queued with syncPending and dirty kept, so Save stays.
   assert.match(app, /if \(!navigator\.onLine\) \{\s*dirty = true;[\s\S]*?saveQueue\(\{ library, syncPending: true/);
   assert.match(app, /Offline — edits queued, will sync/);
@@ -1176,4 +1176,165 @@ test('stage Fit: long song splits two-column on a 390px phone, short stays singl
   const stageSrc = read('js/stage.js');
   assert.match(stageSrc, /function setZoom[\s\S]*?fitActive = false;/);
   assert.doesNotMatch(stageSrc, /TWO_COLUMN_MIN_VIEWPORT = 720/);
+});
+
+// ---------------------------------------------------------------------------
+// 37. Share links, admin tools (backup/import/review), print
+// ---------------------------------------------------------------------------
+
+test('37 share: playlist roundtrip incl Arabic notes, dedupe, missing', async () => {
+  const share = await import('../js/share.js');
+  const playlist = {
+    id: 'local-x', name: 'خدمة الأحد',
+    items: [
+      { songId: 45, transpose: 2 },
+      { type: 'note', id: 'n1', text: 'صلاة 🙏 ثم ترنيمة' },
+      { songId: 7, transpose: 0 },
+      { songId: 45, transpose: -1 },
+      { type: 'note', id: 'n2', text: '  ' },
+    ],
+  };
+  const decoded = share.decodePlaylistShare(share.encodePlaylistShare(playlist));
+  assert.equal(decoded.name, 'خدمة الأحد');
+  assert.deepEqual(decoded.items, [
+    { songId: 45, transpose: 2 },
+    { type: 'note', text: 'صلاة 🙏 ثم ترنيمة' },
+    { songId: 7, transpose: 0 },
+  ]);
+  assert.equal(share.decodePlaylistShare('not!base64'), null);
+  assert.equal(share.decodePlaylistShare(''), null);
+  const { url, tooLong } = share.playlistShareUrl('https://handraws.github.io/tarneema/#/playlists', playlist);
+  assert.match(url, /^https:\/\/handraws\.github\.io\/tarneema\/#\/import-playlist\?d=/);
+  assert.equal(tooLong, false);
+  const big = { name: 'Big', items: Array.from({ length: 900 }, (_, i) => ({ songId: i + 1, transpose: 0 })) };
+  assert.equal(share.playlistShareUrl('https://x.test/', big).tooLong, true);
+  const made = share.materializeSharedPlaylist(decoded, [{ id: 45 }, { id: 99 }], ['خدمة الأحد']);
+  assert.equal(made.playlist.name, 'خدمة الأحد (2)', 'name deduped');
+  assert.match(made.playlist.id, /^local-/);
+  assert.deepEqual(made.missing, [7]);
+  assert.equal(made.songCount, 1);
+  assert.equal(made.noteCount, 1);
+  assert.equal(made.playlist.items[1].type, 'note');
+  assert.ok(made.playlist.items[1].id, 'note gets an id');
+});
+
+test('37 share: song link build/parse with transpose', async () => {
+  const share = await import('../js/share.js');
+  assert.equal(
+    share.songShareUrl('https://handraws.github.io/tarneema/#/song/1', 45, 2),
+    'https://handraws.github.io/tarneema/#/song/45?t=2');
+  assert.equal(share.songShareUrl('https://x.test/', 45, 0), 'https://x.test/#/song/45');
+  assert.deepEqual(share.parseSongShareUrl('https://x.test/#/song/45?t=-3'), { songId: '45', transpose: -3 });
+  assert.deepEqual(share.parseSongShareUrl('#/song/45'), { songId: '45', transpose: 0 });
+  assert.equal(share.parseSongShareUrl('#/playlists'), null);
+});
+
+test('37 admin: backup filename, import plan/apply dedupe, restore validation', async () => {
+  const admin = await import('../js/admin-tools.js');
+  assert.equal(admin.backupFilename(new Date(2026, 11, 27)), 'tarneema-library-2026-12-27.json');
+  const existing = [
+    { id: 1, title: 'صالح', status: 'ready', reviewReasons: [], sections: [] },
+    { id: 2, title: 'قدوس', artist: '', language: '', originalKey: '', sourceFile: '', status: 'ready', reviewReasons: [], sections: [] },
+  ];
+  const incoming = [
+    { id: 1, title: 'صالح', status: 'ready', sections: [{ label: 'قرار', lines: [[{ text: 'صالح', chords: ['Am'] }]] }] },
+    { title: 'قُدُّوس', status: 'ready', sections: [] },
+    { title: 'ترنيمة جديدة', status: 'needs-review', reviewReasons: ['check'], sections: [] },
+    { title: 'ترنيمة جديدة', status: 'ready', sections: [] },
+  ];
+  const v = admin.validateImportedSongs({ songs: incoming });
+  assert.equal(v.ok, true);
+  const plan = admin.planSongImport(existing, v.songs);
+  assert.equal(plan.counts.update, 2, 'id match + normalised-title match (diacritics ignored) both update');
+  assert.equal(plan.counts.unchanged, 0);
+  assert.equal(plan.counts.add, 1);
+  assert.equal(plan.counts.skipped, 1, 'duplicate in file skipped');
+  const library = { songs: existing };
+  const before = existing[0];
+  const result = admin.applySongImport(library, plan);
+  assert.deepEqual([result.added, result.updated], [1, 2]);
+  assert.equal(library.songs[0], before, 'update in place, identity kept');
+  assert.equal(library.songs.length, 3);
+  assert.equal(library.songs[2].id, 3, 'fresh numeric id');
+  assert.equal(admin.validateImportedSongs([{ title: '', sections: [] }]).ok, false);
+  assert.equal(admin.validateImportedSongs('nope').ok, false);
+  const backup = admin.validateBackupLibrary({ songs: existing, duplicatesResolved: ['1-2'] });
+  assert.equal(backup.ok, true);
+  assert.deepEqual(backup.library.duplicatesResolved, ['1-2']);
+  assert.equal(admin.validateBackupLibrary({ songs: [{ id: 1, title: 'a', sections: [] }, { id: 1, title: 'b', sections: [] }] }).ok, false, 'duplicate ids rejected');
+});
+
+test('37 admin: review queue advance/tick/mark ready', async () => {
+  const admin = await import('../js/admin-tools.js');
+  const songs = [
+    { id: 1, title: 'a', status: 'ready', reviewReasons: [] },
+    { id: 2, title: 'b', status: 'needs-review', reviewReasons: ['x', 'y'] },
+    { id: 3, title: 'c', status: 'needs-review', reviewReasons: ['z'] },
+  ];
+  assert.deepEqual(admin.reviewQueueSongs(songs).map((s) => s.id), [2, 3]);
+  const state = admin.reviewQueueState(songs, 3);
+  assert.deepEqual([state.position, state.total, state.song.id], [2, 2, 3]);
+  assert.equal(admin.advanceReviewQueue(songs, 2, 1), 3);
+  assert.equal(admin.advanceReviewQueue(songs, 3, 1), null, 'no wrap at end');
+  assert.equal(admin.advanceReviewQueue(songs, 2, -1), null);
+  const tick = admin.tickOffReviewReason(songs[1], 0);
+  assert.deepEqual([tick.removed, tick.nowReady, tick.remaining], ['x', false, 1]);
+  const tick2 = admin.tickOffReviewReason(songs[1], 0);
+  assert.equal(tick2.nowReady, true);
+  assert.equal(songs[1].status, 'ready');
+  admin.markSongReady(songs[2]);
+  assert.deepEqual([songs[2].status, songs[2].reviewReasons], ['ready', []]);
+  assert.equal(admin.reviewQueueState(songs, null).song, null, 'all clear');
+});
+
+test('37 print: builders, key line, page breaks, CSS contract', async () => {
+  const print = await import('../js/print.js');
+  const song = {
+    id: 1, title: 'صالح', language: 'ar', originalKey: 'Am',
+    sections: [{ label: 'قرار', lines: [[{ text: 'صالح', chords: ['Am'] }, { text: 'انت', chords: ['G'] }]] }],
+  };
+  const node = print.buildPrintSong(song, { transpose: 2, number: 1 });
+  assert.match(node.className, /print-song/);
+  assert.equal(node.getAttribute('dir'), 'rtl');
+  assert.match(node.textContent, /Key: Bm \(original Am\)/);
+  assert.match(node.textContent, /Bm/);
+  const plain = print.buildPrintSong(song, {});
+  assert.match(plain.textContent, /Key: Am/);
+  const noChords = print.buildPrintSong(song, { showChords: false });
+  assert.doesNotMatch(noChords.textContent, /Key:/);
+  const playlist = {
+    name: 'Sunday',
+    items: [
+      { songId: 1, transpose: 0 },
+      { type: 'note', id: 'n', text: 'Prayer' },
+      { songId: 404, transpose: 0 },
+      { songId: 1, transpose: 0 },
+    ],
+  };
+  // Same song twice is not a real playlist shape, but builder must cope;
+  // use two distinct songs for the page-break check instead.
+  const song2 = { ...song, id: 2, title: 'قدوس' };
+  playlist.items[3] = { songId: 2, transpose: 0 };
+  const sheet = print.buildPrintPlaylist(playlist, new Map([[1, song], [2, song2]]));
+  assert.match(sheet.textContent, /Sunday/);
+  assert.match(sheet.textContent, /2 songs/);
+  assert.match(sheet.textContent, /Prayer/);
+  const breaks = sheet.querySelectorAll('.print-page-break');
+  assert.equal(breaks.length, 1, 'page break before second song only');
+  const css = read('css/print.css');
+  assert.match(css, /@media print/);
+  assert.match(css, /body > \*:not\(#print-root\)/);
+  assert.match(css, /break-before: page/);
+  assert.match(css, /@media screen \{[^}]*#print-root \{ ?display: ?none/);
+  assert.match(read('index.html'), /css\/print\.css/);
+  const sw = read('sw.js');
+  for (const f of ['js/share.js', 'js/admin-tools.js', 'js/print.js', 'css/print.css']) {
+    assert.ok(sw.includes(`'${f}'`), `SW precaches ${f}`);
+  }
+  const app = read('js/app.js');
+  assert.match(app, /Review queue \(/);
+  assert.match(app, /#\/import-playlist\?d=/);
+  assert.match(app, /Save as new playlist/);
+  assert.match(app, /Import songs \(JSON\)/);
+  assert.match(app, /parts\[0\] === 'review' && isAdmin\(\)/, 'review queue admin-gated');
 });
