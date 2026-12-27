@@ -353,3 +353,21 @@ export async function showShareLinkDialog({ title, url, message, tooLong } = {})
 
   return openModal({ title: title || 'Share link', body, actions });
 }
+
+/** Extract a playlist share payload from pasted text: a full shared
+ *  link, a link inside a message, or the raw payload. Null if none. */
+export function extractPlaylistSharePayload(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return null;
+  const fromLink = raw.match(/import-playlist\?d=([A-Za-z0-9_-]+={0,2})/);
+  if (fromLink) return fromLink[1];
+  if (/^[A-Za-z0-9_-]+={0,2}$/.test(raw)) return raw;
+  return null;
+}
+
+/** Messenger/Facebook/Instagram etc. in-app browsers keep storage
+ *  separate from the installed app, so a playlist saved there never
+ *  appears in the app. Detect them to warn + offer copy-link. */
+export function isInAppBrowser(ua = globalThis.navigator?.userAgent || '') {
+  return /FBAN|FBAV|FB_IAB|Messenger|Instagram|Line\/|MicroMessenger|Snapchat|TikTok/i.test(String(ua));
+}

@@ -65,6 +65,8 @@ import {
   playlistShareUrl,
   songShareUrl,
   decodePlaylistShare,
+  extractPlaylistSharePayload,
+  isInAppBrowser,
   materializeSharedPlaylist,
   showShareLinkDialog,
 } from './share.js';
@@ -2028,6 +2030,39 @@ function playlistCard(playlist) {
   );
 }
 
+async function importPlaylistLinkDialog() {
+  const input = h('textarea', {
+    class: 'field-input', rows: '4',
+    placeholder: 'Paste the shared playlist link here',
+    'aria-label': 'Shared playlist link',
+  });
+  const status = h('p', { class: 'hint', 'aria-live': 'polite' }, '');
+  const body = h('div', {},
+    h('p', { class: 'modal-message' },
+      'Got a playlist link in Messenger or another app? Copy it there, paste it here, and it saves into this app.'),
+    input, status);
+  await openModal({
+    title: 'Import playlist from link',
+    body,
+    actions: [
+      { label: 'Cancel', onClick: (close) => close(false) },
+      {
+        label: 'Open playlist', kind: 'primary',
+        onClick: (close) => {
+          const payload = extractPlaylistSharePayload(input.value);
+          if (!payload || !decodePlaylistShare(payload)) {
+            status.textContent = 'That link could not be read — copy the whole link and try again.';
+            input.focus();
+            return;
+          }
+          close(true);
+          location.hash = `#/import-playlist?d=${payload}`;
+        },
+      },
+    ],
+  });
+}
+
 function playlistsView() {
   const wrap = h('div', { class: 'view playlists-view' });
   wrap.append(
@@ -2043,6 +2078,11 @@ function playlistsView() {
         'button',
         { type: 'button', class: 'btn btn-primary', onclick: () => newPlaylistDialog(ctx, 'local') },
         '+ New playlist',
+      ),
+      h(
+        'button',
+        { type: 'button', class: 'btn', onclick: importPlaylistLinkDialog },
+        'Import from link',
       ),
     ),
   );
@@ -2384,6 +2424,25 @@ function importPlaylistView(params) {
   }
   const preview = materializeSharedPlaylist(
     decoded, library.songs, localPlaylists.map((p) => p.name));
+  if (isInAppBrowser()) {
+    const copyStatus = h('span', { class: 'hint', 'aria-live': 'polite' }, '');
+    wrap.append(h('div', { class: 'banner banner-warn inapp-browser-banner' },
+      h('p', {},
+        'You opened this inside another app\u2019s browser. A playlist saved here will not appear in your installed Tarneema app. ' +
+        'Copy this link, open Tarneema, then Playlists \u2192 Import from link and paste it.'),
+      h('button', {
+        type: 'button', class: 'btn',
+        onclick: async () => {
+          try {
+            await navigator.clipboard.writeText(location.href);
+            copyStatus.textContent = ' Link copied.';
+          } catch {
+            copyStatus.textContent = ' Long-press the link in the message and choose Copy.';
+          }
+        },
+      }, 'Copy this link'),
+      copyStatus));
+  }
   wrap.append(
     h('h1', { class: 'view-title' }, 'Shared playlist'),
     h('h2', { class: 'song-title', dir: 'auto' }, decoded.name || '(untitled playlist)'),
