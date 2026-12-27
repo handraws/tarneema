@@ -167,8 +167,9 @@ export function createAccountClient(config, deps = {}) {
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) {
-      const err = new Error(data?.msg || data?.message || `HTTP ${res.status}`);
+      const err = new Error(data?.msg || data?.message || data?.error_description || `HTTP ${res.status}`);
       err.status = res.status;
+      err.code = data?.error_code || data?.code || null;
       throw err;
     }
     return data;
@@ -380,6 +381,59 @@ export function createAccountClient(config, deps = {}) {
         return { ok: true };
       } catch {
         return { ok: false, message: "Couldn't send the link — check the email and try again." };
+      }
+    },
+
+    /** Email a 6-digit sign-in code (for installed PWAs, where a magic
+     * link would sign into the browser instead of the app). */
+    async sendEmailCode(email) {
+      if (!enabled) return { ok: false, message: 'Accounts are not set up yet.' };
+      const clean = String(email || '').trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+        return { ok: false, message: 'Enter a valid email address.' };
+      }
+      try {
+        await authFetch('/auth/v1/otp', {
+          method: 'POST',
+          body: { email: clean, create_user: true },
+        });
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, message: err.status === 429
+          ? 'Too many codes requested — wait a minute and try again.'
+          : "Couldn't send the code — check the email and try again." };
+      }
+    },
+
+    /** Verify the emailed code; adopts + persists the session in this
+     * app's own storage, loads profile/role, notifies listeners. */
+    async verifyEmailCode(email, code) {
+      if (!enabled) return { ok: false, message: 'Accounts are not set up yet.' };
+      const clean = String(email || '').trim();
+      const token = String(code || '').replace(/\D/g, '');
+      if (token.length !== 6) return { ok: false, message: 'Enter the 6-digit code from your email.' };
+      try {
+        const data = await authFetch('/auth/v1/verify', {
+          method: 'POST',
+          body: { type: 'email', email: clean, token },
+        });
+        if (!data?.access_token || !data?.refresh_token) {
+          return { ok: false, message: 'That code is wrong or has expired — request a new code.' };
+        }
+        await adoptSession({
+          access_token: data.access_token,
+          refresh_token: data.refresh_token,
+          expires_at: Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600),
+          user: data.user,
+        });
+        return { ok: true };
+      } catch (err) {
+        if (err.status === 429) return { ok: false, message: 'Too many attempts — wait a minute and try again.' };
+        if (err.status === 400 || err.status === 401 || err.status === 403
+            || /expired|invalid|otp/i.test(`${err.code || ''} ${err.message || ''}`)) {
+          return { ok: false, message: 'That code is wrong or has expired — check it or request a new code.' };
+        }
+        return { ok: false, message: "Couldn't verify the code — check your connection and try again." };
       }
     },
 

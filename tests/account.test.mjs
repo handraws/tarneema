@@ -152,6 +152,48 @@ test('app wires account section; sw precaches account.js', () => {
   const app = read('js/app.js');
   assert.match(app, /function accountSection\(\)/);
   assert.match(app, /Continue with Google/);
-  assert.match(app, /Email me a sign-in link/);
+  assert.match(app, /Email me a sign-in code/);
   assert.match(read('sw.js'), /js\/account\.js/);
+});
+
+test('email code: OTP request + verify payloads, session adopted', async () => {
+  const calls = [];
+  const storage = fakeStorage();
+  const client = createAccountClient(config, {
+    fetchFn: async (url, opts = {}) => {
+      calls.push({ url, body: opts.body ? JSON.parse(opts.body) : null });
+      if (url.endsWith('/auth/v1/otp')) return { ok: true, json: async () => ({}) };
+      if (url.endsWith('/auth/v1/verify')) return { ok: true, json: async () => ({
+        access_token: 'at', refresh_token: 'rt', expires_in: 3600,
+        user: { id: 'u1', email: 'a@example.com' } }) };
+      return { ok: true, json: async () => [{ id: 'u1', email: 'a@example.com', display_name: 'Andrew', role: 'admin' }] };
+    },
+    storage, locationLike: loc,
+  });
+  assert.deepEqual(await client.sendEmailCode(' a@example.com '), { ok: true });
+  assert.match(calls[0].url, /\/auth\/v1\/otp$/);
+  assert.deepEqual(calls[0].body, { email: 'a@example.com', create_user: true });
+  assert.deepEqual(await client.verifyEmailCode('a@example.com', '12 3456'), { ok: true });
+  assert.match(calls[1].url, /\/auth\/v1\/verify$/);
+  assert.deepEqual(calls[1].body, { type: 'email', email: 'a@example.com', token: '123456' });
+  assert.equal(client.state.status, 'signed-in');
+  assert.equal(client.role, 'admin');
+  assert.ok(storage.map.has('tarneema.account.session'));
+});
+
+test('email code: wrong/expired + bad input friendly, no session', async () => {
+  const client = createAccountClient(config, {
+    fetchFn: async () => ({ ok: false, status: 403,
+      json: async () => ({ error_code: 'otp_expired', msg: 'Token has expired or is invalid' }) }),
+    storage: fakeStorage(), locationLike: loc,
+  });
+  assert.equal((await client.verifyEmailCode('a@example.com', '123')).ok, false);
+  const res = await client.verifyEmailCode('a@example.com', '000000');
+  assert.equal(res.ok, false);
+  assert.match(res.message, /wrong or has expired/);
+  assert.equal(client.state.status, 'guest');
+  const app = read('js/app.js');
+  assert.match(app, /autocomplete: 'one-time-code'/);
+  assert.match(app, /Email me a link instead/);
+  assert.match(app, /Resend code/);
 });

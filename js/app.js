@@ -790,47 +790,130 @@ async function syncQueued() {
 
 async function signInDialog() {
   if (!account?.enabled) return;
+  let closeDialog = null;
+  let cooldownTimer = null;
   const emailInput = h('input', {
     class: 'field-input', type: 'email', autocomplete: 'email',
     placeholder: 'you@example.com', dir: 'ltr', inputmode: 'email',
   });
+  const codeInput = h('input', {
+    class: 'field-input account-code-input', type: 'text', autocomplete: 'one-time-code',
+    placeholder: '123456', dir: 'ltr', inputmode: 'numeric', pattern: '[0-9]*',
+    maxlength: '6', 'aria-label': '6-digit sign-in code',
+  });
   const statusEl = h('p', { class: 'form-error account-status', role: 'alert', 'aria-live': 'polite' });
+  const emailStep = h('div', { class: 'account-step' });
+  const codeStep = h('div', { class: 'account-step', hidden: true });
+  const setStep = (code) => {
+    emailStep.hidden = code;
+    codeStep.hidden = !code;
+    statusEl.textContent = '';
+    (code ? codeInput : emailInput).focus();
+  };
+  const sendCodeBtn = h('button', { type: 'button', class: 'btn btn-primary account-wide-btn' },
+    'Email me a sign-in code');
+  const resendBtn = h('button', { type: 'button', class: 'btn btn-ghost account-wide-btn' },
+    'Resend code');
+  const startCooldown = () => {
+    let left = 30;
+    resendBtn.disabled = true;
+    resendBtn.textContent = `Resend code (${left}s)`;
+    clearInterval(cooldownTimer);
+    cooldownTimer = setInterval(() => {
+      left -= 1;
+      if (left <= 0) {
+        clearInterval(cooldownTimer);
+        resendBtn.disabled = false;
+        resendBtn.textContent = 'Resend code';
+      } else resendBtn.textContent = `Resend code (${left}s)`;
+    }, 1000);
+  };
+  const sendCode = async () => {
+    statusEl.textContent = 'Sending…';
+    sendCodeBtn.disabled = true;
+    const res = await account.sendEmailCode(emailInput.value);
+    sendCodeBtn.disabled = false;
+    if (!res.ok) { statusEl.textContent = res.message; return; }
+    codeStep.querySelector('.account-code-sent').textContent =
+      `We emailed a 6-digit code to ${emailInput.value.trim()}. Enter it here — ` +
+      'this signs in this app, even from your home screen.';
+    setStep(true);
+    startCooldown();
+  };
   const sendLink = async () => {
     statusEl.textContent = 'Sending…';
     const res = await account.sendMagicLink(emailInput.value);
     statusEl.textContent = res.ok
       ? 'Check your email for a sign-in link.'
       : res.message;
-    return false; // keep dialog open so the message is readable
   };
-  emailInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); sendLink(); }
+  const verify = async () => {
+    statusEl.textContent = 'Checking…';
+    const res = await account.verifyEmailCode(emailInput.value, codeInput.value);
+    if (!res.ok) { statusEl.textContent = res.message; codeInput.select(); return; }
+    clearInterval(cooldownTimer);
+    if (closeDialog) closeDialog('signed-in');
+  };
+  sendCodeBtn.addEventListener('click', sendCode);
+  resendBtn.addEventListener('click', async () => {
+    statusEl.textContent = 'Sending…';
+    const res = await account.sendEmailCode(emailInput.value);
+    statusEl.textContent = res.ok ? 'New code sent.' : res.message;
+    if (res.ok) startCooldown();
   });
-  const body = h(
-    'div', { class: 'account-dialog' },
-    h('p', { class: 'modal-message' },
-      'No account needed to view songs — an account syncs your playlists ' +
-      'and favourites across your devices.'),
+  emailInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); sendCode(); }
+  });
+  codeInput.addEventListener('input', () => {
+    codeInput.value = codeInput.value.replace(/\D/g, '').slice(0, 6);
+  });
+  codeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); verify(); }
+  });
+  emailStep.append(
     h('button', {
       type: 'button', class: 'btn account-google-btn',
       onclick: async () => {
         statusEl.textContent = 'Opening Google…';
         try { await account.signInWithGoogle(); }
-        catch { statusEl.textContent = "Couldn't open Google sign-in — try the email link."; }
+        catch { statusEl.textContent = "Couldn't open Google sign-in — try the email code."; }
       },
     }, 'Continue with Google'),
     h('p', { class: 'hint account-or' }, 'or'),
     field('Email', emailInput),
+    sendCodeBtn,
+    h('button', {
+      type: 'button', class: 'btn btn-ghost account-wide-btn', onclick: sendLink,
+    }, 'Email me a link instead'),
+  );
+  codeStep.append(
+    h('p', { class: 'modal-message account-code-sent' }, ''),
+    field('6-digit code', codeInput),
+    h('button', {
+      type: 'button', class: 'btn btn-primary account-wide-btn', onclick: verify,
+    }, 'Verify code and sign in'),
+    resendBtn,
+    h('button', {
+      type: 'button', class: 'btn btn-ghost account-wide-btn',
+      onclick: () => { clearInterval(cooldownTimer); codeInput.value = ''; setStep(false); },
+    }, 'Use a different email'),
+  );
+  const body = h(
+    'div', { class: 'account-dialog' },
+    h('p', { class: 'modal-message' },
+      'No account needed to view songs — an account syncs your playlists ' +
+      'and favourites across your devices.'),
+    emailStep,
+    codeStep,
     statusEl,
   );
   await openModal({
     title: 'Sign in',
     body,
-    actions: [
-      { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
-      { label: 'Email me a sign-in link', kind: 'primary', onClick: sendLink },
-    ],
+    actions: [{ label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) }],
+    onOpen: (close) => { closeDialog = close; },
   });
+  clearInterval(cooldownTimer);
 }
 
 function accountSection() {

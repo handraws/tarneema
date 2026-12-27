@@ -1457,6 +1457,10 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .account-google-btn { width: 100%; min-height: 48px; }
 .account-or { text-align: center; margin: 0; }
 .account-status { color: var(--muted); }
+.account-step { display: flex; flex-direction: column; gap: 0.7rem; }
+.account-step[hidden] { display: none; }
+.account-wide-btn { width: 100%; min-height: 48px; }
+.account-code-input { font-size: 1.6rem; letter-spacing: 0.35em; text-align: center; }
 
 /* People + Activity (admin) */
 .people-card, .activity-card { align-items: center; gap: 0.6rem; flex-wrap: wrap; }
