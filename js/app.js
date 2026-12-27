@@ -11,7 +11,7 @@
 //   #/activity              (editor own / admin all — audit log)
 //   #/import-playlist?d=…   (shared playlist link — save as new playlist)
 
-import { h, openModal, confirmDialog, field, overflowMenu } from './ui.js';
+import { h, openModal, confirmDialog, field, overflowMenu, isModalOpen } from './ui.js';
 import { renderSections, transposePill, songDirection, currentKeyOf } from './render.js';
 import { searchSongs } from './search.js';
 import { ALL_KEYS, normalizeKey, transposeKey, normalizeTranspose, parseTranspose, spokenKey } from './music.js';
@@ -664,7 +664,7 @@ let lastLibraryRefresh = 0;
  *  library when returning to the app. Skips while editing, while
  *  unsaved changes wait, or while typing; throttled to 20s. */
 async function refreshLibraryIfChanged() {
-  if (dirty || editingSongId || !navigator.onLine) return;
+  if (dirty || editingSongId || !navigator.onLine || isModalOpen()) return;
   const active = document.activeElement;
   if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
   const now = Date.now();
@@ -896,20 +896,8 @@ async function signInDialog() {
     if (e.key === 'Enter') { e.preventDefault(); verify(); }
   });
   emailStep.append(
-    h('button', {
-      type: 'button', class: 'btn account-google-btn',
-      onclick: async () => {
-        statusEl.textContent = 'Opening Google…';
-        try { await account.signInWithGoogle(); }
-        catch { statusEl.textContent = "Couldn't open Google sign-in — try the email code."; }
-      },
-    }, 'Continue with Google'),
-    h('p', { class: 'hint account-or' }, 'or'),
     field('Email', emailInput),
     sendCodeBtn,
-    h('button', {
-      type: 'button', class: 'btn btn-ghost account-wide-btn', onclick: sendLink,
-    }, 'Email me a link instead'),
   );
   codeStep.append(
     h('p', { class: 'modal-message account-code-sent' }, ''),
@@ -936,6 +924,7 @@ async function signInDialog() {
     title: 'Sign in',
     body,
     actions: [{ label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) }],
+    dismissible: false,
     onOpen: (close) => { closeDialog = close; },
   });
   clearInterval(cooldownTimer);

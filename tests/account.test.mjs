@@ -151,7 +151,6 @@ test('schema: RLS everywhere, role guard, anon revoked, admin bootstrap', () => 
 test('app wires account section; sw precaches account.js', () => {
   const app = read('js/app.js');
   assert.match(app, /function accountSection\(\)/);
-  assert.match(app, /Continue with Google/);
   assert.match(app, /Email me a sign-in code/);
   assert.match(read('sw.js'), /js\/account\.js/);
 });
@@ -194,6 +193,5 @@ test('email code: wrong/expired + bad input friendly, no session', async () => {
   assert.equal(client.state.status, 'guest');
   const app = read('js/app.js');
   assert.match(app, /autocomplete: 'one-time-code'/);
-  assert.match(app, /Email me a link instead/);
   assert.match(app, /Resend code/);
 });

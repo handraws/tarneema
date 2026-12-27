@@ -125,7 +125,7 @@ function installModalViewportListeners() {
  * Returning false from onClick keeps the dialog open (validation).
  * Resolves via close(result). Escape / backdrop click cancels.
  */
-export function openModal({ title, body, actions = [], onOpen }) {
+export function openModal({ title, body, actions = [], onOpen, dismissible = true }) {
   const root = document.getElementById('modal-root');
   return new Promise((resolve) => {
     const previouslyFocused = document.activeElement;
@@ -155,7 +155,7 @@ export function openModal({ title, body, actions = [], onOpen }) {
     };
     document.addEventListener('keydown', onKey, true);
     backdrop.addEventListener('pointerdown', (e) => {
-      if (e.target === backdrop) close(null);
+      if (dismissible && e.target === backdrop) close(null);
     });
 
     if (title) dialog.append(h('h2', { class: 'modal-title' }, title));
