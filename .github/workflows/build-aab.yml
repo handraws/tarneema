@@ -22,7 +22,7 @@ jobs:
         run: |
           npm install -g @bubblewrap/cli
           mkdir -p ~/.bubblewrap
-          echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"$ANDROID_SDK_ROOT\"}" > ~/.bubblewrap/config.json
+          echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"/usr/local/lib/android/sdk\"}" > ~/.bubblewrap/config.json
           cd play-store/twa
           bubblewrap update --skipVersionUpgrade || true
           bubblewrap build --skipPwaValidation
