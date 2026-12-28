@@ -10,15 +10,19 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - name: Decode upload keystore
+        env:
+          KS_B64: ${{ secrets.TARNEEMA_KEYSTORE_BASE64 }}
         run: |
           mkdir -p play-store/private
-          echo "${{ secrets.TARNEEMA_KEYSTORE_BASE64 }}" | base64 -d > play-store/private/upload-keystore.jks
+          echo "$KS_B64" | base64 -d > play-store/private/upload-keystore.jks
       - name: Build signed AAB with Bubblewrap
         env:
           BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ secrets.TARNEEMA_KEYSTORE_PASSWORD }}
           BUBBLEWRAP_KEY_PASSWORD: ${{ secrets.TARNEEMA_KEYSTORE_PASSWORD }}
         run: |
           npm install -g @bubblewrap/cli
+          mkdir -p ~/.bubblewrap
+          echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"$ANDROID_SDK_ROOT\"}" > ~/.bubblewrap/config.json
           cd play-store/twa
           bubblewrap update --skipVersionUpgrade || true
           bubblewrap build --skipPwaValidation
