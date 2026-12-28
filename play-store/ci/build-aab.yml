@@ -3,6 +3,7 @@ on: { workflow_dispatch: {} }
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       CI: "true"
     steps:
@@ -14,13 +15,16 @@ jobs:
       - name: Decode upload keystore
         env:
           KS_B64: ${{ secrets.TARNEEMA_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.TARNEEMA_KEYSTORE_PASSWORD }}
         run: |
+          set -euo pipefail
           mkdir -p play-store/private
           echo "$KS_B64" | base64 -d > play-store/private/upload-keystore.jks
-      - name: Build signed AAB with Bubblewrap
-        env:
-          BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ secrets.TARNEEMA_KEYSTORE_PASSWORD }}
-          BUBBLEWRAP_KEY_PASSWORD: ${{ secrets.TARNEEMA_KEYSTORE_PASSWORD }}
+          test -s play-store/private/upload-keystore.jks
+          # Fail fast if password/alias wrong (prints alias only, no secrets)
+          keytool -list -keystore play-store/private/upload-keystore.jks \
+            -storepass:env KS_PASS -alias upload
+      - name: Regenerate Android project with Bubblewrap
         run: |
           set -euo pipefail
           npm install -g @bubblewrap/cli
@@ -35,12 +39,67 @@ jobs:
           printf '{"jdkPath":"%s","androidSdkPath":"%s"}' "$JAVA_HOME" "$SDK" > ~/.bubblewrap/config.json
           cat ~/.bubblewrap/config.json; echo
           cd play-store/twa
-          # Regenerates Gradle project + icons + wrapper jar from twa-manifest.json
+          # Regenerates Gradle project + icons + wrapper jar from twa-manifest.json.
+          # We do NOT use `bubblewrap build`: its interactive prompts hang/cancel in CI
+          # (run #4). Gradle below does the same build + signing non-interactively.
           bubblewrap update --skipVersionUpgrade
-          # inquirer prompts need a PTY; yes answers any confirm
-          yes y | script -qec "bubblewrap build --skipPwaValidation" /dev/null
-          ls -la app-release-bundle.aab
+          ls -la gradle/wrapper/ app/build.gradle
+      - name: Build signed AAB with Gradle
+        env:
+          TARNEEMA_KEYSTORE_PASSWORD: ${{ secrets.TARNEEMA_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export TARNEEMA_KEYSTORE_PATH="$GITHUB_WORKSPACE/play-store/private/upload-keystore.jks"
+          cd play-store/twa
+          # Point Gradle at the runner SDK (repo local.properties has a local path)
+          printf 'sdk.dir=%s\n' "$SDK" > local.properties
+          # Accept SDK licenses so AGP can auto-download platform/build-tools if absent
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" || true
+          # Inject release signing (generated build.gradle has none; Bubblewrap
+          # normally signs externally). Passwords come from env, never written to disk.
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('app/build.gradle')
+          s = p.read_text()
+          assert 'signingConfigs' not in s, 'signingConfigs already present'
+          signing = '''    signingConfigs {
+                  release {
+                      storeFile file(System.getenv("TARNEEMA_KEYSTORE_PATH"))
+                      storePassword System.getenv("TARNEEMA_KEYSTORE_PASSWORD")
+                      keyAlias "upload"
+                      keyPassword System.getenv("TARNEEMA_KEYSTORE_PASSWORD")
+                  }
+              }
+          '''
+          assert '    buildTypes {' in s
+          s = s.replace('    buildTypes {', signing + '    buildTypes {', 1)
+          old = '        release {\n            minifyEnabled true'
+          assert old in s, 'release buildType not found'
+          s = s.replace(old, '        release {\n            signingConfig signingConfigs.release\n            minifyEnabled true', 1)
+          p.write_text(s)
+          # jcenter is shut down; dependencies come from google()/mavenCentral()
+          root = pathlib.Path('build.gradle')
+          root.write_text(root.read_text().replace('jcenter()', 'mavenCentral()'))
+          print('signing injected')
+          PY
+          grep -A8 'signingConfigs' app/build.gradle
+          chmod +x gradlew
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            ./gradlew bundleRelease --no-daemon --stacktrace
+          else
+            echo "wrapper jar missing, using standalone Gradle"
+            curl -sSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.11.1-bin.zip
+            unzip -q /tmp/gradle.zip -d /tmp
+            /tmp/gradle-8.11.1/bin/gradle bundleRelease --no-daemon --stacktrace
+          fi
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          ls -lh "$AAB"
+          keytool -printcert -jarfile "$AAB" | head -20
+          cp "$AAB" app-release-bundle.aab
       - uses: actions/upload-artifact@v4
         with:
           name: tarneema-aab
           path: play-store/twa/app-release-bundle.aab
+          if-no-files-found: error
