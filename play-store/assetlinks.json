@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "app.tarneema",
+      "sha256_cert_fingerprints": [
+        "0A:92:D1:2F:66:CB:C7:3A:52:C0:D7:1E:28:67:99:11:BB:0F:13:00:13:00:FA:97:BB:01:04:C8:16:45:60:53"
+      ]
+    }
+  }
+]
