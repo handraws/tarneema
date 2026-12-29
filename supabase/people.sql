@@ -157,6 +157,19 @@ begin
   if new.email is distinct from old.email and auth.uid() is not null then
     raise exception 'Email cannot be changed here';
   end if;
+  if new.created_at is distinct from old.created_at and auth.uid() is not null then
+    raise exception 'Join date cannot be changed here';
+  end if;
+  -- Avatar must be the person's own uploaded object (or null):
+  -- an arbitrary https URL would make every member's browser load
+  -- an attacker-chosen host in presence/member lists.
+  if new.avatar_url is distinct from old.avatar_url
+     and auth.uid() is not null
+     and new.avatar_url is not null
+     and new.avatar_url !~ ('/storage/v1/object/public/avatars/'
+       || old.id::text || '/avatar\.jpg(\?v=[0-9]+)?$') then
+    raise exception 'Avatar must be your uploaded photo';
+  end if;
   if new.display_name is distinct from old.display_name and auth.uid() is not null then
     if btrim(coalesce(new.display_name, '')) = ''
        or char_length(btrim(new.display_name)) > 100 then
@@ -171,3 +184,11 @@ begin
   return new;
 end;
 $$;
+
+-- Column-level write access: authenticated users may PATCH only
+-- display_name/avatar_url on profiles (own row, or admin any row
+-- per RLS). Role/email/created_at change only via the definer
+-- RPCs above or the service role — no direct-PATCH bypass, and
+-- role/name changes always audit-log through the RPCs.
+revoke update on public.profiles from authenticated;
+grant update (display_name, avatar_url) on public.profiles to authenticated;

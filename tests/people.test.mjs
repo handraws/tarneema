@@ -18,12 +18,13 @@ test('activity: direct audit with actor names, empty ok', async () => {
   assert.deepEqual(await loadActivity(account), []);
 });
 
-test('set role: RPC first, PATCH fallback when RPC missing', async () => {
+test('set role: RPC only, no PATCH fallback', async () => {
   const calls = [];
-  const account = fake((path) => { calls.push(path);
-    if (path.includes('rpc')) { const e = new Error('no'); e.status = 404; throw e; } return null; });
+  const account = fake((path) => { calls.push(path); return null; });
   await setPersonRole(account, '2', 'editor');
-  assert.match(calls[1], /profiles\?id=eq\.2/);
+  assert.deepEqual(calls, ['/rest/v1/rpc/set_role']);
+  const missing = fake(() => { const e = new Error('no'); e.status = 404; throw e; });
+  await assert.rejects(setPersonRole(missing, '2', 'editor'), /no/);
 });
 
 import fs from 'node:fs';
@@ -58,16 +59,13 @@ test('email validation normalises and rejects junk', () => {
   }
 });
 
-test('set name: RPC first, PATCH fallback, validation', async () => {
+test('set name: RPC only, validation', async () => {
   const calls = [];
-  const account = fake((path, opts) => { calls.push([path, opts]);
-    if (path.includes('rpc')) { const e = new Error('no'); e.status = 404; e.code = 'PGRST202'; throw e; }
-    return null; });
+  const account = fake((path, opts) => { calls.push([path, opts]); return null; });
   assert.equal(await setPersonName(account, '2', '  Mary  '), 'Mary');
   assert.match(calls[0][0], /rpc\/set_display_name/);
   assert.deepEqual(calls[0][1].body, { target_id: '2', new_name: 'Mary' });
-  assert.match(calls[1][0], /profiles\?id=eq\.2/);
-  assert.deepEqual(calls[1][1].body, { display_name: 'Mary' });
+  assert.equal(calls.length, 1);
   await assert.rejects(setPersonName(account, '2', '   '), /Enter a name/);
   await assert.rejects(setPersonName(account, '2', 'x'.repeat(101)), /too long/);
   const denied = fake(() => { const e = new Error('Admin accounts are protected'); e.status = 400; throw e; });

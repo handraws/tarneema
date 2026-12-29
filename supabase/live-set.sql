@@ -227,6 +227,7 @@ begin
   if new.id is distinct from old.id
      or new.set_id is distinct from old.set_id
      or new.created_by is distinct from old.created_by
+     or new.song_id is distinct from old.song_id
      or new.created_at is distinct from old.created_at then
     raise exception 'live_set_items identity fields are immutable';
   end if;
@@ -444,8 +445,12 @@ $$;
 -- Member picker source. Profiles RLS only exposes your own row (admin
 -- aside), so listing band members needs this narrow definer RPC:
 -- id/email/display_name/avatar_url only — never role. Any signed-in
--- user may list (the band is a closed group; membership itself is
--- still owner-managed per set). RETURNS TABLE id/email/display_name/
+-- user may list names/avatars (the band is a closed group;
+-- membership itself is still owner-managed per set), but EMAIL is
+-- only returned to admins and for your own row: open email-code
+-- sign-up means any stranger who signs in must not harvest the
+-- band's email addresses. Names are required at sign-up, so the
+-- picker stays usable without emails. RETURNS TABLE id/email/display_name/
 -- avatar_url are PL/pgSQL OUT variables (and the client's field
 -- names, so no renaming); every column reference below is qualified
 -- (p.*) and #variable_conflict use_column covers anything left
@@ -467,10 +472,25 @@ begin
   if auth.uid() is null then
     raise exception 'not_signed_in' using errcode = '42501';
   end if;
+  -- Open sign-up: a stranger who just registered must not enumerate
+  -- the band. Admins, contributor+ accounts, and anyone already in
+  -- (or owning) a live set may list; a brand-new viewer creates an
+  -- empty set first, then qualifies as owner for the picker.
+  if not (public.is_admin()
+          or public.current_role() <> 'viewer'
+          or exists (select 1 from public.live_set_members m
+                      where m.user_id = auth.uid())
+          or exists (select 1 from public.live_sets ls
+                      where ls.owner_id = auth.uid())) then
+    return;
+  end if;
   return query
-    select p.id, p.email, p.display_name, p.avatar_url
+    select p.id,
+           case when public.is_admin() or p.id = auth.uid()
+                then p.email else null end,
+           p.display_name, p.avatar_url
       from public.profiles p
-     order by p.display_name nulls last, p.email nulls last;
+     order by p.display_name nulls last, p.id;
 end;
 $$;
 
@@ -566,7 +586,17 @@ create policy live_set_items_delete_member on public.live_set_items
 drop policy if exists live_set_presence_select_member on public.live_set_presence;
 create policy live_set_presence_select_member on public.live_set_presence
   for select to authenticated
-  using (public.is_live_set_member(set_id) or public.is_live_set_owner(set_id));
+  using (
+    (public.is_live_set_member(set_id) or public.is_live_set_owner(set_id))
+    and (
+      exists (select 1 from public.live_set_members m
+               where m.set_id = live_set_presence.set_id
+                 and m.user_id = live_set_presence.user_id)
+      or live_set_presence.user_id = (select ls.owner_id
+               from public.live_sets ls
+               where ls.id = live_set_presence.set_id)
+    )
+  );
 
 drop policy if exists live_set_presence_insert_own on public.live_set_presence;
 create policy live_set_presence_insert_own on public.live_set_presence
@@ -589,6 +619,34 @@ create policy live_set_presence_update_own on public.live_set_presence
   );
 
 
+drop policy if exists live_set_presence_delete_own on public.live_set_presence;
+create policy live_set_presence_delete_own on public.live_set_presence
+  for delete to authenticated
+  using (user_id = auth.uid()
+         or public.is_live_set_owner(set_id));
+
+-- Removing a member also removes their presence row, so a former
+-- member's last_seen is not retained/readable afterwards.
+create or replace function public.cleanup_live_set_presence()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  delete from public.live_set_presence
+   where set_id = old.set_id and user_id = old.user_id;
+  return old;
+end;
+$$;
+drop trigger if exists live_set_members_presence_cleanup
+  on public.live_set_members;
+create trigger live_set_members_presence_cleanup
+  after delete on public.live_set_members
+  for each row execute function public.cleanup_live_set_presence();
+revoke all on function public.cleanup_live_set_presence()
+  from public, anon, authenticated;
+
 -- One copy of a song per set (Andrew, staging feedback). Dedupe any
 -- existing rows first (keep earliest position) so the index can build
 -- on a set that already contains duplicates.
@@ -610,26 +668,27 @@ on conflict (id) do update
   set public = true, file_size_limit = 1048576,
       allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp'];
 
+-- No select policy: a public bucket serves known public URLs
+-- without RLS, while a select policy would let anyone LIST the
+-- bucket and enumerate every member's photo/UUID.
 drop policy if exists avatars_public_read on storage.objects;
-create policy avatars_public_read on storage.objects
-  for select to public using (bucket_id = 'avatars');
 drop policy if exists avatars_own_insert on storage.objects;
 create policy avatars_own_insert on storage.objects
   for insert to authenticated
   with check (bucket_id = 'avatars'
-    and (storage.foldername(name))[1] = auth.uid()::text);
+    and name = auth.uid()::text || '/avatar.jpg');
 drop policy if exists avatars_own_update on storage.objects;
 create policy avatars_own_update on storage.objects
   for update to authenticated
   using (bucket_id = 'avatars'
     and (storage.foldername(name))[1] = auth.uid()::text)
   with check (bucket_id = 'avatars'
-    and (storage.foldername(name))[1] = auth.uid()::text);
+    and name = auth.uid()::text || '/avatar.jpg');
 drop policy if exists avatars_own_delete on storage.objects;
 create policy avatars_own_delete on storage.objects
   for delete to authenticated
   using (bucket_id = 'avatars'
-    and (storage.foldername(name))[1] = auth.uid()::text);
+    and name = auth.uid()::text || '/avatar.jpg');
 
 -- ---------------------------------------------------------------------------
 -- Grants (RLS is not enough: PostgREST checks GRANTs first — see the
@@ -645,7 +704,7 @@ grant all on public.live_sets, public.live_set_members,
   public.live_set_items to service_role;
 -- Presence: no delete grant either (see policies above).
 revoke all on public.live_set_presence from public, anon;
-grant select, insert, update on public.live_set_presence to authenticated;
+grant select, insert, update, delete on public.live_set_presence to authenticated;
 grant all on public.live_set_presence to service_role;
 
 revoke all on function public.is_live_set_member(uuid) from public, anon;
@@ -789,7 +848,10 @@ end $$;
 -- Edge Function: profiles/audit_log RLS already allows admin-read-all
 -- and editor-own-audit (schema.sql). This adds:
 --   1. set_role RPC (security definer, admin-checked, audit-logged)
---   2. live-set audit triggers (create/add/remove/key-change)
+--   2. set_display_name RPC (same; self or non-admin target only)
+--   3. live-set audit triggers (create/add/remove/key-change)
+-- Delete-user / change-email are NOT here: they need the Auth Admin
+-- API, so they live in the library-ops Edge Function (admin ops).
 
 create or replace function public.set_role(target_id uuid, new_role text)
 returns void
@@ -827,6 +889,43 @@ $$;
 
 revoke all on function public.set_role(uuid, text) from public, anon;
 grant execute on function public.set_role(uuid, text) to authenticated;
+
+-- Admin rename from the People ⋮ menu. Self-rename is allowed (same
+-- as the profile dialog); renaming ANOTHER admin is not. Audit-logged.
+create or replace function public.set_display_name(target_id uuid, new_name text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  target_role text;
+  old_name text;
+  clean_name text := btrim(coalesce(new_name, ''));
+begin
+  if not public.is_admin() then
+    raise exception 'Only an admin can change names here';
+  end if;
+  if clean_name = '' or char_length(clean_name) > 100 then
+    raise exception 'Name must be 1-100 characters';
+  end if;
+  select role, coalesce(display_name, email) into target_role, old_name
+    from public.profiles where id = target_id;
+  if target_role is null then
+    raise exception 'No such account';
+  end if;
+  if target_role = 'admin' and target_id <> auth.uid() then
+    raise exception 'Admin accounts are protected';
+  end if;
+  update public.profiles set display_name = clean_name where id = target_id;
+  insert into public.audit_log (actor_id, role_at_time, action, song_title)
+  values (auth.uid(), 'admin', 'set-name',
+          old_name || ' -> ' || clean_name);
+end;
+$$;
+
+revoke all on function public.set_display_name(uuid, text) from public, anon;
+grant execute on function public.set_display_name(uuid, text) to authenticated;
 
 -- Live-set audit: who did what, for the Activity screen. Reorder is
 -- deliberately not logged (one drag = many position updates).
@@ -881,10 +980,9 @@ begin
              for each row execute function public.audit_live_set()';
   end if;
 end $$;
-end $$;
 
--- Tighten direct-PATCH parity with set_role (team review): even an
--- admin PATCH cannot self-change, touch an admin, or promote to admin.
+-- Tighten direct-PATCH parity with set_role/set_display_name: even an
+-- admin PATCH cannot self-change role, touch an admin, or promote to admin.
 create or replace function public.protect_profile_role()
 returns trigger
 language plpgsql
@@ -903,6 +1001,38 @@ begin
   if new.email is distinct from old.email and auth.uid() is not null then
     raise exception 'Email cannot be changed here';
   end if;
+  if new.created_at is distinct from old.created_at and auth.uid() is not null then
+    raise exception 'Join date cannot be changed here';
+  end if;
+  -- Avatar must be the person's own uploaded object (or null):
+  -- an arbitrary https URL would make every member's browser load
+  -- an attacker-chosen host in presence/member lists.
+  if new.avatar_url is distinct from old.avatar_url
+     and auth.uid() is not null
+     and new.avatar_url is not null
+     and new.avatar_url !~ ('/storage/v1/object/public/avatars/'
+       || old.id::text || '/avatar\.jpg(\?v=[0-9]+)?$') then
+    raise exception 'Avatar must be your uploaded photo';
+  end if;
+  if new.display_name is distinct from old.display_name and auth.uid() is not null then
+    if btrim(coalesce(new.display_name, '')) = ''
+       or char_length(btrim(new.display_name)) > 100 then
+      raise exception 'Name must be 1-100 characters';
+    end if;
+    -- Direct-PATCH parity with set_display_name: only the admin
+    -- themself may rename an admin account.
+    if old.role = 'admin' and old.id <> auth.uid() then
+      raise exception 'Admin accounts are protected';
+    end if;
+  end if;
   return new;
 end;
 $$;
+
+-- Column-level write access: authenticated users may PATCH only
+-- display_name/avatar_url on profiles (own row, or admin any row
+-- per RLS). Role/email/created_at change only via the definer
+-- RPCs above or the service role — no direct-PATCH bypass, and
+-- role/name changes always audit-log through the RPCs.
+revoke update on public.profiles from authenticated;
+grant update (display_name, avatar_url) on public.profiles to authenticated;

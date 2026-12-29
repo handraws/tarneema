@@ -198,7 +198,7 @@ test('sql: RPCs — atomic create, version-checked reorder, band picker', () => 
   assert.match(sql, /count\(distinct u\.val\)/);
   assert.match(sql, /set position = \(o\.ord - 1\)::integer/);
   assert.match(sql, /function public\.list_band_profiles\(\)/);
-  assert.match(sql, /select p\.id, p\.email, p\.display_name, p\.avatar_url/);
+  assert.match(sql, /select p\.id,\s+case when public\.is_admin\(\)/);
   // The picker RPC must not leak roles.
   const picker = sql.slice(sql.indexOf('list_band_profiles()'),
     sql.indexOf('Row Level Security'));
@@ -231,7 +231,7 @@ test('sql: RETURNS TABLE outputs cannot collide with columns (ambiguous id)', ()
   assert.match(sql, /where s\.id = v_set\.id;/);
   const picker = sql.slice(sql.indexOf('function public.list_band_profiles()'),
     sql.indexOf('Row Level Security'));
-  assert.match(picker, /order by p\.display_name nulls last, p\.email nulls last;/);
+  assert.match(picker, /order by p\.display_name nulls last, p\.id;/);
   assert.doesNotMatch(picker, /(?<![\w.])display_name(?![\w])\s*(,|from|where)/);
 });
 
@@ -306,7 +306,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v86', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v90'/);
+  assert.match(sw, /CACHE_VERSION = 'v91'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -421,7 +421,7 @@ test('purgeLiveSetCaches: keep one account, or purge all on sign-out', () => {
 });
 
 test('app: purge + navigate off live view on sign-out/account change', () => {
-  assert.match(app, /import \{ liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker, readLiveSongContext }/);
+  assert.match(app, /createLiveSetClient, saveLiveSetKey/);
   // Previous user -> null/other purges all; null -> user keeps only
   // that user's scoped keys; confirmed guest purges all. All before
   // render() so the next view cannot read the old account's copy.
@@ -932,12 +932,14 @@ test('sql: live_set_presence heartbeat table, member-only RLS, own-row write', (
   assert.match(table, /references public\.live_sets \(id\) on delete cascade/);
   assert.match(sql, /alter table public\.live_set_presence enable row level security/);
   // Member-only select; insert/update own row only, while a member.
-  assert.match(sql, /policy live_set_presence_select_member on public\.live_set_presence\s+for select to authenticated\s+using \(public\.is_live_set_member\(set_id\) or public\.is_live_set_owner\(set_id\)\)/);
+  assert.match(sql, /policy live_set_presence_select_member[\s\S]{0,400}live_set_members m/);
   assert.match(sql, /policy live_set_presence_insert_own on public\.live_set_presence\s+for insert to authenticated\s+with check \(\s+user_id = auth\.uid\(\)/);
   assert.match(sql, /policy live_set_presence_update_own on public\.live_set_presence\s+for update to authenticated\s+using \(\s+user_id = auth\.uid\(\)[\s\S]*?with check \(\s+user_id = auth\.uid\(\)/);
-  // No delete policy / grant: leaving ages the row out instead.
-  assert.doesNotMatch(sql, /policy live_set_presence_\w+ on public\.live_set_presence\s+for delete/);
-  assert.match(sql, /grant select, insert, update on public\.live_set_presence to authenticated/);
+  // Own/owner delete + member-removal cleanup: former members'
+  // last_seen is not retained.
+  assert.match(sql, /policy live_set_presence_delete_own on public\.live_set_presence\s+for delete/);
+  assert.match(sql, /live_set_members_presence_cleanup/);
+  assert.match(sql, /grant select, insert, update, delete on public\.live_set_presence to authenticated/);
   assert.match(sql, /revoke all on public\.live_set_presence from public, anon/);
   // Server-stamped last_seen, immutable identity, NO version bump.
   assert.match(sql, /function public\.stamp_live_set_presence\(\)/);
@@ -950,6 +952,7 @@ test('sql: live_set_presence heartbeat table, member-only RLS, own-row write', (
     'live_set_presence_select_member',
     'live_set_presence_insert_own',
     'live_set_presence_update_own',
+    'live_set_presence_delete_own',
   ]) {
     assert.ok(sql.includes(`drop policy if exists ${policy} on public.live_set_presence`), policy);
   }
@@ -1325,4 +1328,55 @@ test('live song return context round-trips per set', () => {
   assert.deepEqual(ctx.items.map(i=>i.songId), [1,2]);
   assert.equal(ctx.items[1].transpose, 2);
   assert.equal(readLiveSongContext('other', store), null);
+});
+
+import { saveLiveSetKey, updateLiveSongContextTranspose } from '../js/live-set.js';
+test('QA blockers: save key from song page writes live item, removed song fails', async () => {
+  const calls = [];
+  const client = {
+    listSetItems: async () => [{ id: 'i1', song_id: '42', transpose_offset: 0 }],
+    updateItem: async (id, patch) => { calls.push([id, patch]); return [{ id, ...patch }]; },
+  };
+  await saveLiveSetKey(client, 's1', 42, 3);
+  assert.deepEqual(calls, [['i1', { transpose_offset: 3 }]]);
+  await assert.rejects(() => saveLiveSetKey(client, 's1', 99, 1),
+    /song_not_in_live_set/);
+  assert.match(app, /Save key .* to live set/);
+});
+test('QA blockers: remembered live transpose updates after save', () => {
+  const store = { data: {}, getItem(k){return this.data[k]??null;}, setItem(k,v){this.data[k]=v;} };
+  rememberLiveSongContext({ set:{id:'s1',name:'S'}, items:[
+    {id:'i1',song_id:7,transpose_offset:0,position:0}] }, store);
+  assert.equal(updateLiveSongContextTranspose('s1', 7, -2, store), true);
+  assert.equal(readLiveSongContext('s1', store).items[0].transpose, -2);
+  assert.equal(updateLiveSongContextTranspose('s1', 8, 1, store), false);
+});
+test('QA blockers: far-future presence is not live forever', () => {
+  const now = Date.parse('2026-12-30T00:00:00Z');
+  assert.equal(presenceFreshness(new Date(now + 60_000).toISOString(), now), 'live');
+  assert.equal(presenceFreshness(new Date(now + 3600_000).toISOString(), now), null);
+});
+test('QA blockers: SQL has no stray end, people block synced, emails admin-only', () => {
+  const sql = readFileSync(new URL('../supabase/live-set.sql', import.meta.url), 'utf8');
+  const people = readFileSync(new URL('../supabase/people.sql', import.meta.url), 'utf8');
+  assert.doesNotMatch(sql, /end \$\$;\nend \$\$;/);
+  assert.ok(sql.endsWith(people), 'appended people block must match people.sql');
+  assert.match(sql, /case when public\.is_admin\(\) or p\.id = auth\.uid\(\)\s+then p\.email else null end/);
+});
+test('QA blockers: draft discarded on account change; routing is crash-safe', () => {
+  assert.match(app, /prevUserId !== nextUserId[\s\S]{0,600}discardEditorDraft\(\);/);
+  assert.match(app, /try \{ return decodeURIComponent\(part\); \} catch \{ return part; \}/);
+  assert.match(app, /if \(parts\[0\] === 'people' && !isRoleAdmin\(\)\) return;/);
+  assert.match(app, /if \(parts\[0\] === 'live' && !isSignedIn\(\)\) return;/);
+});
+
+test('QA: realtime presence cannot spoof a non-member', () => {
+  const entries = mergeViewing({
+    heartbeatRows: [], now: Date.now(), knownIds: ['u1'],
+    realtimeEntries: [
+      { user_id: 'u1', name: 'Real', avatar_url: '' },
+      { user_id: 'admin-uuid', name: 'Fake Admin', avatar_url: 'https://evil.example/x.png' },
+    ],
+  });
+  assert.deepEqual(entries.map((e) => e.user_id), ['u1']);
 });

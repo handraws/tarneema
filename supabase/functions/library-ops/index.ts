@@ -808,22 +808,23 @@ function applyRevert(library: Json, entry: Json): Json {
 async function setRole(caller: { id: string; email: string; role: string }, payload: Json): Promise<Json> {
   const userId = String(payload.userId ?? "");
   const role = String(payload.role ?? "");
-  if (!userId || !ROLES.includes(role)) {
+  // Aligned with the set_role RPC / People UI admin lock: nobody
+  // is promoted TO admin here, admin accounts are never touched,
+  // and you cannot change your own role. (Admin is granted only
+  // in the Supabase dashboard / SQL editor.)
+  if (!userId || !["viewer", "contributor", "editor"].includes(role)) {
     throw new OpError(400, "bad-role", "Pick a person and a valid role.");
   }
-  if (userId === caller.id && role !== "admin") {
-    throw new OpError(403, "self-demote", "You cannot demote yourself.");
+  if (userId === caller.id) {
+    throw new OpError(403, "self-protected", "You cannot change your own role.");
   }
   const rows = await db(
     `profiles?id=eq.${encodeURIComponent(userId)}&select=id,email,display_name,role`,
   ) as Json[];
   const target = Array.isArray(rows) ? rows[0] : null;
   if (!target) throw new OpError(404, "no-person", "That person was not found.");
-  if (target.role === "admin" && role !== "admin") {
-    const admins = await db("profiles?role=eq.admin&select=id") as unknown[];
-    if (Array.isArray(admins) && admins.length <= 1) {
-      throw new OpError(403, "last-admin", "The last admin cannot be demoted.");
-    }
+  if (target.role === "admin") {
+    throw new OpError(403, "admin-protected", "Admin accounts are protected.");
   }
   if (target.role === role) return { userId, role, alreadySaved: true };
   await db(`profiles?id=eq.${encodeURIComponent(userId)}`, {
@@ -1132,6 +1133,15 @@ async function deleteUser(
   await authAdmin(`users/${encodeURIComponent(String(target.id))}`, {
     method: "DELETE",
   });
+  // Remove their profile photo too: the public avatar URL must not
+  // outlive the account. Best-effort (already-deleted is fine).
+  try {
+    await fetch(
+      `${SUPABASE_URL}/storage/v1/object/avatars/` +
+        `${encodeURIComponent(String(target.id))}/avatar.jpg`,
+      { method: "DELETE", headers: serviceHeaders() },
+    );
+  } catch { /* photo cleanup is best-effort */ }
   const auditOk = await writeAudit({
     actor_id: caller.id, role_at_time: caller.role, action: "delete-user",
     song_id: null,

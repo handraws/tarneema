@@ -82,7 +82,7 @@ import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagin
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
-import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker, readLiveSongContext } from './live-set.js';
+import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker, readLiveSongContext, createLiveSetClient, saveLiveSetKey, updateLiveSongContextTranspose } from './live-set.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -660,6 +660,10 @@ async function loadAll() {
         // regenerates an accurate status for the new account.)
         setSaveStatus(''); saveError = '';
         editingSongId = null; reviewCurrentId = null; reviewReturn = false;
+        // The draft itself too: a new account must never inherit
+        // (or commit) the previous person's unsaved edits, and a
+        // pending new-song draft must not render for them.
+        discardEditorDraft();
       }
       if (prevUserId && prevUserId !== nextUserId) {
         purgeLiveSetCaches();
@@ -1344,7 +1348,9 @@ function accountSection() {
 function currentRoute() {
   const hash = location.hash.replace(/^#/, '') || '/';
   const [path, queryString] = hash.split('?');
-  const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+  const parts = path.split('/').filter(Boolean).map((part) => {
+    try { return decodeURIComponent(part); } catch { return part; }
+  });
   return { parts, params: new URLSearchParams(queryString || '') };
 }
 
@@ -2038,6 +2044,18 @@ function viewMenu(songContainer) {
 const RETURN_ORIGIN_KEY = 'tarneema.returnOrigin';
 function rememberReturnOrigin(parts) {
   if (parts[0] === 'song' || parts[0] === 'note') return;
+  // Only windows that actually render for this account: a gated
+  // route (people/activity/review/live while signed out or under-
+  // roled) falls back to the library, so remembering it would
+  // label the back button "People" while landing on the library.
+  // Unknown/malformed routes render the library too.
+  const known = ['', 'playlists', 'playlist', 'live', 'review',
+    'people', 'activity', 'import-playlist'];
+  if (!known.includes(parts[0] || '')) return;
+  if (parts[0] === 'review' && !canReview()) return;
+  if (parts[0] === 'people' && !isRoleAdmin()) return;
+  if (parts[0] === 'activity' && !roleCan(accountRole(), 'reviewQueue')) return;
+  if (parts[0] === 'live' && !isSignedIn()) return;
   let label = 'Library';
   if (parts[0] === 'playlist' && parts[1]) label = localPlaylistById(parts[1])?.name || 'Playlist';
   else if (parts[0] === 'playlists') label = 'Playlists';
@@ -2056,7 +2074,10 @@ function readReturnOrigin() {
   try {
     const o = JSON.parse(sessionStorage.getItem(RETURN_ORIGIN_KEY) || 'null');
     if (!o || typeof o.hash !== 'string' || !o.hash.startsWith('#/') ||
-        o.hash.startsWith('#/song/')) return null;
+        o.hash.startsWith('#/song/') || o.hash.startsWith('#/note')) return null;
+    const head = o.hash.slice(2).split(/[/?]/)[0];
+    if (!['', 'playlists', 'playlist', 'live', 'review', 'people',
+      'activity', 'import-playlist'].includes(head)) return null;
     return { hash: o.hash, label: o.label || 'Library' };
   } catch { return null; }
 }
@@ -2372,11 +2393,39 @@ function songViewEl(id, params) {
       ? h('span', { class: 'playlist-nav-label', dir: 'auto' },
           songById(liveSongCtx.items[target].songId)?.title || '(untitled)')
       : null);
-    wrap.append(h('div', { class: 'playlist-nav' },
+    const liveBar = h('div', { class: 'playlist-nav' },
       navBtn(livePrev, '‹ Prev', 'playlist-nav-prev'),
       h('span', { class: 'playlist-position', dir: 'auto' },
         `${liveIndex + 1} of ${liveSongCtx.items.length}`),
-      navBtn(liveNext, 'Next ›', 'playlist-nav-next')));
+      navBtn(liveNext, 'Next ›', 'playlist-nav-next'));
+    // Save-key parity with private playlists: transposing on the
+    // song page offers to save the key back to the live set, so
+    // the whole band sees it (any member may edit the set).
+    if (showChords() && liveItem &&
+        songView.transpose !== normalizeTranspose(liveItem.transpose)) {
+      const saveBtn = h('button', {
+        type: 'button',
+        class: 'btn btn-small playlist-save-key live-save-key',
+        onclick: async () => {
+          if (saveBtn.disabled) return;
+          saveBtn.disabled = true;
+          saveBtn.textContent = 'Saving key…';
+          try {
+            await saveLiveSetKey(
+              createLiveSetClient({ account }), liveSetId, id,
+              songView.transpose);
+            updateLiveSongContextTranspose(
+              liveSetId, id, songView.transpose);
+            render();
+          } catch {
+            saveBtn.disabled = false;
+            saveBtn.textContent = "Couldn't save key — tap to retry";
+          }
+        },
+      }, `Save key ${currentKeyOf(song, songView.transpose)} to live set`);
+      liveBar.append(saveBtn);
+    }
+    wrap.append(liveBar);
   }
 
   if (editing) {

@@ -203,14 +203,40 @@ security definer
 set search_path = public
 as $$
 begin
-  if new.role is distinct from old.role
-     and auth.uid() is not null
-     and not public.is_admin() then
-    raise exception 'Only an admin can change roles';
+  if new.role is distinct from old.role and auth.uid() is not null then
+    if not public.is_admin() then
+      raise exception 'Only an admin can change roles';
+    end if;
+    if old.id = auth.uid() or old.role = 'admin' or new.role = 'admin' then
+      raise exception 'That role change is not allowed';
+    end if;
   end if;
-  -- Email belongs to the auth account; nobody edits it via the API.
   if new.email is distinct from old.email and auth.uid() is not null then
     raise exception 'Email cannot be changed here';
+  end if;
+  if new.created_at is distinct from old.created_at and auth.uid() is not null then
+    raise exception 'Join date cannot be changed here';
+  end if;
+  -- Avatar must be the person's own uploaded object (or null):
+  -- an arbitrary https URL would make every member's browser load
+  -- an attacker-chosen host in presence/member lists.
+  if new.avatar_url is distinct from old.avatar_url
+     and auth.uid() is not null
+     and new.avatar_url is not null
+     and new.avatar_url !~ ('/storage/v1/object/public/avatars/'
+       || old.id::text || '/avatar\.jpg(\?v=[0-9]+)?$') then
+    raise exception 'Avatar must be your uploaded photo';
+  end if;
+  if new.display_name is distinct from old.display_name and auth.uid() is not null then
+    if btrim(coalesce(new.display_name, '')) = ''
+       or char_length(btrim(new.display_name)) > 100 then
+      raise exception 'Name must be 1-100 characters';
+    end if;
+    -- Direct-PATCH parity with set_display_name: only the admin
+    -- themself may rename an admin account.
+    if old.role = 'admin' and old.id <> auth.uid() then
+      raise exception 'Admin accounts are protected';
+    end if;
   end if;
   return new;
 end;
@@ -311,7 +337,9 @@ grant all on public.profiles, public.playlists, public.playlist_items,
 grant select, insert, update, delete
   on public.playlists, public.playlist_items, public.favourites
   to authenticated;
-grant select, update on public.profiles to authenticated;
+grant select on public.profiles to authenticated;
+revoke update on public.profiles from authenticated;
+grant update (display_name, avatar_url) on public.profiles to authenticated;
 grant select on public.audit_log to authenticated;
 grant select, insert, update on public.song_submissions to authenticated;
 revoke all on public.profiles, public.playlists, public.playlist_items,

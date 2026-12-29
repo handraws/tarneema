@@ -274,6 +274,9 @@ export function presenceFreshness(lastSeen, now = Date.now()) {
   const seen = Date.parse(String(lastSeen || ''));
   if (!Number.isFinite(seen) || !Number.isFinite(now)) return null;
   const age = now - seen;
+  // Server-stamped, so only clock skew puts last_seen in the
+  // future; anything far-future is bogus, not "live forever".
+  if (age < -5 * 60 * 1000) return null;
   if (age < PRESENCE_LIVE_MS) return 'live';
   if (age <= PRESENCE_RECENT_MS) return 'recent';
   return null;
@@ -342,7 +345,13 @@ export function mergeViewing({
   self = null,
   selfLive = false,
   now = Date.now(),
+  knownIds = null,
 } = {}) {
+  // Realtime presence payloads are client-chosen: when the caller
+  // knows the member list, realtime-only entries for anyone else
+  // are dropped (spoofed user_id), and names/avatars are taken
+  // from profiles by the caller, never trusted from the payload.
+  const known = knownIds ? new Set([...knownIds].map(String)) : null;
   const byUser = new Map();
   const heartbeatIds = new Set();
   for (const row of Array.isArray(heartbeatRows) ? heartbeatRows : []) {
@@ -370,7 +379,7 @@ export function mergeViewing({
       if (!existing.avatar_url && entry.avatar_url) {
         existing.avatar_url = entry.avatar_url;
       }
-    } else if (!heartbeatIds.has(userId)) {
+    } else if (!heartbeatIds.has(userId) && (!known || known.has(userId))) {
       byUser.set(userId, {
         user_id: userId,
         display_name: entry.name || '',
@@ -1667,7 +1676,14 @@ export function liveSetDetailView(ctx, setId) {
         ...(snapshot.members || []),
         ...(snapshot.band || []),
       ]),
-      realtimeEntries: realtimePresence,
+      realtimeEntries: enrichPresenceRows(
+        realtimePresence.map((e) => ({ user_id: e.user_id, last_seen: null })),
+        [...(snapshot.members || []), ...(snapshot.band || [])],
+      ).map((row) => ({
+        user_id: row.user_id, name: row.display_name,
+        avatar_url: row.avatar_url,
+      })),
+      knownIds: [...(snapshot.members || []).map((m) => m.user_id), snapshot.set.owner_id],
       self: selfPerson(),
       selfLive: viewingLive(),
       now: Date.now() + serverOffsetMs,
@@ -2559,6 +2575,7 @@ export function rememberLiveSongContext(snapshot, storage) {
       setId: String(snapshot.set.id),
       name: snapshot.set.name || 'Live set',
       items: sortItems(snapshot.items).map((item) => ({
+        itemId: item.id || null,
         songId: item.song_id,
         transpose: normalizeTranspose(item.transpose_offset),
       })),
@@ -2573,4 +2590,43 @@ export function readLiveSongContext(setId, storage) {
     if (!ctx || String(ctx.setId) !== String(setId) || !Array.isArray(ctx.items)) return null;
     return ctx;
   } catch { return null; }
+}
+
+/** Update one remembered live-song transpose (after Save key). */
+export function updateLiveSongContextTranspose(setId, songId, transpose, storage) {
+  try {
+    const store = storage || sessionStorage;
+    const ctx = readLiveSongContext(setId, store);
+    if (!ctx) return false;
+    let changed = false;
+    for (const entry of ctx.items) {
+      if (String(entry.songId) === String(songId)) {
+        entry.transpose = normalizeTranspose(transpose);
+        changed = true;
+      }
+    }
+    if (changed) store.setItem(LIVE_SONG_CTX_KEY, JSON.stringify(ctx));
+    return changed;
+  } catch { return false; }
+}
+
+/**
+ * Save a playing key from the song page back to the live set item.
+ * Resolves the item fresh from the server (the remembered context
+ * may be stale / the song may have been removed), so a removed
+ * song fails loudly instead of writing to a dead row. Any member
+ * may do this (RLS member-update). Returns the updated row(s).
+ */
+export async function saveLiveSetKey(client, setId, songId, transpose) {
+  const items = await client.listSetItems(setId);
+  const item = (Array.isArray(items) ? items : [])
+    .find((row) => String(row.song_id) === String(songId));
+  if (!item) {
+    const err = new Error('song_not_in_live_set');
+    err.code = 'song_not_in_live_set';
+    throw err;
+  }
+  return client.updateItem(item.id, {
+    transpose_offset: normalizeTranspose(transpose),
+  });
 }

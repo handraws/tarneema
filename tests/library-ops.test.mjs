@@ -150,7 +150,8 @@ test('Edge Function: server-side role checks, audit, GitHub proxy', () => {
   // Audit before/after + revert + self/last-admin guards.
   assert.match(fn, /writeAudit/);
   assert.match(fn, /applyRevert/);
-  assert.match(fn, /self-demote/);
+  assert.match(fn, /self-protected/);
+  assert.match(fn, /\["viewer", "contributor", "editor"\]\.includes\(role\)/);
   assert.match(fn, /last-admin/);
   // CORS locked to the app origin; no secrets baked in.
   assert.match(fn, /https:\/\/handraws\.github\.io/);

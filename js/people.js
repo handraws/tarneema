@@ -63,19 +63,12 @@ export async function loadPeople(account) {
 }
 
 export async function setPersonRole(account, userId, role) {
-  try {
-    await account.rest('/rest/v1/rpc/set_role', {
-      method: 'POST', body: { target_id: userId, new_role: role },
-    });
-  } catch (err) {
-    // RPC not applied yet (older prod): direct PATCH, still guarded
-    // by profiles RLS (admin all) + protect_profile_role trigger.
-    if (err.status !== 404 && err.code !== 'PGRST202') throw err;
-    await account.rest(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
-      method: 'PATCH', body: { role },
-      headers: { Prefer: 'return=minimal' },
-    });
-  }
+  // RPC only: audited, admin-locked server-side. (Direct PATCH
+  // fallback removed — column grants now forbid role PATCHes, and
+  // people.sql is applied with the release.)
+  await account.rest('/rest/v1/rpc/set_role', {
+    method: 'POST', body: { target_id: userId, new_role: role },
+  });
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -111,19 +104,9 @@ export async function setPersonName(account, userId, rawName) {
   const name = String(rawName || '').trim();
   if (!name) throw new Error('Enter a name.');
   if (name.length > 100) throw new Error('That name is too long (100 characters max).');
-  try {
-    await account.rest('/rest/v1/rpc/set_display_name', {
-      method: 'POST', body: { target_id: userId, new_name: name },
-    });
-  } catch (err) {
-    // RPC not applied yet: direct PATCH, still guarded by profiles
-    // RLS (admin all) + protect trigger (other admins locked).
-    if (err.status !== 404 && err.code !== 'PGRST202') throw err;
-    await account.rest(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
-      method: 'PATCH', body: { display_name: name },
-      headers: { Prefer: 'return=minimal' },
-    });
-  }
+  await account.rest('/rest/v1/rpc/set_display_name', {
+    method: 'POST', body: { target_id: userId, new_name: name },
+  });
   return name;
 }
 
