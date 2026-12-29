@@ -119,6 +119,12 @@ export function can(role, action) {
 }
 
 export const canAdd = (role) => can(role, 'addSong');
+/** Queue/save status is editor-workflow state: viewers and guests
+ *  never see it (it may be stale from a previous account). */
+export const canSeeSaveStatus = (role) => can(role, 'addSong');
+/** One-off confirmations expire; waiting/error states persist. */
+export const isTransientSaveStatus = (text) =>
+  /^(Saved ✓|Queued changes discarded)/.test(text || '');
 export const canEdit = (role) => can(role, 'editSong');
 export const isAdminRole = (role) => can(role, 'manageRoles');
 

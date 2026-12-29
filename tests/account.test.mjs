@@ -321,3 +321,14 @@ test('setProfileLocal: merges, adopts own saved profile, ignores others', async 
   assert.equal(client.state.profile.display_name, 'Andrew T');
   assert.equal(client.state.profile.email, 'a@example.com');
 });
+
+test('save/queue status hidden from viewer and guest, shown contributor+', async () => {
+  const { canSeeSaveStatus, isTransientSaveStatus } = await import('../js/account.js');
+  assert.equal(canSeeSaveStatus(null), false);
+  assert.equal(canSeeSaveStatus('viewer'), false);
+  for (const r of ['contributor', 'editor', 'admin']) assert.equal(canSeeSaveStatus(r), true);
+  assert.equal(isTransientSaveStatus('Queued changes discarded'), true);
+  assert.equal(isTransientSaveStatus('Saved ✓ 3:04 pm'), true);
+  assert.equal(isTransientSaveStatus('Offline — edits queued, will sync when the connection returns'), false);
+  assert.equal(isTransientSaveStatus(''), false);
+});

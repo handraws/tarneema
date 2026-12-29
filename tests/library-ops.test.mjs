@@ -226,6 +226,6 @@ test('app: save failure bar with reason, Retry and Discard', () => {
   assert.match(app, /save-bar-error/);
   assert.match(app, /Retry save/);
   assert.match(app, /discardQueuedChanges/);
-  assert.match(app, /saveError = saveStatus = opErrorMessage\(err\)/);
+  assert.match(app, /saveError = opErrorMessage\(err\); setSaveStatus\(saveError\)/);
   assert.match(read('css/app.css'), /\.save-bar \{/);
 });

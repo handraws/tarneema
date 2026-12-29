@@ -78,7 +78,7 @@ import {
   markSongReady,
 } from './admin-tools.js';
 import { printSong, printPlaylist } from './print.js';
-import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagingHostname, needsDisplayName, validateProfileInput } from './account.js';
+import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagingHostname, needsDisplayName, validateProfileInput, canSeeSaveStatus, isTransientSaveStatus } from './account.js';
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
@@ -101,6 +101,18 @@ let dirty = false; // queued role-based edits not yet saved
 let saving = false;
 let saveAgain = false; // save requested while a save was already in flight
 let saveStatus = ''; // inline status text in the header — no toasts, ever
+let saveStatusKind = 'save'; // 'save' (contributor+ only) | 'general'
+let saveStatusTimer = null;
+function setSaveStatus(text, kind = 'save') {
+  saveStatus = text; saveStatusKind = kind;
+  clearTimeout(saveStatusTimer);
+  if (isTransientSaveStatus(text)) {
+    saveStatusTimer = setTimeout(() => { saveStatus = ''; renderHeader(); }, 8000);
+  }
+}
+const visibleSaveStatus = () =>
+  saveStatus && (saveStatusKind !== 'save' || canSeeSaveStatus(accountRole()))
+    ? saveStatus : '';
 let saveError = ''; // last save failure reason; shown in a bar under the
                     // header (header status text is hidden on phones,
                     // which once left a silent stuck Save button)
@@ -294,7 +306,7 @@ async function persistLocalPlaylists() {
   // reconnect — they differ from the last-synced base).
   playlistSync?.notifyLocalChange();
   if (!ok) {
-    saveStatus = 'Warning: could not save my playlists on this device';
+    setSaveStatus('Warning: could not save my playlists on this device', 'general');
     renderHeader();
   }
   return ok;
@@ -389,10 +401,10 @@ function markDirty(opEntry = null) {
   dirty = true;
   if (!navigator.onLine) {
     // Offline edits queue and replay automatically on reconnect.
-    saveStatus = 'Offline — edits queued, will sync when the connection returns';
+    setSaveStatus('Offline — edits queued, will sync when the connection returns');
     saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
   } else {
-    saveStatus = 'Unsaved changes — saving shortly…';
+    setSaveStatus('Unsaved changes — saving shortly…');
     // Draft snapshot so edits survive a reload before the auto-save fires.
     saveQueue({ library, syncPending: false, queuedAt: new Date().toISOString() });
     scheduleAutoSave();
@@ -641,6 +653,14 @@ async function loadAll() {
       //   user's scoped keys; purge legacy + other accounts' keys.
       // - confirmed guest (null -> null, e.g. dead refresh token):
       //   purge everything — nobody is signed in to own a copy.
+      if (prevUserId !== nextUserId) {
+        // Per-account UI state never carries across people: stale
+        // save/queue status, editor and review position reset.
+        // (Queued ops themselves stay on-device; syncQueued below
+        // regenerates an accurate status for the new account.)
+        setSaveStatus(''); saveError = '';
+        editingSongId = null; reviewCurrentId = null; reviewReturn = false;
+      }
       if (prevUserId && prevUserId !== nextUserId) {
         purgeLiveSetCaches();
       } else if (nextUserId) {
@@ -696,9 +716,9 @@ async function loadAll() {
   if (queue && queue.library) {
     library = normalizeLibrary(queue.library);
     dirty = true;
-    saveStatus = queue.syncPending
+    setSaveStatus(queue.syncPending
       ? 'Offline edits waiting to sync'
-      : 'Unsaved changes restored';
+      : 'Unsaved changes restored');
   } else if (fetched) {
     library = fetched;
   } else {
@@ -713,8 +733,8 @@ async function loadAll() {
     // published (there is no whole-library save path any more). Keep it
     // visible with Discard as the way out rather than silently dropping
     // or silently keeping it forever.
-    saveError = saveStatus =
-      'Unsaved changes from an older version cannot be published — Discard to reload the published library.';
+    saveError = 'Unsaved changes from an older version cannot be published — Discard to reload the published library.';
+    setSaveStatus(saveError);
   }
   render();
   if (navigator.onLine && canSave()) syncQueued();
@@ -775,7 +795,7 @@ async function saveChanges() {
     if (dirty) {
       dirty = false;
       saveError = '';
-      if (!saveStatus.startsWith('Saved')) saveStatus = '';
+      if (!saveStatus.startsWith('Saved')) setSaveStatus('');
       void clearQueue();
       renderHeader();
     }
@@ -786,12 +806,12 @@ async function saveChanges() {
     dirty = true; // queued, not saved yet — Save stays available
     await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
     await saveOpsQueue(pendingOps);
-    saveStatus = 'Offline — edits queued, will sync when the connection returns';
+    setSaveStatus('Offline — edits queued, will sync when the connection returns');
     renderHeader();
     return;
   }
   saving = true;
-  saveStatus = 'Saving…';
+  setSaveStatus('Saving…');
   renderHeader();
   try {
     // Replay queued operations through the Edge Function, which
@@ -838,23 +858,23 @@ async function saveChanges() {
       dirty = saveAgain;
       idbSetLibrary(library);
       saveError = '';
-      saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+      setSaveStatus(`Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
     } else {
       // Queued ops exist but this account's role cannot perform them
       // (or nobody is signed in): keep everything on-device, say so
       // plainly. Signing in with a sufficient role replays them.
       dirty = true;
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-      saveError = saveStatus = 'Your account role does not allow that change — it is kept on this device.';
+      saveError = 'Your account role does not allow that change — it is kept on this device.'; setSaveStatus(saveError);
     }
   } catch (err) {
     dirty = true;
     await saveOpsQueue(pendingOps);
     if (err instanceof TypeError || !navigator.onLine) {
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-      saveError = saveStatus = 'Could not reach the server — queued, will sync when online';
+      saveError = 'Could not reach the server — queued, will sync when online'; setSaveStatus(saveError);
     } else {
-      saveError = saveStatus = opErrorMessage(err);
+      saveError = opErrorMessage(err); setSaveStatus(saveError);
       // Keep the snapshot so edits survive reload while Save retries.
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
     }
@@ -1354,7 +1374,7 @@ async function discardQueuedChanges() {
   await clearQueue();
   dirty = false;
   saveError = '';
-  saveStatus = 'Queued changes discarded';
+  setSaveStatus('Queued changes discarded');
   await reloadLibraryFromSource();
 }
 
@@ -1492,7 +1512,7 @@ function renderHeader() {
             'Offline',
           )
         : null,
-      saveStatus ? h('span', { class: 'save-status', 'aria-live': 'polite' }, saveStatus) : null,
+      visibleSaveStatus() ? h('span', { class: 'save-status', 'aria-live': 'polite' }, visibleSaveStatus()) : null,
       canSave() && dirty && !editingSongId
         ? h(
             'button',
@@ -1627,7 +1647,7 @@ function renderHeader() {
                   h('span', { class: 'toggle-state' }, showChords() ? 'On' : 'Off'),
                 ),
               ),
-              saveStatus ? h('p', { class: 'hint sidebar-status', 'aria-live': 'polite' }, saveStatus) : null,
+              visibleSaveStatus() ? h('p', { class: 'hint sidebar-status', 'aria-live': 'polite' }, visibleSaveStatus()) : null,
               !navigator.onLine ? h('p', { class: 'hint' }, 'Offline — library available from cache.') : null,
             ),
             accountSection(),
@@ -2917,7 +2937,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     // happens on the next navigation once the draft is resolved.
     if (hasUnsavedEditorChanges()) {
       updateReloadPending = true;
-      saveStatus = 'Update ready — it will apply when you finish editing';
+      setSaveStatus('Update ready — it will apply when you finish editing', 'general');
       renderHeader();
       return;
     }
