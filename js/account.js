@@ -6,6 +6,11 @@
 // - Disabled unless config.json carries supabaseUrl + supabaseAnonKey.
 //   With either empty, accountsEnabled() is false, no UI renders, and
 //   no network call is ever made — the app is byte-for-byte today's.
+// - Staging override: on a *.pages.dev hostname (Cloudflare Pages),
+//   resolveConfig() swaps in the staging Supabase project below so a
+//   staging deploy can never read/write production data. Every other
+//   hostname — production handraws.github.io included — gets the
+//   config.json values untouched.
 // - Backend paused/unreachable degrades quietly: a small "Sync
 //   unavailable" note in the sidebar Account section, no toasts, and
 //   the library/playlists keep working from local storage.
@@ -23,6 +28,38 @@ const VERIFIER_KEY = 'tarneema.account.pkce-verifier';
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested)
 // ---------------------------------------------------------------------------
+
+/**
+ * Staging Supabase project (publishable key — public by design, same
+ * as the production one in config.json; RLS is the real gate). Only
+ * ever used on *.pages.dev hostnames; see resolveConfig().
+ */
+export const STAGING_SUPABASE = Object.freeze({
+  supabaseUrl: 'https://jpakrrkzpmervlbjnftb.supabase.co',
+  supabaseAnonKey: 'sb_publishable_4mA1S2ImdHCIZ6H5ymt98Q_rqEmBUu2',
+});
+
+/** True only for Cloudflare Pages hostnames (e.g. tarneema.pages.dev,
+ *  abc123.tarneema.pages.dev). Lookalikes do not match: bare
+ *  'pages.dev', 'evilpages.dev', 'x.pages.dev.evil.com'. */
+export function isStagingHostname(hostname) {
+  return (
+    typeof hostname === 'string' &&
+    hostname.toLowerCase().replace(/\.$/, '').endsWith('.pages.dev')
+  );
+}
+
+/**
+ * Pure config resolution. Staging hostnames get the staging Supabase
+ * project (plus environment:'staging' for the UI marker) layered over
+ * the fetched config, so staging works even if config.json failed to
+ * load. Any other hostname returns the config object itself,
+ * unchanged — production behaviour is identical to before.
+ */
+export function resolveConfig(config, hostname) {
+  if (!isStagingHostname(hostname)) return config;
+  return { ...(config || {}), ...STAGING_SUPABASE, environment: 'staging' };
+}
 
 /** Accounts are on only when both public config values are present. */
 export function accountsEnabled(config) {

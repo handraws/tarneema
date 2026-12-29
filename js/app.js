@@ -82,7 +82,7 @@ import {
   markSongReady,
 } from './admin-tools.js';
 import { printSong, printPlaylist } from './print.js';
-import { createAccountClient, roleLabel, can as roleCan } from './account.js';
+import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagingHostname } from './account.js';
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
@@ -92,6 +92,12 @@ import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
 // ---------------------------------------------------------------------------
 
 let config = { owner: '', repo: '', branch: 'main', path: 'data/library.json' };
+// Staging deploy (*.pages.dev): resolveConfig() points accounts at the
+// staging Supabase project and the header shows a STAGING badge, so a
+// staging tab can never be mistaken for production. Hostname-only —
+// production (handraws.github.io) is completely unaffected.
+const IS_STAGING = isStagingHostname(location.hostname);
+if (IS_STAGING) document.title = `[STAGING] ${document.title}`;
 let library = { version: 1, updatedAt: null, songs: [], playlists: [] };
 let prefs = loadPrefs();
 let dirty = false; // queued role-based edits not yet saved
@@ -574,6 +580,10 @@ async function loadAll() {
   } catch {
     /* keep placeholder config; accounts stay disabled, viewing works */
   }
+  // Staging (*.pages.dev) swaps in the staging Supabase project here,
+  // after the fetch, so it applies even if config.json failed to load.
+  // No-op (same object) on every other hostname, production included.
+  config = resolveConfig(config, location.hostname);
 
   // Accounts are optional and must never block the library: start the
   // client (handles ?code= sign-in callback, restores session) in the
@@ -1123,6 +1133,13 @@ function renderHeader() {
         h('span', { class: 'brand-ar', lang: 'ar' }, 'ترنيمة'),
         h('span', { class: 'brand-en' }, 'Tarneema'),
       ),
+      IS_STAGING
+        ? h(
+            'span',
+            { class: 'staging-badge', title: 'Staging environment — test data only, not production' },
+            'STAGING',
+          )
+        : null,
       h('span', { class: 'header-spacer' }),
       !navigator.onLine
         ? h(
