@@ -120,13 +120,21 @@ export function decodePlaylistShare(str) {
 // ---- share URLs ------------------------------------------------------------
 
 function baseWithoutHash(baseUrl) {
-  return String(baseUrl ?? '').split('#')[0];
+  // Strip query too: a ?code= auth callback must never leak
+  // into a shared link.
+  return String(baseUrl ?? '').split('#')[0].split('?')[0];
 }
 
 /** Full import link for a playlist, plus its length / too-long flag. */
 export function playlistShareUrl(baseUrl, playlist) {
-  const url = `${baseWithoutHash(baseUrl)}#/import-playlist?d=${encodePlaylistShare(playlist)}`;
-  return { url, length: url.length, tooLong: url.length > SHARE_URL_LIMIT };
+  const payload = encodePlaylistShare(playlist);
+  const url = `${baseWithoutHash(baseUrl)}#/import-playlist?d=${payload}`;
+  const itemCount = Array.isArray(playlist?.items) ? playlist.items.length : 0;
+  return {
+    url, length: url.length, tooLong: url.length > SHARE_URL_LIMIT,
+    // Decoder hard caps: never hand out a link it will reject.
+    tooLarge: payload.length > MAX_PAYLOAD_CHARS || itemCount > MAX_PAYLOAD_ITEMS,
+  };
 }
 
 /** Full link to one song, carrying ?t=N only when transposed. */

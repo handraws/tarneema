@@ -541,7 +541,8 @@ export function renderSongEditor(librarySong, ctx) {
   };
   const doUndo = () => {
     // Only while this song's editor is actually on screen.
-    if (!location.hash.startsWith(`#/song/${encodeURIComponent(song.id)}`)) return;
+    const hashSong = /^#\/song\/([^/?]+)/.exec(location.hash);
+    if (!hashSong || String(decodeURIComponent(hashSong[1])) !== String(song.id)) return;
     const y = window.scrollY;
     if (session.pendingDelete) {
       // Undoing a pending deletion just cancels it.
@@ -2063,7 +2064,7 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
  * renders rows and inline status — no toasts.
  */
 export async function addToPlaylistDialog(song, ctx) {
-  const groups = pickerTargets({ local: ctx.localPlaylists || [] });
+  const groups = pickerTargets({ local: ctx.visibleLocalPlaylists || ctx.localPlaylists || [] });
   const livePicker = ctx.liveSetPicker || null;
   let closeModal = () => {};
   let modalClosed = false;

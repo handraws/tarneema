@@ -180,6 +180,21 @@ export function createPlaylistSync(deps) {
   function notifyLocalChange() {
     if (applyingRemote) return;
     const uid = userId();
+    // Tag playlists created/changed while signed in to THIS
+    // account immediately: if sync never runs (offline) and the
+    // next person signs in on this device, they must not upload
+    // (or see) the previous account's playlists. Guest-created
+    // playlists stay unmapped and claimable at first sign-in.
+    if (signedIn() && uid) {
+      let tagged = false;
+      for (const playlist of deps.getLocal()) {
+        if (!state.map[playlist.id]) {
+          state.map[playlist.id] = { uuid: uuidFn(), userId: uid };
+          tagged = true;
+        }
+      }
+      if (tagged) saveState();
+    }
     for (const playlist of deps.getLocal()) {
       const entry = state.map[playlist.id];
       const key = playlistContentKey(playlist);
@@ -251,9 +266,24 @@ export function createPlaylistSync(deps) {
     setStatus('syncing');
     const uid = userId();
     try {
+      // Page through everything: Supabase caps a response at
+      // 1000 rows silently, and a truncated pull would tombstone
+      // the "missing" items on the next push.
+      const fetchAll = async (base) => {
+        const rows = [];
+        for (let offset = 0; ; offset += 1000) {
+          const sep = base.includes('?') ? '&' : '?';
+          const page = await deps.account.rest(
+            `${base}${sep}limit=1000&offset=${offset}`);
+          if (!Array.isArray(page) || !page.length) break;
+          rows.push(...page);
+          if (page.length < 1000) break;
+        }
+        return rows;
+      };
       const [remoteRows, remoteItems] = await Promise.all([
-        deps.account.rest(`/rest/v1/playlists?owner_id=eq.${uid}&select=*`),
-        deps.account.rest('/rest/v1/playlist_items?select=*&order=position.asc'),
+        fetchAll(`/rest/v1/playlists?owner_id=eq.${uid}&select=*&order=id.asc`),
+        fetchAll('/rest/v1/playlist_items?select=*&order=position.asc,id.asc'),
       ]);
       const itemsByPlaylist = new Map();
       for (const row of remoteItems || []) {
@@ -268,7 +298,8 @@ export function createPlaylistSync(deps) {
         }
       }
 
-      let local = [...deps.getLocal()];
+      const localSnapshotJson = JSON.stringify(deps.getLocal());
+      let local = JSON.parse(localSnapshotJson);
       const firstSyncForUser = !Object.values(state.map).some((e) => e?.userId === uid)
         && Object.keys(state.base).length === 0;
 
@@ -347,10 +378,11 @@ export function createPlaylistSync(deps) {
           if (remotePl && baseKey === null) {
             resultByUuid.set(uuid, remotePl); // new from another device
           } else if (remotePl) {
-            deletes.push(uuid); // deleted here: propagate tombstone
-            delete state.base[uuid];
-            delete state.localTimes[uuid];
-            delete state.itemMap[uuid];
+            // Deleted here: propagate tombstone. State cleanup is
+            // deferred until pushDelete succeeds — clearing base
+            // first made a failed delete resurrect the playlist
+            // on retry ("new from another device").
+            deletes.push(uuid);
           }
           continue;
         }
@@ -392,7 +424,12 @@ export function createPlaylistSync(deps) {
       }
 
       // -- Apply pushes/deletes, then the merged local mirror -------------
-      for (const uuid of deletes) await pushDelete(uuid);
+      for (const uuid of deletes) {
+        await pushDelete(uuid);
+        delete state.base[uuid];
+        delete state.localTimes[uuid];
+        delete state.itemMap[uuid];
+      }
       for (const [playlist, uuid] of pushes) await pushPlaylist(uid, playlist, uuid);
 
       // Preserve this device's order; remote-only playlists append in
@@ -432,6 +469,16 @@ export function createPlaylistSync(deps) {
 
       const before = JSON.stringify(deps.getLocal());
       const after = JSON.stringify(ordered);
+      if (before !== localSnapshotJson) {
+        // Local edits landed while sync was in flight: pushes
+        // above are saved and base reflects them, but applying
+        // the merged mirror now would clobber the newer edits.
+        // Keep local as-is and rerun to merge/pull cleanly.
+        state.pending = true;
+        saveState();
+        rerun = true;
+        return { ok: true, pushed: pushes.length, deleted: deletes.length, deferred: true };
+      }
       if (before !== after) {
         applyingRemote = true;
         try { await deps.setLocal(ordered); } finally { applyingRemote = false; }
@@ -453,6 +500,13 @@ export function createPlaylistSync(deps) {
   }
 
   return {
+    /** A playlist is visible to the current account (or guest)
+     *  only if unmapped (guest-created) or mapped to them. */
+    isVisible(localId) {
+      const entry = state.map[localId];
+      if (!entry) return true;
+      return Boolean(userId()) && entry.userId === userId();
+    },
     get status() { return status; },
     get pending() { return state.pending; },
     notifyLocalChange,

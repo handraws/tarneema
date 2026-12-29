@@ -59,9 +59,15 @@ self.addEventListener('install', (event) => {
       // cache never contains HTTP-cached copies of the old shell.
       // data/library.json is best-effort so a deploy without the data
       // file yet still installs.
-      await Promise.all(
-        SHELL.map((url) => cache.add(new Request(url, { cache: 'no-store' }))),
-      );
+      // Icons are CI-generated; a missing one must not kill the
+      // whole install/offline shell.
+      await Promise.all(SHELL.map(async (url) => {
+        try {
+          await cache.add(new Request(url, { cache: 'no-store' }));
+        } catch (err) {
+          if (!url.endsWith('.png')) throw err;
+        }
+      }));
       try {
         await cache.add(new Request('data/library.json', { cache: 'no-store' }));
       } catch {

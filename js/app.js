@@ -191,7 +191,10 @@ const songById = (id) => {
   const pending = pendingNewSong();
   return pending && sameId(pending.id, id) ? pending : undefined;
 };
-const localPlaylistById = (id) => localPlaylists.find((p) => sameId(p.id, id));
+const localPlaylistById = (id) => localPlaylists.find((p) =>
+  sameId(p.id, id) && (playlistSync?.isVisible(p.id) ?? true));
+const visibleLocalPlaylists = () => localPlaylists.filter(
+  (p) => playlistSync?.isVisible(p.id) ?? true);
 
 /** Inline stroke icon (currentColor), shared style for icon-only buttons. */
 function strokeIcon(className, paths) {
@@ -483,6 +486,9 @@ const ctx = {
   get localPlaylists() {
     return localPlaylists;
   },
+  get visibleLocalPlaylists() {
+    return visibleLocalPlaylists();
+  },
   persistLocalPlaylists,
   rerender: () => render(),
   rerenderHeader: () => renderHeader(),
@@ -552,6 +558,7 @@ const ctx = {
     editingSongId = null;
     resetEditorSelection();
     if (pendingDelete && song) {
+      reviewReturn = false;
       if (!isNew) {
         library.songs = library.songs.filter((x) => !sameId(x.id, song.id));
         markDirty({ op: 'delete-song', payload: { songId: song.id } });
@@ -664,6 +671,12 @@ async function loadAll() {
         // (or commit) the previous person's unsaved edits, and a
         // pending new-song draft must not render for them.
         discardEditorDraft();
+        try {
+          sessionStorage.removeItem('tarneema.liveSongCtx');
+          sessionStorage.removeItem('tarneema.returnOrigin');
+        } catch { /* private mode */ }
+        const gated = ['live', 'people', 'activity', 'review'];
+        if (gated.includes(currentRoute().parts[0])) location.hash = '#/';
       }
       if (prevUserId && prevUserId !== nextUserId) {
         purgeLiveSetCaches();
@@ -2051,11 +2064,22 @@ function rememberReturnOrigin(parts) {
   // Unknown/malformed routes render the library too.
   const known = ['', 'playlists', 'playlist', 'live', 'review',
     'people', 'activity', 'import-playlist'];
-  if (!known.includes(parts[0] || '')) return;
-  if (parts[0] === 'review' && !canReview()) return;
-  if (parts[0] === 'people' && !isRoleAdmin()) return;
-  if (parts[0] === 'activity' && !roleCan(accountRole(), 'reviewQueue')) return;
-  if (parts[0] === 'live' && !isSignedIn()) return;
+  const gatedOut =
+    !known.includes(parts[0] || '') ||
+    (parts[0] === 'review' && !canReview()) ||
+    (parts[0] === 'people' && !isRoleAdmin()) ||
+    (parts[0] === 'activity' && !roleCan(accountRole(), 'reviewQueue')) ||
+    (parts[0] === 'live' && !isSignedIn());
+  if (gatedOut) {
+    // This window renders as the library; reset the origin so a
+    // stale "People"/"Live set" label cannot survive onto songs
+    // opened from the fallback library.
+    try {
+      sessionStorage.setItem(RETURN_ORIGIN_KEY,
+        JSON.stringify({ hash: '#/', label: 'Library' }));
+    } catch { /* private mode */ }
+    return;
+  }
   let label = 'Library';
   if (parts[0] === 'playlist' && parts[1]) label = localPlaylistById(parts[1])?.name || 'Playlist';
   else if (parts[0] === 'playlists') label = 'Playlists';
@@ -2108,7 +2132,7 @@ function songViewEl(id, params) {
   // walk the set. Context (name/order/keys) is remembered in
   // sessionStorage when the song is tapped in the set; a deep link
   // without it still backs to the set, just without Prev/Next.
-  const liveSetId = !playlist ? params.get('ls') : null;
+  const liveSetId = !playlist && isSignedIn() ? params.get('ls') : null;
   const liveSongCtx = liveSetId ? readLiveSongContext(liveSetId) : null;
   let liveIndex = -1;
   if (liveSongCtx) {
@@ -2408,15 +2432,27 @@ function songViewEl(id, params) {
         class: 'btn btn-small playlist-save-key live-save-key',
         onclick: async () => {
           if (saveBtn.disabled) return;
+          const savedTranspose = normalizeTranspose(songView.transpose);
           saveBtn.disabled = true;
           saveBtn.textContent = 'Saving key…';
           try {
             await saveLiveSetKey(
               createLiveSetClient({ account }), liveSetId, id,
-              songView.transpose);
+              savedTranspose);
             updateLiveSongContextTranspose(
-              liveSetId, id, songView.transpose);
-            render();
+              liveSetId, id, savedTranspose);
+            // The URL still carries t=<old key>; without this the
+            // re-render re-initialises transpose from the stale t=
+            // and the song snaps back to the old key.
+            const fixed = `#/song/${encodeURIComponent(id)}` +
+              `?ls=${encodeURIComponent(liveSetId)}&i=${liveIndex}` +
+              `&t=${savedTranspose}`;
+            if (currentSongId() !== null && sameId(currentSongId(), id)) {
+              history.replaceState(null, '', fixed);
+              lastHash = fixed;
+              songView.transpose = savedTranspose;
+              render();
+            }
           } catch {
             saveBtn.disabled = false;
             saveBtn.textContent = "Couldn't save key — tap to retry";
@@ -2576,12 +2612,12 @@ function playlistsView() {
       ),
     ),
   );
-  if (!localPlaylists.length) {
+  if (!visibleLocalPlaylists().length) {
     wrap.append(h('p', { class: 'empty-note playlists-empty' },
       'No playlists yet — create one, or use the playlist button on any song.'));
   } else {
     const list = h('div', { class: 'song-list' });
-    for (const playlist of localPlaylists) list.append(playlistCard(playlist));
+    for (const playlist of visibleLocalPlaylists()) list.append(playlistCard(playlist));
     wrap.append(list);
   }
   return wrap;
@@ -2612,11 +2648,14 @@ function playlistView(id) {
   );
   // One tidy row: Add song / Add note, then Share + Print icon buttons.
   const sharePlaylist = () => {
-    const { url, tooLong } = playlistShareUrl(location.href, playlist);
+    const { url, tooLong, tooLarge } = playlistShareUrl(location.href, playlist);
     showShareLinkDialog({
       title: 'Share playlist',
       url,
-      tooLong,
+      tooLong: tooLong || tooLarge,
+      message: tooLarge
+        ? 'This playlist is too large to share by link. Split it into smaller playlists.'
+        : undefined,
       message: `Anyone opening this link can save “${playlist.name}” (${playlistSongCount(playlist.items)} songs) as a new playlist on their device.`,
     });
   };
@@ -2981,6 +3020,13 @@ function render() {
 // put back while asking; cancelling leaves an extra history entry, so a
 // second Back asks again rather than silently discarding).
 let lastHash = location.hash;
+// Exact song-route match (song 12 must not match #/song/123).
+function isHashForSong(hash, songId) {
+  const m = /^#\/song\/([^/?]+)/.exec(hash || '');
+  if (!m) return false;
+  try { return sameId(decodeURIComponent(m[1]), songId); }
+  catch { return sameId(m[1], songId); }
+}
 let guardBypassHash = null;
 let discardPromptOpen = false;
 window.addEventListener('hashchange', async () => {
@@ -2992,7 +3038,7 @@ window.addEventListener('hashchange', async () => {
     editingSongId &&
     hasUnsavedEditorChanges() &&
     targetHash !== lastHash &&
-    !targetHash.startsWith(`#/song/${encodeURIComponent(editingSongId)}`)
+    !isHashForSong(targetHash, editingSongId)
   ) {
     if (discardPromptOpen) {
       // Already asking: stay on the song page.
@@ -3011,6 +3057,7 @@ window.addEventListener('hashchange', async () => {
     if (!discard) return; // Keep editing: draft and editor untouched
     discardEditorDraft();
     editingSongId = null;
+    reviewReturn = false;
     guardBypassHash = targetHash;
     lastHash = targetHash;
     if (location.hash === targetHash) render();
@@ -3020,9 +3067,10 @@ window.addEventListener('hashchange', async () => {
     lastHash = targetHash;
     // Navigating away from the edited song with a clean draft (or to the
     // same song) ends the session silently.
-    if (editingSongId && !targetHash.startsWith(`#/song/${encodeURIComponent(editingSongId)}`)) {
+    if (editingSongId && !isHashForSong(targetHash, editingSongId)) {
       discardEditorDraft();
       editingSongId = null;
+      reviewReturn = false;
     }
   }
   sidebarOpen = false;

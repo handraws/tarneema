@@ -1364,10 +1364,12 @@ test('QA blockers: SQL has no stray end, people block synced, emails admin-only'
   assert.match(sql, /case when public\.is_admin\(\) or p\.id = auth\.uid\(\)\s+then p\.email else null end/);
 });
 test('QA blockers: draft discarded on account change; routing is crash-safe', () => {
-  assert.match(app, /prevUserId !== nextUserId[\s\S]{0,600}discardEditorDraft\(\);/);
+  assert.match(app, /prevUserId !== nextUserId[\s\S]{0,900}discardEditorDraft\(\);/);
   assert.match(app, /try \{ return decodeURIComponent\(part\); \} catch \{ return part; \}/);
-  assert.match(app, /if \(parts\[0\] === 'people' && !isRoleAdmin\(\)\) return;/);
-  assert.match(app, /if \(parts\[0\] === 'live' && !isSignedIn\(\)\) return;/);
+  assert.match(app, /parts\[0\] === 'people' && !isRoleAdmin\(\)/);
+  assert.match(app, /parts\[0\] === 'live' && !isSignedIn\(\)/);
+  assert.match(app, /isHashForSong/);
+  assert.match(app, /removeItem\('tarneema\.liveSongCtx'\)/);
 });
 
 test('QA: realtime presence cannot spoof a non-member', () => {

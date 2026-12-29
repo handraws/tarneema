@@ -318,7 +318,17 @@ export function createAccountClient(config, deps = {}) {
     return state;
   }
 
+  let refreshInFlight = null;
   async function refreshSession(session) {
+    // Single-flight: parallel rest() calls with a stale token
+    // must share ONE refresh — Supabase rotates refresh tokens
+    // and reuse can revoke the whole session family.
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = doRefreshSession(session)
+      .finally(() => { refreshInFlight = null; });
+    return refreshInFlight;
+  }
+  async function doRefreshSession(session) {
     const data = await authFetch('/auth/v1/token?grant_type=refresh_token', {
       method: 'POST',
       body: { refresh_token: session.refresh_token },
