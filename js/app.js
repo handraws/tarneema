@@ -82,7 +82,7 @@ import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagin
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
-import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker } from './live-set.js';
+import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker, readLiveSongContext } from './live-set.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -2033,6 +2033,34 @@ function viewMenu(songContainer) {
   );
 }
 
+// General return origin: last non-song window (library/search, live
+// set, playlist, review queue…). Song→song never overwrites it.
+const RETURN_ORIGIN_KEY = 'tarneema.returnOrigin';
+function rememberReturnOrigin(parts) {
+  if (parts[0] === 'song' || parts[0] === 'note') return;
+  let label = 'Library';
+  if (parts[0] === 'playlist' && parts[1]) label = localPlaylistById(parts[1])?.name || 'Playlist';
+  else if (parts[0] === 'playlists') label = 'Playlists';
+  else if (parts[0] === 'live' && parts[1]) label = readLiveSongContext(parts[1])?.name || 'Live set';
+  else if (parts[0] === 'live') label = 'Live Sets';
+  else if (parts[0] === 'review') label = 'Review queue';
+  else if (parts[0] === 'people') label = 'People';
+  else if (parts[0] === 'activity') label = 'Activity';
+  else if (parts[0] === 'import-playlist') label = 'Shared playlist';
+  try {
+    sessionStorage.setItem(RETURN_ORIGIN_KEY,
+      JSON.stringify({ hash: location.hash || '#/', label }));
+  } catch { /* private mode */ }
+}
+function readReturnOrigin() {
+  try {
+    const o = JSON.parse(sessionStorage.getItem(RETURN_ORIGIN_KEY) || 'null');
+    if (!o || typeof o.hash !== 'string' || !o.hash.startsWith('#/') ||
+        o.hash.startsWith('#/song/')) return null;
+    return { hash: o.hash, label: o.label || 'Library' };
+  } catch { return null; }
+}
+
 function songViewEl(id, params) {
   const song = songById(id);
   const wrap = h('div', { class: 'view song-view' });
@@ -2055,6 +2083,21 @@ function songViewEl(id, params) {
   if (playlist && index < 0) playlist = null;
   const item = playlist ? playlist.items[index] : null;
   if (item) item.transpose = normalizeTranspose(item.transpose);
+  // Live-set context (?ls=&i=): back returns to the set, Prev/Next
+  // walk the set. Context (name/order/keys) is remembered in
+  // sessionStorage when the song is tapped in the set; a deep link
+  // without it still backs to the set, just without Prev/Next.
+  const liveSetId = !playlist ? params.get('ls') : null;
+  const liveSongCtx = liveSetId ? readLiveSongContext(liveSetId) : null;
+  let liveIndex = -1;
+  if (liveSongCtx) {
+    const claimed = parseRouteIndex(params.get('i'));
+    liveIndex = claimed !== null && liveSongCtx.items[claimed] &&
+      sameId(liveSongCtx.items[claimed].songId, id)
+      ? claimed
+      : liveSongCtx.items.findIndex((entry) => sameId(entry.songId, id));
+  }
+  const liveItem = liveIndex >= 0 ? liveSongCtx.items[liveIndex] : null;
 
   // Canonicalise the URL (replaceState: no hashchange, no extra history
   // entry) when pl/i/t were stale or invalid, so copying/refreshing the
@@ -2068,11 +2111,14 @@ function songViewEl(id, params) {
   if (playlist) {
     canonicalParams.set('pl', playlist.id);
     canonicalParams.set('i', String(index));
+  } else if (liveSetId) {
+    canonicalParams.set('ls', liveSetId);
+    if (liveIndex >= 0) canonicalParams.set('i', String(liveIndex));
   }
   const canonicalQuery = canonicalParams.toString();
   const canonicalHash =
     `#/song/${encodeURIComponent(id)}${canonicalQuery ? `?${canonicalQuery}` : ''}`;
-  if (location.hash !== canonicalHash && (params.has('pl') || params.has('i') || params.has('t'))) {
+  if (location.hash !== canonicalHash && (params.has('pl') || params.has('ls') || params.has('i') || params.has('t'))) {
     history.replaceState(null, '', canonicalHash);
     lastHash = canonicalHash;
   }
@@ -2080,14 +2126,14 @@ function songViewEl(id, params) {
   // Include the playlist item's transpose: if the playing key was changed
   // in the playlist since this song was last opened, reopening must pick
   // up the new key instead of reusing the cached transpose.
-  const routeKey = `${id}|${playlist ? `${playlistScope}:${playlist.id}` : ''}|${index}|${item ? item.transpose : ''}`;
+  const routeKey = `${id}|${playlist ? `${playlistScope}:${playlist.id}` : liveSetId ? `live:${liveSetId}` : ''}|${playlist ? index : liveIndex}|${item ? item.transpose : liveItem ? liveItem.transpose : ''}`;
   if (songView.key !== routeKey) {
     songView.key = routeKey;
     songView.viewMenuOpen = false;
     resetEditorSelection();
     // t must be an integer (wrapped to -6..+6); junk falls back to the
     // playlist playing key, then the original key.
-    songView.transpose = parseTranspose(rawT, item ? item.transpose : 0);
+    songView.transpose = parseTranspose(rawT, item ? item.transpose : liveItem ? liveItem.transpose : 0);
   }
   const editing = editingSongId === id &&
     (canEditSongs() || (canAddSongs() && pendingNewSong() && sameId(pendingNewSong().id, id)));
@@ -2095,6 +2141,16 @@ function songViewEl(id, params) {
 
   const prevIndex = playlist ? adjacentPlaylistItemIndex(playlist.items, index, -1) : -1;
   const nextIndex = playlist ? adjacentPlaylistItemIndex(playlist.items, index, 1) : -1;
+  const livePrev = liveIndex > 0 ? liveIndex - 1 : -1;
+  const liveNext = liveSongCtx && liveIndex >= 0 && liveIndex < liveSongCtx.items.length - 1
+    ? liveIndex + 1 : -1;
+  const goLive = (target, stage = false) => {
+    if (!liveSongCtx || target < 0) return;
+    if (closeStage) { closeStage(); closeStage = null; }
+    stageReopen = stage;
+    const entry = liveSongCtx.items[target];
+    location.hash = `#/song/${encodeURIComponent(entry.songId)}?ls=${encodeURIComponent(liveSetId)}&i=${target}&t=${normalizeTranspose(entry.transpose)}`;
+  };
   const songNumber = playlist ? playlistSongNumber(playlist.items, index) : 0;
   const totalSongs = playlist ? playlistSongCount(playlist.items) : 0;
 
@@ -2118,7 +2174,14 @@ function songViewEl(id, params) {
             onPrev: () => goToPlaylistItem(playlist, prevIndex, { stage: true }),
             onNext: () => goToPlaylistItem(playlist, nextIndex, { stage: true }),
           }
-        : null,
+        : liveSongCtx
+          ? {
+              hasPrev: livePrev >= 0,
+              hasNext: liveNext >= 0,
+              onPrev: () => goLive(livePrev, true),
+              onNext: () => goLive(liveNext, true),
+            }
+          : null,
     });
   };
 
@@ -2131,9 +2194,14 @@ function songViewEl(id, params) {
         'a',
         {
           class: 'btn btn-small btn-ghost back-link',
-          href: playlist ? `#/playlist/${encodeURIComponent(playlist.id)}` : '#/',
+          href: playlist
+            ? `#/playlist/${encodeURIComponent(playlist.id)}`
+            : liveSetId ? `#/live/${encodeURIComponent(liveSetId)}`
+            : readReturnOrigin()?.hash || '#/',
         },
-        playlist ? `‹ ${playlist.name}` : '‹ Library',
+        playlist ? `‹ ${playlist.name}`
+          : liveSetId ? `‹ ${liveSongCtx?.name || 'Live set'}`
+          : `‹ ${readReturnOrigin()?.label || 'Library'}`,
       ),
     ),
     h('h1', { class: 'song-title', dir }, song.title || '(untitled)'),
@@ -2291,6 +2359,24 @@ function songViewEl(id, params) {
       );
     }
     wrap.append(bar);
+  }
+
+  if (liveSongCtx && liveIndex >= 0 && !editing) {
+    const navBtn = (target, main, cls) => h('button', {
+      type: 'button',
+      class: `btn playlist-nav-btn ${cls}`,
+      disabled: target < 0,
+      onclick: () => goLive(target),
+    }, h('span', {}, main),
+    target >= 0
+      ? h('span', { class: 'playlist-nav-label', dir: 'auto' },
+          songById(liveSongCtx.items[target].songId)?.title || '(untitled)')
+      : null);
+    wrap.append(h('div', { class: 'playlist-nav' },
+      navBtn(livePrev, '‹ Prev', 'playlist-nav-prev'),
+      h('span', { class: 'playlist-position', dir: 'auto' },
+        `${liveIndex + 1} of ${liveSongCtx.items.length}`),
+      navBtn(liveNext, 'Next ›', 'playlist-nav-next')));
   }
 
   if (editing) {
@@ -2784,6 +2870,7 @@ function render() {
       }
     }
   }
+  rememberReturnOrigin(parts);
   const main = document.getElementById('app');
   let view;
   if (parts[0] === 'song' && parts[1]) view = songViewEl(parts[1], params);

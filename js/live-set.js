@@ -1958,9 +1958,9 @@ export function liveSetDetailView(ctx, setId) {
       const titleNode = song
         ? h('a', {
             class: 'song-card-main playlist-item-link tap-strip',
-            href: ctx.showChords === false
-              ? `#/song/${encodeURIComponent(song.id)}`
-              : `#/song/${encodeURIComponent(song.id)}?t=${transpose}`,
+            href: `#/song/${encodeURIComponent(song.id)}?ls=${encodeURIComponent(setId)}&i=${index}` +
+              (ctx.showChords === false ? '' : `&t=${transpose}`),
+            onclick: () => rememberLiveSongContext(snapshot),
             dir,
             lang: dir === 'rtl' ? 'ar' : 'en',
             'aria-label': `Open song: ${song.title || '(untitled)'}`,
@@ -2544,4 +2544,33 @@ export function liveSetDetailView(ctx, setId) {
   document.addEventListener('click', onDocumentClick);
 
   return wrap;
+}
+
+// Song-page return context: when a song is opened from a live set,
+// remember the set (name + ordered songs/keys) for this tab session
+// so the song page can label its back button with the set name and
+// offer Prev/Next within the set. Session-only, never uploaded.
+const LIVE_SONG_CTX_KEY = 'tarneema.liveSongCtx';
+export function rememberLiveSongContext(snapshot, storage) {
+  try {
+    const store = storage || sessionStorage;
+    if (!snapshot?.set?.id) return;
+    store.setItem(LIVE_SONG_CTX_KEY, JSON.stringify({
+      setId: String(snapshot.set.id),
+      name: snapshot.set.name || 'Live set',
+      items: sortItems(snapshot.items).map((item) => ({
+        songId: item.song_id,
+        transpose: normalizeTranspose(item.transpose_offset),
+      })),
+    }));
+  } catch { /* private mode */ }
+}
+export function readLiveSongContext(setId, storage) {
+  try {
+    const store = storage || sessionStorage;
+    const raw = store.getItem(LIVE_SONG_CTX_KEY);
+    const ctx = raw ? JSON.parse(raw) : null;
+    if (!ctx || String(ctx.setId) !== String(setId) || !Array.isArray(ctx.items)) return null;
+    return ctx;
+  } catch { return null; }
 }

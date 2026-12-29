@@ -306,7 +306,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v86', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v86'/);
+  assert.match(sw, /CACHE_VERSION = 'v87'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -421,7 +421,7 @@ test('purgeLiveSetCaches: keep one account, or purge all on sign-out', () => {
 });
 
 test('app: purge + navigate off live view on sign-out/account change', () => {
-  assert.match(app, /import \{ liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker \}/);
+  assert.match(app, /import \{ liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker, readLiveSongContext }/);
   // Previous user -> null/other purges all; null -> user keeps only
   // that user's scoped keys; confirmed guest purges all. All before
   // render() so the next view cannot read the old account's copy.
@@ -1313,4 +1313,16 @@ test('Viewing row is icons only; tap shows name tooltip above icon', () => {
   assert.match(css, /\.live-viewing-btn \{[^}]*background: transparent/);
   assert.match(liveSet, /document\.addEventListener\('click', onDocumentClick\)/);
   assert.match(liveSet, /viewingTipId = null;\n      renderPresence\(\);/);
+});
+
+import { rememberLiveSongContext, readLiveSongContext } from '../js/live-set.js';
+test('live song return context round-trips per set', () => {
+  const store = { data: {}, getItem(k){return this.data[k]??null;}, setItem(k,v){this.data[k]=v;} };
+  rememberLiveSongContext({ set:{id:'s1',name:'Sunday morning'}, items:[
+    {song_id:2,transpose_offset:2,position:1},{song_id:1,transpose_offset:0,position:0}] }, store);
+  const ctx = readLiveSongContext('s1', store);
+  assert.equal(ctx.name, 'Sunday morning');
+  assert.deepEqual(ctx.items.map(i=>i.songId), [1,2]);
+  assert.equal(ctx.items[1].transpose, 2);
+  assert.equal(readLiveSongContext('other', store), null);
 });
