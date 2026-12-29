@@ -39,17 +39,19 @@ test('content key changes with owner edits only', () => {
   assert.equal(assignedContentKey(a), assignedContentKey(structuredClone(a)));
 });
 
-test('safety: assigned never touches sync/storage; locked UI has no edit controls', () => {
+test('safety: assigned/locked playlists rolled back — absent from app + sync', () => {
+  // Admin-assigned locked playlists were rolled back (27-28 Dec 2026):
+  // the client must not wire them up again without a safer design.
+  // js/assigned.js + the server ops remain dormant and are covered by
+  // the normalize/server tests above/below.
   const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
   const sync = readFileSync(new URL('../js/playlist-sync.js', import.meta.url), 'utf8');
+  const sw = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
   assert.ok(!sync.includes('assigned'), 'playlist-sync must stay untouched by assignments');
-  assert.ok(!app.includes('saveLocalPlaylists(assigned'), 'never persisted to local mirror');
-  const locked = app.slice(app.indexOf('function lockedPlaylistView'), app.indexOf('function playlistView'));
-  for (const banned of ['playlistRemoveButton', 'playlistDragHandle', 'playlistKeyPill',
-    'playlistMenu', 'playlistBar', 'persistLocalPlaylists']) {
-    assert.ok(!locked.includes(banned), `locked view must not use ${banned}`);
-  }
-  assert.ok(app.includes('!playlist.locked'), 'save-key hidden for locked');
+  assert.ok(!app.includes('assigned'), 'app must not reference assigned playlists');
+  assert.ok(!app.includes('lockedPlaylistView'), 'no locked playlist view');
+  assert.ok(!app.includes('playlist.locked'), 'no locked-playlist UI branches');
+  assert.ok(!sw.includes('assigned.js'), 'assigned.js not precached/shipped in shell');
 });
 
 test('server: ops gated admin/viewer, member reads own only', () => {
