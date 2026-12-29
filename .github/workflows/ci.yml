@@ -1,0 +1,155 @@
+# Tarneema CI — pre-merge checks for the feature-branch pipeline:
+#   feature branch -> PR -> CI -> Cloudflare Pages preview ->
+#   Supabase staging -> phone test -> review -> merge to main
+# Merging to main is what deploys production (pages.yml); this workflow
+# never deploys and needs no secrets.
+#
+# Canonical copy lives at play-store/ci/ci.yml; the installed copy is
+# .github/workflows/ci.yml. Keep the two identical. (Workflow files have
+# to be copied into .github/workflows/ via the GitHub web UI — the
+# GitHub App used for normal pushes lacks the `workflows` permission.)
+name: CI
+
+on:
+  pull_request:
+  push:
+    # Every branch except main. Main is deliberately excluded: admin
+    # song edits commit data/library.json straight to main, and running
+    # the full suite (and its failure notifications) on every song edit
+    # is noise. Code reaches main via PR, where it is already checked;
+    # pages.yml handles the deploy. Use workflow_dispatch to run this
+    # manually against main if ever needed.
+    branches-ignore: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch/PR supersedes the run in flight.
+# (A branch push and its PR run are separate refs, so both run — the
+# suite takes seconds and this keeps the PR status check reliable.)
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # Node 24 matches the local runtime this suite is verified on.
+      # There is no package.json/engines pin, and js/*.js are ES modules
+      # without a "type": "module" declaration, so a modern Node (with
+      # module-syntax detection for ambiguous .js files) is required
+      # for both `node --check` and the .mjs tests importing js/*.js.
+      # No npm cache: there is no lockfile and no dependencies.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Syntax-check every JS file and the service worker
+        run: |
+          set -euo pipefail
+          for f in js/*.js sw.js; do
+            echo "node --check $f"
+            node --check "$f"
+          done
+
+      - name: Validate JSON files
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const fail = (msg) => { console.error(`::error::${msg}`); process.exit(1); };
+          const load = (path) => {
+            try {
+              return JSON.parse(fs.readFileSync(path, 'utf8'));
+            } catch (err) {
+              fail(`${path} is not valid JSON: ${err.message}`);
+            }
+          };
+
+          const manifest = load('manifest.webmanifest');
+          for (const key of ['name', 'short_name', 'start_url', 'display']) {
+            if (!manifest[key]) fail(`manifest.webmanifest: missing "${key}"`);
+          }
+          if (!Array.isArray(manifest.icons) || manifest.icons.length === 0) {
+            fail('manifest.webmanifest: "icons" must be a non-empty array');
+          }
+
+          // Shape only: Supabase values may legitimately be empty or
+          // point at staging in a preview config, so don't assert them.
+          const config = load('config.json');
+          if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+            fail('config.json: expected a JSON object');
+          }
+
+          const library = load('data/library.json');
+          if (!Array.isArray(library.songs) || library.songs.length === 0) {
+            fail('data/library.json: expected a non-empty "songs" array');
+          }
+          console.log(`data/library.json: ${library.songs.length} songs`);
+
+          load('data/duplicates.json');
+
+          console.log('All JSON files valid.');
+          NODE
+
+      - name: Service worker cache version and shell consistency
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const fail = (msg) => { console.error(`::error::${msg}`); process.exit(1); };
+          const sw = fs.readFileSync('sw.js', 'utf8');
+
+          // CACHE_VERSION is defined only in sw.js (nothing else in the
+          // app references it), so check it is present, unique, and
+          // well-formed, and that the cache name is derived from it.
+          const versions = [...sw.matchAll(/CACHE_VERSION\s*=\s*'([^']*)'/g)];
+          if (versions.length !== 1) {
+            fail(`sw.js: expected exactly one CACHE_VERSION assignment, found ${versions.length}`);
+          }
+          if (!/^v\d+$/.test(versions[0][1])) {
+            fail(`sw.js: CACHE_VERSION "${versions[0][1]}" is not of the form v<number>`);
+          }
+          if (!sw.includes('`tarneema-${CACHE_VERSION}`')) {
+            fail('sw.js: CACHE name is not derived from CACHE_VERSION');
+          }
+          console.log(`CACHE_VERSION = '${versions[0][1]}'`);
+
+          // Every precached SHELL entry must exist, or cache.add() fails
+          // at install time and the worker never activates. The PNG
+          // icons are exempt: pages.yml generates them from icon.svg at
+          // deploy time, so they need not be in the repo.
+          const generated = new Set([
+            'icons/icon-192.png',
+            'icons/icon-512.png',
+            'icons/maskable-512.png',
+          ]);
+          const shellBlock = sw.match(/const SHELL = \[([\s\S]*?)\];/);
+          if (!shellBlock) fail('sw.js: could not find the SHELL array');
+          const shell = [...shellBlock[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+          for (const entry of shell) {
+            if (entry === './' || generated.has(entry)) continue;
+            if (!fs.existsSync(entry)) {
+              fail(`sw.js: SHELL entry "${entry}" does not exist in the repo`);
+            }
+          }
+          console.log(`SHELL: ${shell.length} entries, all present (generated icons exempt).`);
+
+          // Warn-only: a js/*.js file missing from SHELL still loads
+          // online (network-first) but won't be precached for offline.
+          // Not a failure — orphaned/rolled-back modules may be
+          // intentionally excluded — but it should be a conscious call.
+          for (const file of fs.readdirSync('js').filter((f) => f.endsWith('.js'))) {
+            if (!shell.includes(`js/${file}`)) {
+              console.log(`::warning::js/${file} is not in the sw.js SHELL precache list`);
+            }
+          }
+          NODE
+
+      - name: Run tests
+        run: node --test tests/*.test.mjs
