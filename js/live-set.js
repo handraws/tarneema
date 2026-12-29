@@ -43,6 +43,7 @@ import { h, confirmDialog, promptText, field, openModal, overflowMenu } from './
 import { searchSongs } from './search.js';
 import { currentKeyOf, songDirection } from './render.js';
 import { normalizeTranspose, stepTranspose, spokenKey, normalizeKey } from './music.js';
+import { dragHandle, playlistNoteIcon } from './editor.js';
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested in tests/live-set.test.mjs)
@@ -116,6 +117,100 @@ export function movedIds(items, index, dir) {
   const ids = sorted.map((item) => item.id);
   [ids[index], ids[to]] = [ids[to], ids[index]];
   return ids;
+}
+
+/**
+ * Item ids after moving index `from` to index `to` (drag reorder),
+ * or null when the move is a no-op / out of range. Pure; the
+ * reorder RPC re-validates the full id list + version server-side.
+ */
+export function reorderedIds(items, from, to) {
+  const sorted = sortItems(items);
+  if (!Number.isInteger(from) || !Number.isInteger(to) ||
+      from < 0 || from >= sorted.length ||
+      to < 0 || to >= sorted.length || from === to) {
+    return null;
+  }
+  const ids = sorted.map((item) => item.id);
+  const [moved] = ids.splice(from, 1);
+  ids.splice(to, 0, moved);
+  return ids;
+}
+
+/**
+ * Rows for the "Add to playlist" picker's Live Sets section: every
+ * set the user is a member of (RLS already scoped the lists),
+ * with song count and whether this song is already in it (the
+ * unique (set_id, song_id) index means at most once). Pure.
+ */
+export function livePickerSets(sets, items, songId) {
+  const bySet = new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    const key = String(item?.set_id ?? '');
+    if (!key) continue;
+    if (!bySet.has(key)) bySet.set(key, []);
+    bySet.get(key).push(item);
+  }
+  return (Array.isArray(sets) ? sets : [])
+    .filter((set) => set && set.id)
+    .map((set) => {
+      const own = bySet.get(String(set.id)) || [];
+      return {
+        id: set.id,
+        name: set.name || '(untitled live set)',
+        songCount: own.length,
+        alreadyInSet: own.some(
+          (item) => String(item.song_id) === String(songId)),
+      };
+    });
+}
+
+/** True when an add-item failure is the one-song-per-set unique
+ *  index (live_set_items_set_song_key), not the position clash. */
+export function isAlreadyInSetError(error) {
+  return /live_set_items_set_song_key/.test(String(error?.message || ''));
+}
+
+function alreadyInSetError() {
+  const err = new Error('That song is already in this set.');
+  err.code = 'already_in_live_set';
+  return err;
+}
+
+/**
+ * Add a song to the end of a live set. `items` is what the caller
+ * already knows (picker load / detail snapshot) for the end
+ * position and the duplicate pre-check; on a position clash
+ * (someone added at the same moment) refreshItems() refetches and
+ * the add retries once at the new end. A duplicate — pre-check,
+ * refreshed list, or the unique index itself — throws a friendly
+ * already_in_live_set error, never a raw constraint message.
+ */
+export async function addSongToLiveSet(client, {
+  setId, songId, createdBy, items = [], refreshItems,
+} = {}) {
+  let current = Array.isArray(items) ? items : [];
+  for (let attemptNo = 0; attemptNo < 2; attemptNo++) {
+    if (current.some((item) => String(item.song_id) === String(songId))) {
+      throw alreadyInSetError();
+    }
+    const position = current.length
+      ? Math.max(...current.map((i) => Number(i.position) || 0)) + 1
+      : 0;
+    try {
+      return await client.addItem(setId, songId, position, createdBy);
+    } catch (err) {
+      if (isAlreadyInSetError(err)) throw alreadyInSetError();
+      if (attemptNo === 0 && refreshItems &&
+          (err?.status === 409 ||
+           /duplicate|unique/i.test(String(err?.message || '')))) {
+        current = await refreshItems();
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('Could not add that song — try again.');
 }
 
 /**
@@ -426,6 +521,25 @@ export function createLiveSetClient(ctx) {
       );
       return Array.isArray(rows) ? rows : [];
     },
+    /** Items of one set (member-only RLS), in playing order. */
+    async listSetItems(setId) {
+      const rows = await rest(
+        `/rest/v1/live_set_items?set_id=eq.${eq(setId)}` +
+        `&select=${ITEM_SELECT}&order=position.asc`,
+      );
+      return Array.isArray(rows) ? rows : [];
+    },
+    /**
+     * Items across every set I am a member of (RLS scopes the
+     * unfiltered select to member sets only) — one query feeds the
+     * add-to-playlist picker's counts / already-in-set marks.
+     */
+    async listMySetItems() {
+      const rows = await rest(
+        `/rest/v1/live_set_items?select=${ITEM_SELECT}&order=position.asc`,
+      );
+      return Array.isArray(rows) ? rows : [];
+    },
     async getSet(setId) {
       const rows = await rest(
         `/rest/v1/live_sets?id=eq.${eq(setId)}&select=${SET_SELECT}`,
@@ -686,6 +800,59 @@ export async function createLiveSetWithMembers(
   }
   const { added, failed } = await addLiveSetMembers(client, set.id, memberIds);
   return { set, added, failed, recovered };
+}
+
+/**
+ * Provider for the "Add to playlist" picker's Live Sets section
+ * (editor.js renders it; app.js wires this in only when signed in,
+ * so signed-out pickers have no live section and fetch nothing).
+ * Bound to the account that opened the picker: a sign-out/account
+ * change mid-dialog makes add() refuse rather than write as the
+ * new account. list() caches each set's items for the end
+ * position; a position clash refetches that set and retries once
+ * (addSongToLiveSet). Duplicates surface as already_in_live_set.
+ */
+export function createLiveSetPicker(ctx) {
+  const myId = String(ctx.account?.userId() || '');
+  if (!myId) return null;
+  const client = createLiveSetClient(ctx);
+  const itemsBySet = new Map();
+  const stillMine = () => String(ctx.account?.userId() || '') === myId;
+  return {
+    async list(song) {
+      const [sets, items] = await Promise.all([
+        client.listSets(),
+        client.listMySetItems(),
+      ]);
+      if (!stillMine()) return [];
+      itemsBySet.clear();
+      for (const item of Array.isArray(items) ? items : []) {
+        const key = String(item?.set_id ?? '');
+        if (!key) continue;
+        if (!itemsBySet.has(key)) itemsBySet.set(key, []);
+        itemsBySet.get(key).push(item);
+      }
+      return livePickerSets(sets, items, song.id);
+    },
+    async add(set, song) {
+      if (!stillMine()) {
+        throw new Error('Your sign-in changed — close this and try again.');
+      }
+      await addSongToLiveSet(client, {
+        setId: set.id,
+        songId: song.id,
+        createdBy: myId,
+        items: itemsBySet.get(String(set.id)) || [],
+        refreshItems: async () => {
+          const fresh = await client.listSetItems(set.id);
+          itemsBySet.set(String(set.id), fresh);
+          return fresh;
+        },
+      });
+      set.alreadyInSet = true;
+      set.songCount = (Number(set.songCount) || 0) + 1;
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1452,6 +1619,9 @@ export function liveSetDetailView(ctx, setId) {
   let readOnly = false; // offline snapshot on screen
   let gone = false; // set deleted / membership removed (server said so)
   let busy = false;
+  let dragging = false; // a row drag is in flight (defer re-renders)
+  let pendingRefetch = false; // refetch asked for mid-drag
+  let membersOpen = false; // members dropdown survives re-renders
   let closeRealtime = null;
   let refetchTimer = null;
 
@@ -1617,7 +1787,7 @@ export function liveSetDetailView(ctx, setId) {
       h('button', {
         type: 'button', class: 'key-pill-value', disabled: readOnly,
         title: 'Tap to reset to original key',
-        'aria-label': `Playing key ${spokenKey(playingKey)}. Tap to reset to ${spokenKey(normalizeKey(song.originalKey || 'C'))}`,
+        'aria-label': `Playing key ${spokenKey(playingKey)}, ${transpose === 0 ? 'original key' : `${offsetLabel} semitone${Math.abs(transpose) === 1 ? '' : 's'}`}. Tap to reset to original key ${spokenKey(normalizeKey(song.originalKey || 'C'))}`,
         onclick: () => {
           if (transpose) {
             mutate(() => client.updateItem(item.id, { transpose_offset: 0 }));
@@ -1633,6 +1803,120 @@ export function liveSetDetailView(ctx, setId) {
     );
   }
 
+  // Song note editing: tapping the amber note strip edits it;
+  // adding a first note lives in the ⋮ menu (Add song note), so
+  // the row itself stays exactly the private-playlist row.
+  async function editItemNote(item) {
+    if (readOnly || gone) return;
+    const note = await promptText({
+      title: 'Song note',
+      label: 'Note (shown under the title for everyone)',
+      value: item.note || '',
+      multiline: true,
+    });
+    if (note === null) return;
+    mutate(() => client.updateItem(item.id, {
+      note: note.trim() ? note.trim() : null,
+    }));
+  }
+
+  async function addNoteDialog() {
+    if (readOnly || gone || !snapshot) return;
+    const items = sortItems(snapshot.items);
+    if (!items.length) {
+      setStatus('Add a song first, then add a note to it.');
+      return;
+    }
+    let closeModal = () => {};
+    const list = h('div', { class: 'picker-list' },
+      ...items.map((item, index) => {
+        const song = songById(item.song_id);
+        return h('button', {
+          type: 'button', class: 'picker-item',
+          onclick: () => {
+            closeModal(null);
+            editItemNote(item);
+          },
+        },
+          h('span', { class: 'picker-item-title', dir: 'auto' },
+            `${index + 1}. ${song?.title || '(song no longer in library)'}`),
+          item.note
+            ? h('span', { class: 'hint picker-item-meta' }, 'Has note')
+            : null);
+      }));
+    await openModal({
+      title: 'Add song note',
+      body: h('div', {},
+        h('p', { class: 'hint' }, 'Pick the song the note belongs to:'),
+        list),
+      actions: [{ label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) }],
+      onOpen: (close) => { closeModal = close; },
+    });
+  }
+
+  // Drag/keyboard reorder commit: optimistic local order (so the
+  // row lands where it was dropped, like a private playlist), then
+  // the version-checked reorder RPC. A version conflict (someone
+  // else edited mid-drag) refreshes to server truth via the
+  // refetch; any other failure rolls the optimistic order back
+  // first. The snapshot version never changes locally, so the
+  // version guard in applySnapshot still decides what applies.
+  function reorderItems(from, to) {
+    if (busy || readOnly || gone || !snapshot || !accountStillMine()) {
+      return false; // drag visuals already snapped back on cleanup
+    }
+    const items = sortItems(snapshot.items);
+    const ids = reorderedIds(items, from, to);
+    if (!ids) return false;
+    const previous = snapshot.items;
+    const version = snapshot.set.version;
+    const byId = new Map(items.map((item) => [String(item.id), item]));
+    busy = true;
+    snapshot = {
+      ...snapshot,
+      items: ids.map((id, i) => ({ ...byId.get(String(id)), position: i })),
+    };
+    renderItems();
+    setStatus('Saving…');
+    (async () => {
+      try {
+        await client.reorder(setId, version, ids);
+        setStatus('');
+      } catch (err) {
+        // Roll back only if nothing newer has applied meanwhile;
+        // a newer snapshot is server truth and must not be undone.
+        if (snapshot && Number(snapshot.set.version) === Number(version)) {
+          snapshot = { ...snapshot, items: previous };
+          renderItems();
+        }
+        setStatus(errorText(err, 'Could not save that change'));
+      } finally {
+        busy = false;
+        pendingRefetch = false;
+        await refetch({ quiet: true });
+      }
+    })();
+    return true;
+  }
+
+  function onDragStateChange(active) {
+    dragging = active;
+    if (!active && pendingRefetch) {
+      // Let a committing drop start its reorder first (busy then
+      // owns the refresh); a cancelled drag just catches up.
+      setTimeout(() => {
+        if (pendingRefetch && !busy && !dragging) {
+          pendingRefetch = false;
+          refetch({ quiet: true });
+        }
+      }, 0);
+    }
+  }
+
+  // Rows match private playlist rows exactly:
+  // [✕] [‹ key Original/+N ›] [number + title] [⠿ drag handle],
+  // with the song's note (when it has one) as an amber strip
+  // under the row, like a private playlist note row. No ↑/↓.
   function renderItems() {
     const items = snapshot ? sortItems(snapshot.items) : [];
     if (!items.length) {
@@ -1645,96 +1929,85 @@ export function liveSetDetailView(ctx, setId) {
     itemsEl.replaceChildren(...items.map((item, index) => {
       const song = songById(item.song_id);
       const transpose = normalizeTranspose(item.transpose_offset);
+      const dir = song ? songDirection(song) : 'ltr';
       const titleNode = song
         ? h('a', {
             class: 'song-card-main playlist-item-link tap-strip',
             href: ctx.showChords === false
               ? `#/song/${encodeURIComponent(song.id)}`
               : `#/song/${encodeURIComponent(song.id)}?t=${transpose}`,
-            dir: songDirection(song),
+            dir,
+            lang: dir === 'rtl' ? 'ar' : 'en',
             'aria-label': `Open song: ${song.title || '(untitled)'}`,
           },
             h('span', { class: 'playlist-index', 'aria-hidden': 'true' },
               String(index + 1)),
             h('span', { class: 'tap-strip-text' },
               h('span', { class: 'song-card-title', dir: 'auto' },
-                song.title || '(untitled)'),
-              item.note
-                ? h('span', { class: 'song-card-sub live-item-note', dir: 'auto' },
-                    item.note)
-                : null))
-        : h('span', { class: 'song-card-main' },
+                song.title || '(untitled)')))
+        : h('span', { class: 'song-card-main playlist-item-title' },
             h('span', { class: 'song-card-title' },
-              '(song no longer in library)'),
-            item.note
-              ? h('span', { class: 'song-card-sub live-item-note', dir: 'auto' },
-                  item.note)
-              : null);
-      const move = (dir) => () => {
-        const ids = movedIds(items, index, dir);
-        if (!ids) return;
-        mutate(
-          () => client.reorder(setId, snapshot.set.version, ids),
-          { conflictOk: true },
-        );
-      };
+              '(song no longer in library)'));
       return h('div', { class: 'song-card playlist-item live-item' },
+        h('button', {
+          type: 'button',
+          class: 'playlist-remove-btn',
+          disabled: readOnly,
+          'aria-label': 'Remove from live set',
+          title: 'Remove from live set',
+          onclick: async () => {
+            const ok = await confirmDialog({
+              title: 'Remove song?',
+              message: `Remove «${song?.title || 'this song'}» from “${snapshot.set.name}” for everyone?`,
+              confirmLabel: 'Remove',
+              danger: true,
+            });
+            if (ok) mutate(() => client.deleteItem(item.id));
+          },
+        }, '✕'),
+        song && ctx.showChords !== false ? keyStepper(item, song) : null,
         titleNode,
-        h('span', { class: 'live-item-controls' },
-          song && ctx.showChords !== false ? keyStepper(item, song) : null,
-          h('button', {
-            type: 'button', class: 'btn btn-small btn-ghost live-move-btn',
-            disabled: readOnly || index === 0,
-            'aria-label': 'Move up', title: 'Move up', onclick: move(-1),
-          }, '↑'),
-          h('button', {
-            type: 'button', class: 'btn btn-small btn-ghost live-move-btn',
-            disabled: readOnly || index === items.length - 1,
-            'aria-label': 'Move down', title: 'Move down', onclick: move(1),
-          }, '↓'),
-          h('button', {
-            type: 'button', class: 'btn btn-small btn-ghost',
-            disabled: readOnly,
-            'aria-label': item.note ? 'Edit note' : 'Add note',
-            title: item.note ? 'Edit note' : 'Add note',
-            onclick: async () => {
-              const note = await promptText({
-                title: 'Song note',
-                label: 'Note (shown under the title for everyone)',
-                value: item.note || '',
-                multiline: true,
-              });
-              if (note === null) return;
-              mutate(() => client.updateItem(item.id, {
-                note: note.trim() ? note.trim() : null,
-              }));
+        dragHandle({
+          index,
+          count: items.length,
+          disabled: readOnly,
+          onMove: reorderItems,
+          onDragStateChange,
+        }),
+        item.note
+          ? h('button', {
+              type: 'button',
+              class: 'playlist-note-btn live-note-btn',
+              dir: 'auto',
+              disabled: readOnly,
+              'aria-label': 'Edit note',
+              title: 'Tap to edit note',
+              onclick: () => editItemNote(item),
             },
-          }, '📝'),
-          h('button', {
-            type: 'button', class: 'playlist-remove-btn',
-            disabled: readOnly,
-            'aria-label': 'Remove from live set',
-            title: 'Remove from live set',
-            onclick: async () => {
-              const ok = await confirmDialog({
-                title: 'Remove song?',
-                message: `Remove «${song?.title || 'this song'}» from “${snapshot.set.name}” for everyone?`,
-                confirmLabel: 'Remove',
-                danger: true,
-              });
-              if (ok) mutate(() => client.deleteItem(item.id));
-            },
-          }, '✕'),
-        ),
+              playlistNoteIcon(),
+              h('span', { class: 'playlist-note-text', dir: 'auto' },
+                item.note))
+          : null,
       );
     }));
   }
 
+  // Collapsible "Members in this set (N)" dropdown (native
+  // details/summary: keyboard + RTL friendly, no JS menu). The
+  // Viewing row above the songs stays always visible; this list
+  // only expands on tap. Open state survives snapshot re-renders.
   function renderMembers() {
     const members = snapshot?.members || [];
-    membersEl.replaceChildren(
-      h('h2', { class: 'live-section-title' },
-        `Band in this set (${members.length})`),
+    const details = h('details', {
+      class: 'live-members-dropdown',
+      open: membersOpen ? true : undefined,
+    });
+    details.addEventListener('toggle', () => {
+      membersOpen = details.open;
+    });
+    details.append(
+      h('summary', { class: 'live-members-summary' },
+        `Members in this set (${members.length})`),
       h('div', { class: 'live-member-list' },
         ...members.map((member) => {
           const isMe = String(member.user_id) === myId;
@@ -1743,7 +2016,8 @@ export function liveSetDetailView(ctx, setId) {
             avatarEl(member),
             h('span', { class: 'live-member-name', dir: 'auto' },
               personLabel(member)),
-            owner ? h('span', { class: 'badge badge-role' }, 'Owner') : null,
+            h('span', { class: 'badge badge-role' },
+              owner ? 'Owner' : 'Member'),
             isMe ? h('span', { class: 'hint' }, 'you') : null,
             isOwner() && !isMe && !readOnly
               ? h('button', {
@@ -1769,6 +2043,7 @@ export function liveSetDetailView(ctx, setId) {
             'Only you can add or remove people. Everyone in the set can edit the songs.')
         : null,
     );
+    membersEl.replaceChildren(details);
   }
 
   async function renameDialog() {
@@ -1834,7 +2109,8 @@ export function liveSetDetailView(ctx, setId) {
 
   // One visible action (+ Add song); everything else lives in the
   // ⋮ overflow, same pattern as the song header. Owner: Add
-  // member / Rename / Delete set. Member: Leave set.
+  // member / Add song note / Rename / Delete set. Member: Add
+  // song note / Leave set.
   function renderActions() {
     if (!snapshot || gone) {
       actionsEl.replaceChildren();
@@ -1843,10 +2119,12 @@ export function liveSetDetailView(ctx, setId) {
     const menuItems = isOwner()
       ? [
           { label: 'Add member', onClick: addMemberDialog },
+          { label: 'Add song note', onClick: addNoteDialog },
           { label: 'Rename', onClick: renameDialog },
           { label: 'Delete set', danger: true, onClick: deleteSetDialog },
         ]
       : [
+          { label: 'Add song note', onClick: addNoteDialog },
           { label: 'Leave set', danger: true, onClick: leaveSetDialog },
         ];
     actionsEl.replaceChildren(
@@ -1901,6 +2179,14 @@ export function liveSetDetailView(ctx, setId) {
 
   async function refetch({ quiet = false } = {}) {
     if (gone || !accountStillMine()) return;
+    // Never re-render the rows out from under an in-flight drag:
+    // remember the ask and catch up when the drag ends (a
+    // committing drop reorders against the version it started
+    // from, so a mid-drag edit surfaces as a conflict + refresh).
+    if (dragging) {
+      pendingRefetch = true;
+      return;
+    }
     // Sequencing: only the latest refetch for this set may apply.
     // Poll, realtime, visibility and post-mutation refetches overlap
     // freely; a superseded one (or one whose account signed out /
@@ -2013,39 +2299,25 @@ export function liveSetDetailView(ctx, setId) {
           'aria-disabled': count > 0 ? 'true' : undefined,
           onclick: () => {
             closeModal(null);
-            mutate(async () => {
-              // Position = end of set; if someone added at the same
-              // moment (unique position), refetch and retry once.
-              for (let attemptNo = 0; attemptNo < 2; attemptNo++) {
-                const items = snapshot?.items || [];
-                const position = items.length
-                  ? Math.max(...items.map((i) => Number(i.position) || 0)) + 1
-                  : 0;
-                try {
-                  await client.addItem(setId, song.id, position, myId);
-                  return;
-                } catch (err) {
-                  if (/live_set_items_set_song_key/.test(String(err?.message || ''))) {
-                    throw new Error('That song is already in this set.');
-                  }
-                  if (attemptNo === 0 && (err?.status === 409 ||
-                      /duplicate|unique/i.test(String(err?.message || '')))) {
-                    // Through refetch(), not a bare fetchSnapshot:
-                    // sequencing + account guards decide what applies.
-                    await refetch({ quiet: true });
-                    continue;
-                  }
-                  throw err;
-                }
-              }
-            });
+            mutate(() => addSongToLiveSet(client, {
+              setId,
+              songId: song.id,
+              createdBy: myId,
+              items: snapshot?.items || [],
+              // Through refetch(), not a bare fetchSnapshot:
+              // sequencing + account guards decide what applies.
+              refreshItems: async () => {
+                await refetch({ quiet: true });
+                return snapshot?.items || [];
+              },
+            }));
           },
         },
           h('span', { class: 'picker-item-title', dir: 'auto' },
             song.title || '(untitled)'),
           count
             ? h('span', { class: 'hint picker-item-meta' },
-                'Already in set')
+                '✓ Already in set')
             : ctx.showChords === false || !song.originalKey
               ? null
               : h('span', { class: 'key-chip' },

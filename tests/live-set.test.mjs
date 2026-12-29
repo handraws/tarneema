@@ -25,6 +25,11 @@ import {
   cacheableLiveList,
   cacheableLiveSnapshot,
   purgeLiveSetCaches,
+  reorderedIds,
+  livePickerSets,
+  isAlreadyInSetError,
+  addSongToLiveSet,
+  createLiveSetPicker,
 } from '../js/live-set.js';
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8');
@@ -34,6 +39,7 @@ const app = read('../js/app.js');
 const account = read('../js/account.js');
 const sw = read('../sw.js');
 const css = read('../css/app.css');
+const editor = read('../js/editor.js');
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -288,7 +294,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v81', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v82', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -300,7 +306,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v81', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v81'/);
+  assert.match(sw, /CACHE_VERSION = 'v82'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -415,7 +421,7 @@ test('purgeLiveSetCaches: keep one account, or purge all on sign-out', () => {
 });
 
 test('app: purge + navigate off live view on sign-out/account change', () => {
-  assert.match(app, /import \{ liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl \}/);
+  assert.match(app, /import \{ liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker \}/);
   // Previous user -> null/other purges all; null -> user keeps only
   // that user's scoped keys; confirmed guest purges all. All before
   // render() so the next view cannot read the old account's copy.
@@ -990,6 +996,7 @@ test('detail actions: + Add song + overflow menu only', () => {
   assert.equal([...actions.matchAll(/h\('button'/g)].length, 1);
   // Owner menu vs member menu.
   assert.match(actions, /label: 'Add member', onClick: addMemberDialog/);
+  assert.match(actions, /label: 'Add song note', onClick: addNoteDialog/);
   assert.match(actions, /label: 'Rename', onClick: renameDialog/);
   assert.match(actions, /label: 'Delete set', danger: true, onClick: deleteSetDialog/);
   assert.match(actions, /label: 'Leave set', danger: true, onClick: leaveSetDialog/);
@@ -1004,4 +1011,266 @@ test('detail actions: + Add song + overflow menu only', () => {
   assert.match(liveSet, /async function deleteSetDialog\(\) \{[\s\S]*?if \(gone \|\| !isOwner\(\)\) return;/);
   assert.match(liveSet, /async function leaveSetDialog\(\) \{[\s\S]*?if \(gone \|\| isOwner\(\)\) return;/);
   assert.match(css, /\.live-actions \.overflow-menu-toggle \{ width: 44px; height: 44px;/);
+});
+
+
+// ---------------------------------------------------------------------------
+// Round 4: private-playlist rows, drag reorder, picker Live Sets,
+// members dropdown
+// ---------------------------------------------------------------------------
+
+test('reorderedIds: drag move to any index, no-op/out-of-range null', () => {
+  const items = [
+    { id: 'a', position: 0 },
+    { id: 'b', position: 1 },
+    { id: 'c', position: 2 },
+    { id: 'd', position: 3 },
+  ];
+  assert.deepEqual(reorderedIds(items, 0, 2), ['b', 'c', 'a', 'd']);
+  assert.deepEqual(reorderedIds(items, 3, 0), ['d', 'a', 'b', 'c']);
+  assert.deepEqual(reorderedIds(items, 1, 2), ['a', 'c', 'b', 'd']);
+  assert.equal(reorderedIds(items, 1, 1), null);
+  assert.equal(reorderedIds(items, -1, 0), null);
+  assert.equal(reorderedIds(items, 0, 4), null);
+  assert.equal(reorderedIds([], 0, 0), null);
+  // Input order is not mutated.
+  assert.deepEqual(items.map((i) => i.id), ['a', 'b', 'c', 'd']);
+});
+
+test('livePickerSets: counts + already-in-set per member set', () => {
+  const sets = [
+    { id: 's1', name: 'Sunday' },
+    { id: 's2', name: '' },
+    { id: 's3', name: 'Youth' },
+  ];
+  const items = [
+    { set_id: 's1', song_id: 'song-1', position: 0 },
+    { set_id: 's1', song_id: 'song-2', position: 1 },
+    { set_id: 's3', song_id: 'song-9', position: 0 },
+    { set_id: 'other', song_id: 'song-1', position: 0 },
+  ];
+  assert.deepEqual(livePickerSets(sets, items, 'song-1'), [
+    { id: 's1', name: 'Sunday', songCount: 2, alreadyInSet: true },
+    { id: 's2', name: '(untitled live set)', songCount: 0, alreadyInSet: false },
+    { id: 's3', name: 'Youth', songCount: 1, alreadyInSet: false },
+  ]);
+  assert.deepEqual(livePickerSets(null, null, 'x'), []);
+});
+
+test('addSongToLiveSet: end position, duplicate friendly, position retry', async () => {
+  const calls = [];
+  const client = {
+    addItem: async (setId, songId, position, by) => {
+      calls.push([setId, songId, position, by]);
+      return [{ id: 'new' }];
+    },
+  };
+  await addSongToLiveSet(client, {
+    setId: 's1', songId: 'song-3', createdBy: 'me',
+    items: [{ song_id: 'a', position: 0 }, { song_id: 'b', position: 5 }],
+  });
+  assert.deepEqual(calls, [['s1', 'song-3', 6, 'me']]);
+
+  // Pre-check duplicate: no POST, friendly coded error.
+  calls.length = 0;
+  await assert.rejects(
+    addSongToLiveSet(client, {
+      setId: 's1', songId: 'a', createdBy: 'me',
+      items: [{ song_id: 'a', position: 0 }],
+    }),
+    (err) => err.code === 'already_in_live_set' &&
+      /already in this set/.test(err.message));
+  assert.equal(calls.length, 0);
+
+  // Unique (set_id, song_id) index racing the pre-check: same error.
+  const dupClient = {
+    addItem: async () => {
+      const err = new Error(
+        'duplicate key value violates unique constraint "live_set_items_set_song_key"');
+      err.status = 409; err.code = '23505';
+      throw err;
+    },
+  };
+  assert.equal(isAlreadyInSetError(
+    new Error('... "live_set_items_set_song_key"')), true);
+  assert.equal(isAlreadyInSetError(
+    new Error('... "live_set_items_set_position_key"')), false);
+  await assert.rejects(
+    addSongToLiveSet(dupClient, { setId: 's1', songId: 'x', createdBy: 'me', items: [] }),
+    (err) => err.code === 'already_in_live_set');
+
+  // Position clash: refresh and retry once at the new end.
+  const positions = [];
+  let attempt = 0;
+  const clashClient = {
+    addItem: async (setId, songId, position) => {
+      positions.push(position);
+      attempt += 1;
+      if (attempt === 1) {
+        const err = new Error(
+          'duplicate key value violates unique constraint "live_set_items_set_position_key"');
+        err.status = 409;
+        throw err;
+      }
+      return [{ id: 'new' }];
+    },
+  };
+  await addSongToLiveSet(clashClient, {
+    setId: 's1', songId: 'x', createdBy: 'me',
+    items: [{ song_id: 'a', position: 0 }],
+    refreshItems: async () => [
+      { song_id: 'a', position: 0 }, { song_id: 'b', position: 1 }],
+  });
+  assert.deepEqual(positions, [1, 2]);
+
+  // Refresh revealing the song landed meanwhile: duplicate, no retry POST.
+  let posts = 0;
+  await assert.rejects(
+    addSongToLiveSet({
+      addItem: async () => {
+        posts += 1;
+        const err = new Error('duplicate key ... position');
+        err.status = 409;
+        throw err;
+      },
+    }, {
+      setId: 's1', songId: 'x', createdBy: 'me', items: [],
+      refreshItems: async () => [{ song_id: 'x', position: 0 }],
+    }),
+    (err) => err.code === 'already_in_live_set');
+  assert.equal(posts, 1);
+});
+
+test('createLiveSetPicker: signed-out null, list/add, account-change refusal', async () => {
+  assert.equal(createLiveSetPicker({ account: { userId: () => null } }), null);
+  assert.equal(createLiveSetPicker({ account: null }), null);
+
+  let userId = 'me';
+  const posts = [];
+  const account = {
+    userId: () => userId,
+    rest: async (path, opts = {}) => {
+      if (path.startsWith('/rest/v1/live_sets?')) {
+        return [{ id: 's1', name: 'Sunday' }, { id: 's2', name: 'Youth' }];
+      }
+      if (path === '/rest/v1/live_set_items?select=id,set_id,song_id,transpose_offset,position,note,created_by,created_at,updated_at&order=position.asc') {
+        return [
+          { id: 'i1', set_id: 's1', song_id: 'song-1', position: 0 },
+          { id: 'i2', set_id: 's2', song_id: 'song-2', position: 0 },
+        ];
+      }
+      if (path === '/rest/v1/live_set_items' && opts.method === 'POST') {
+        posts.push(opts.body);
+        return [{ id: 'i3', ...opts.body }];
+      }
+      throw new Error(`unexpected ${path}`);
+    },
+  };
+  const picker = createLiveSetPicker({ account });
+  const sets = await picker.list({ id: 'song-1' });
+  assert.deepEqual(sets, [
+    { id: 's1', name: 'Sunday', songCount: 1, alreadyInSet: true },
+    { id: 's2', name: 'Youth', songCount: 1, alreadyInSet: false },
+  ]);
+  await picker.add(sets[1], { id: 'song-1' });
+  assert.deepEqual(posts, [{
+    set_id: 's2', song_id: 'song-1', transpose_offset: 0,
+    position: 1, created_by: 'me',
+  }]);
+  assert.equal(sets[1].alreadyInSet, true);
+  assert.equal(sets[1].songCount, 2);
+
+  userId = 'someone-else';
+  await assert.rejects(
+    picker.add(sets[0], { id: 'song-9' }), /sign-in changed/);
+  assert.deepEqual(await picker.list({ id: 'song-1' }), []);
+});
+
+test('detail rows: exact private layout, shared drag handle, no arrows', () => {
+  const start = liveSet.indexOf('function renderItems()');
+  const rows = liveSet.slice(start, liveSet.indexOf('function renderMembers()'));
+  // [✕] [key pill] [number + title] [drag handle] in DOM order.
+  const order = [
+    rows.indexOf("'playlist-remove-btn'"),
+    rows.indexOf('keyStepper(item, song)'),
+    rows.indexOf('titleNode,'),
+    rows.indexOf('dragHandle({'),
+  ];
+  assert.ok(order.every((n) => n >= 0), JSON.stringify(order));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  assert.match(rows, /class: 'song-card playlist-item live-item'/);
+  assert.match(rows, /class: 'playlist-index'/);
+  assert.match(rows, /String\(index \+ 1\)/);
+  assert.match(rows, /disabled: readOnly,\n\s+onMove: reorderItems/);
+  // No old ↑/↓/📝 controls anywhere in the live module.
+  assert.doesNotMatch(liveSet, /live-move-btn|live-item-controls|'↑'|'↓'|'📝'/);
+  assert.doesNotMatch(css, /\.live-move-btn|\.live-item-controls/);
+  // Amber note strip under the row, same classes as private notes.
+  assert.match(rows, /class: 'playlist-note-btn live-note-btn'/);
+  assert.match(rows, /playlistNoteIcon\(\)/);
+  assert.match(css, /\.live-note-btn \{[^}]*flex: 1 1 100%/);
+  assert.match(css, /\.live-note-btn \{[\s\S]*?border-inline-start: 4px solid var\(--accent\)/);
+  // Key pill keeps Original/+N labelling.
+  assert.match(liveSet, /const offsetLabel = transpose === 0\n\s+\? 'Original'/);
+  // Shared drag core in editor.js: touch + keyboard, private wrapper.
+  assert.match(liveSet, /import \{ dragHandle, playlistNoteIcon \} from '\.\/editor\.js'/);
+  assert.match(editor, /export function dragHandle\(\{ index, count, disabled/);
+  assert.match(editor, /handle\.addEventListener\('pointerdown'/);
+  assert.match(editor, /handle\.addEventListener\('pointermove'/);
+  assert.match(editor, /e\.key !== 'ArrowUp' && e\.key !== 'ArrowDown'/);
+  assert.match(editor, /export function playlistDragHandle\(playlist, index, ctx\) \{\n\s+return dragHandle\(/);
+  assert.match(editor, /class: 'drag-dots'/);
+  assert.match(css, /\.playlist-drag-handle \{[^}]*touch-action: none/);
+});
+
+test('detail drag sync: version-checked RPC, optimistic, conflict refresh', () => {
+  const start = liveSet.indexOf('function reorderItems(from, to)');
+  const fn = liveSet.slice(start, liveSet.indexOf('function onDragStateChange'));
+  assert.match(fn, /const ids = reorderedIds\(items, from, to\)/);
+  assert.match(fn, /client\.reorder\(setId, version, ids\)/);
+  assert.match(fn, /snapshot = \{\n\s+\.\.\.snapshot,/);
+  // Rollback only when nothing newer applied; always refetch after.
+  assert.match(fn, /Number\(snapshot\.set\.version\) === Number\(version\)/);
+  assert.match(fn, /await refetch\(\{ quiet: true \}\)/);
+  assert.match(liveSet, /version_conflict[\s\S]*?refreshed to the latest/);
+  // Mid-drag refetches defer instead of tearing rows out of the DOM.
+  assert.match(liveSet, /if \(dragging\) \{\n\s+pendingRefetch = true;/);
+  assert.match(liveSet, /onDragStateChange,/);
+});
+
+test('picker: Live Sets section signed-in only, duplicate disabled', () => {
+  const start = editor.indexOf('export async function addToPlaylistDialog');
+  const dialog = editor.slice(start);
+  assert.match(dialog, /const livePicker = ctx\.liveSetPicker \|\| null/);
+  assert.match(dialog, /if \(livePicker\) \{/);
+  assert.match(dialog, /'Live Sets'/);
+  assert.match(dialog, /livePicker\.list\(song\)/);
+  assert.match(dialog, /await livePicker\.add\(set, song\)/);
+  assert.match(dialog, /disabled: already \|\| addingId !== null/);
+  assert.match(dialog, /'✓ Already in set'/);
+  assert.match(dialog, /err\?\.code === 'already_in_live_set'/);
+  assert.match(dialog, /already in “\$\{set\.name\}”/);
+  // Inline status only — no toasts anywhere in the picker.
+  assert.match(dialog, /picker-live-status/);
+  assert.doesNotMatch(dialog, /toast/i);
+  // Signed out: app.js supplies null, so no section / no fetch.
+  assert.match(app, /get liveSetPicker\(\) \{\n\s+return account\?\.userId\(\) \? createLiveSetPicker\(\{ account \}\) : null;/);
+  // Both entry points (library card + song page) use this dialog.
+  assert.equal([...app.matchAll(/addToPlaylistDialog\(song, ctx\)/g)].length, 2);
+});
+
+test('members dropdown replaces band list; Viewing row kept', () => {
+  const start = liveSet.indexOf('function renderMembers()');
+  const fn = liveSet.slice(start, liveSet.indexOf('async function renameDialog()'));
+  assert.match(fn, /h\('details', \{/);
+  assert.match(fn, /class: 'live-members-dropdown'/);
+  assert.match(fn, /h\('summary', \{ class: 'live-members-summary' \},\n\s+`Members in this set \(\$\{members\.length\}\)`\)/);
+  assert.match(fn, /avatarEl\(member\)/);
+  assert.match(fn, /owner \? 'Owner' : 'Member'/);
+  assert.match(fn, /membersOpen = details\.open/);
+  assert.doesNotMatch(liveSet, /Band in this set/);
+  // Viewing presence row is untouched and always rendered.
+  assert.match(liveSet, /h\('span', \{ class: 'live-presence-label' \}, 'Viewing'\)/);
+  assert.match(css, /\.live-members-summary \{[^}]*min-height: 44px/);
+  assert.match(css, /\.live-members-dropdown\[open\] \.live-members-summary::after/);
 });

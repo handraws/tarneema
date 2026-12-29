@@ -88,7 +88,7 @@ import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagin
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
-import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl } from './live-set.js';
+import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker } from './live-set.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -453,6 +453,12 @@ const ctx = {
   },
   get account() {
     return account;
+  },
+  // Add-to-playlist picker Live Sets section: only when signed in
+  // (null signed out, so no section and nothing fetched). A fresh
+  // provider per dialog binds to the account that opened it.
+  get liveSetPicker() {
+    return account?.userId() ? createLiveSetPicker({ account }) : null;
   },
   get dirty() {
     return dirty;
