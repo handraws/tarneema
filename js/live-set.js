@@ -28,9 +28,18 @@
 //   on live_sets filtered by id, plus a PRIVATE presence channel
 //   'live-set:<id>' (member-only via realtime.messages policies).
 //   If the socket fails for any reason, 5s polling carries updates
-//   and presence simply does not show — never a public fallback.
+//   — never a public fallback.
+// - "Viewing" presence is heartbeat-based and that table
+//   (live_set_presence, member-only RLS) is the source of truth:
+//   the detail view upserts its own row every 10s while visible
+//   and polls everyone's rows every 5s. Green ring = seen <25s
+//   ago, grey = 25-60s, older rows drop off. The realtime presence
+//   channel is still attempted and can fill in someone with no
+//   heartbeat row yet (e.g. an older client), but it never
+//   upgrades a heartbeat row's freshness and there is no
+//   "presence unavailable" state to show.
 
-import { h, confirmDialog, promptText, field, openModal } from './ui.js';
+import { h, confirmDialog, promptText, field, openModal, overflowMenu } from './ui.js';
 import { searchSongs } from './search.js';
 import { currentKeyOf, songDirection } from './render.js';
 import { normalizeTranspose, stepTranspose, spokenKey, normalizeKey } from './music.js';
@@ -152,6 +161,150 @@ export function applyPresenceDiff(state, diff) {
     else delete next[key];
   }
   return next;
+}
+
+/** Heartbeat freshness windows for the Viewing row. */
+export const PRESENCE_LIVE_MS = 25000;
+export const PRESENCE_RECENT_MS = 60000;
+
+/**
+ * Freshness of one heartbeat row: 'live' when seen <25s ago,
+ * 'recent' at 25-60s, null when older / unparseable (drop off).
+ * A last_seen slightly in the future (clock skew) counts as live.
+ * `now` is in the same clock frame as last_seen — callers pass
+ * Date.now() corrected by the server offset learned from their
+ * own heartbeat response (see the detail view).
+ */
+export function presenceFreshness(lastSeen, now = Date.now()) {
+  const seen = Date.parse(String(lastSeen || ''));
+  if (!Number.isFinite(seen) || !Number.isFinite(now)) return null;
+  const age = now - seen;
+  if (age < PRESENCE_LIVE_MS) return 'live';
+  if (age <= PRESENCE_RECENT_MS) return 'recent';
+  return null;
+}
+
+/**
+ * Band-picker candidates: everyone from list_band_profiles except
+ * me (and any extra excluded ids, e.g. people already in a set),
+ * deduped by id, in the order the RPC returned them.
+ */
+export function bandPickerCandidates(band, myId, excludeIds = []) {
+  const excluded = new Set(
+    [myId, ...(Array.isArray(excludeIds) ? excludeIds : [])]
+      .filter((id) => id !== null && id !== undefined && String(id) !== '')
+      .map(String));
+  const seen = new Set();
+  const out = [];
+  for (const person of Array.isArray(band) ? band : []) {
+    const id = String(person?.id ?? '');
+    if (!id || excluded.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(person);
+  }
+  return out;
+}
+
+/**
+ * Attach display name / email / avatar to heartbeat rows from the
+ * people we already know (snapshot members carry user_id, band
+ * profiles carry id). Unknown ids keep blank profile fields; the
+ * avatar falls back to '?' initials rather than guessing.
+ */
+export function enrichPresenceRows(rows, people) {
+  const byId = new Map();
+  for (const person of Array.isArray(people) ? people : []) {
+    const id = String(person?.user_id ?? person?.id ?? '');
+    if (id && !byId.has(id)) byId.set(id, person);
+  }
+  return (Array.isArray(rows) ? rows : [])
+    .filter((row) => row && String(row.user_id ?? '') !== '')
+    .map((row) => {
+      const person = byId.get(String(row.user_id)) || {};
+      return {
+        user_id: String(row.user_id),
+        last_seen: row.last_seen || null,
+        display_name: person.display_name || person.name || '',
+        email: person.email || '',
+        avatar_url: person.avatar_url || '',
+      };
+    });
+}
+
+/**
+ * Merge the Viewing row. Heartbeat rows are the source of truth
+ * for freshness: a grey/stale heartbeat is never upgraded or
+ * resurrected by realtime. Realtime-only people (no heartbeat row
+ * at all — older client, or the table not applied yet) show as
+ * live. When `selfLive` (detail open, online, snapshot loaded),
+ * my own avatar is always present and green even before my first
+ * heartbeat lands. Sorted: me first, then live before recent,
+ * then by name.
+ */
+export function mergeViewing({
+  heartbeatRows = [],
+  realtimeEntries = [],
+  self = null,
+  selfLive = false,
+  now = Date.now(),
+} = {}) {
+  const byUser = new Map();
+  const heartbeatIds = new Set();
+  for (const row of Array.isArray(heartbeatRows) ? heartbeatRows : []) {
+    const userId = String(row?.user_id ?? '');
+    if (!userId) continue;
+    heartbeatIds.add(userId);
+    const state = presenceFreshness(row.last_seen, now);
+    if (!state) continue;
+    byUser.set(userId, {
+      user_id: userId,
+      display_name: row.display_name || row.name || '',
+      email: row.email || '',
+      avatar_url: row.avatar_url || '',
+      last_seen: row.last_seen || null,
+      state,
+    });
+  }
+  for (const entry of Array.isArray(realtimeEntries) ? realtimeEntries : []) {
+    const userId = String(entry?.user_id ?? '');
+    if (!userId) continue;
+    const existing = byUser.get(userId);
+    if (existing) {
+      // Fill profile gaps only — freshness stays heartbeat-decided.
+      if (!existing.display_name && entry.name) existing.display_name = entry.name;
+      if (!existing.avatar_url && entry.avatar_url) {
+        existing.avatar_url = entry.avatar_url;
+      }
+    } else if (!heartbeatIds.has(userId)) {
+      byUser.set(userId, {
+        user_id: userId,
+        display_name: entry.name || '',
+        email: '',
+        avatar_url: entry.avatar_url || '',
+        last_seen: null,
+        state: 'live',
+      });
+    }
+  }
+  const selfId = String(self?.user_id ?? self?.id ?? '');
+  if (selfId && selfLive) {
+    const existing = byUser.get(selfId);
+    byUser.set(selfId, {
+      user_id: selfId,
+      display_name: existing?.display_name || self.display_name || self.name || '',
+      email: existing?.email || self.email || '',
+      avatar_url: existing?.avatar_url || self.avatar_url || '',
+      last_seen: existing?.last_seen || null,
+      state: 'live',
+    });
+  }
+  return [...byUser.values()]
+    .map((entry) => ({ ...entry, is_self: Boolean(selfId) && entry.user_id === selfId }))
+    .sort((a, b) =>
+      Number(b.is_self) - Number(a.is_self) ||
+      (a.state === b.state ? 0 : a.state === 'live' ? -1 : 1) ||
+      (a.display_name || a.email || a.user_id)
+        .localeCompare(b.display_name || b.email || b.user_id));
 }
 
 /**
@@ -325,6 +478,37 @@ export function createLiveSetClient(ctx) {
         headers: { Prefer: 'return=representation' },
       });
     },
+    /**
+     * Heartbeat presence: upsert MY row (RLS: insert/update own row
+     * only, members only). last_seen is also server-stamped by
+     * trigger; the returned row lets the caller learn the
+     * server-vs-device clock offset for freshness maths.
+     */
+    async heartbeatPresence(setId, userId) {
+      const rows = await rest(
+        '/rest/v1/live_set_presence?on_conflict=set_id,user_id',
+        {
+          method: 'POST',
+          body: {
+            set_id: setId,
+            user_id: userId,
+            last_seen: new Date().toISOString(),
+          },
+          headers: {
+            Prefer: 'resolution=merge-duplicates,return=representation',
+          },
+        },
+      );
+      return Array.isArray(rows) ? rows[0] || null : rows;
+    },
+    /** Everyone's heartbeat rows for a set (member-only select). */
+    async listPresence(setId) {
+      const rows = await rest(
+        `/rest/v1/live_set_presence?set_id=eq.${eq(setId)}` +
+        '&select=set_id,user_id,last_seen&order=last_seen.desc',
+      );
+      return Array.isArray(rows) ? rows : [];
+    },
     removeMember(setId, userId) {
       return rest(
         `/rest/v1/live_set_members?set_id=eq.${eq(setId)}&user_id=eq.${eq(userId)}`,
@@ -367,6 +551,38 @@ export function createLiveSetClient(ctx) {
       });
     },
   };
+}
+
+/**
+ * Add members one by one, collecting failures instead of stopping
+ * at the first: a set that was just created should end up with as
+ * many of the picked people as possible, and the caller can retry
+ * just the failed ids (never re-create the set). Dedupes ids.
+ */
+export async function addLiveSetMembers(client, setId, memberIds) {
+  const ids = [...new Set(
+    (Array.isArray(memberIds) ? memberIds : [])
+      .map((id) => String(id ?? ''))
+      .filter(Boolean))];
+  const added = [];
+  const failed = [];
+  for (const userId of ids) {
+    try {
+      await client.addMember(setId, userId);
+      added.push(userId);
+    } catch (error) {
+      failed.push({ user_id: userId, error });
+    }
+  }
+  return { added, failed };
+}
+
+/** Create a set, then add the picked members (see above). */
+export async function createLiveSetWithMembers(client, name, memberIds) {
+  const set = await client.createSet(name);
+  if (!set?.id) throw new Error('The live set was not created.');
+  const { added, failed } = await addLiveSetMembers(client, set.id, memberIds);
+  return { set, added, failed };
 }
 
 // ---------------------------------------------------------------------------
@@ -786,44 +1002,162 @@ export function liveSetsView(ctx) {
   const statusEl = h('p', { class: 'hint live-status', 'aria-live': 'polite' },
     'Loading live sets…');
   const listEl = h('div', { class: 'song-list live-list' });
-  const nameInput = h('input', {
-    class: 'field-input live-create-input', type: 'text', dir: 'auto',
-    placeholder: 'New live set name, e.g. Sunday morning',
-    'aria-label': 'New live set name',
-  });
+  // Latest band list from load(), in memory only (never cached) —
+  // the create dialog's member picker seeds from it, then refreshes.
+  let latestBand = [];
+
+  async function openCreateDialog() {
+    const nameInput = h('input', {
+      class: 'field-input', type: 'text', dir: 'auto',
+      placeholder: 'e.g. Sunday morning',
+      'aria-label': 'New live set name',
+    });
+    const pickerEl = h('div', { class: 'live-member-picker' });
+    const errorEl = h('p', {
+      class: 'form-error live-create-error', role: 'alert', 'aria-live': 'polite',
+    });
+    const checkboxes = new Map(); // userId -> checkbox input
+    // Once the set exists, Create never creates a second one: a
+    // retry only re-adds the members whose add failed.
+    let createdSet = null;
+    let pendingIds = [];
+    let busy = false;
+    const checkedIds = () =>
+      [...checkboxes.entries()].filter(([, box]) => box.checked).map(([id]) => id);
+
+    const renderPicker = (band, note = '') => {
+      const keepChecked = new Set(checkedIds());
+      checkboxes.clear();
+      const candidates = bandPickerCandidates(band, myId);
+      pickerEl.replaceChildren(
+        h('span', { class: 'field-label' }, 'Add members'),
+        candidates.length
+          ? h('p', { class: 'hint live-picker-hint' },
+              'Tick who is in this set — they can see and edit it straight away.')
+          : h('p', { class: 'hint live-picker-hint' },
+              note || 'No other band accounts yet — you can add people later from inside the set.'),
+        ...candidates.map((person) => {
+          const box = h('input', {
+            type: 'checkbox', class: 'live-member-checkbox',
+            'aria-label': `Add ${personLabel(person)}`,
+          });
+          box.checked = keepChecked.has(String(person.id));
+          checkboxes.set(String(person.id), box);
+          return h('label', { class: 'live-member-pick' },
+            box,
+            avatarEl(person),
+            h('span', { class: 'live-member-pick-text' },
+              h('span', { class: 'live-member-name', dir: 'auto' },
+                personLabel(person)),
+              person.display_name && person.email
+                ? h('span', { class: 'hint live-member-pick-email' }, person.email)
+                : null));
+        }),
+      );
+    };
+    renderPicker(latestBand,
+      latestBand.length ? '' : 'Loading band members…');
+    // Fresh picker source in case someone just signed up; a failure
+    // keeps whatever load() already fetched (creating alone and
+    // adding people later always works).
+    client.listBand().then((fresh) => {
+      if (!accountStillMine() || !Array.isArray(fresh)) return;
+      if (fresh.length) latestBand = fresh;
+      if (!createdSet) renderPicker(latestBand);
+    }).catch(() => {
+      if (!createdSet && !bandPickerCandidates(latestBand, myId).length) {
+        renderPicker([], 'Could not load band members — create the set and add people from inside it.');
+      }
+    });
+
+    const setControlsDisabled = (disabled) => {
+      nameInput.disabled = disabled || Boolean(createdSet);
+      for (const box of checkboxes.values()) box.disabled = disabled || Boolean(createdSet);
+    };
+
+    const body = h('div', { class: 'live-create-dialog' },
+      field('Live set name', nameInput),
+      pickerEl,
+      errorEl);
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        body.closest('.modal')?.querySelector('.btn-primary')?.click();
+      }
+    });
+
+    await openModal({
+      title: 'New live set',
+      body,
+      actions: [
+        {
+          label: 'Cancel', kind: 'ghost',
+          onClick: (close) => {
+            if (createdSet) {
+              statusEl.textContent =
+                `Created “${createdSet.name || 'live set'}” — add members from inside the set.`;
+              load({ quiet: true });
+            }
+            close(null);
+          },
+        },
+        {
+          label: 'Create', kind: 'primary',
+          onClick: async (close) => {
+            if (busy) return false;
+            const name = nameInput.value.trim();
+            if (!createdSet && !name) {
+              errorEl.textContent = 'Give the live set a name first.';
+              nameInput.focus();
+              return false;
+            }
+            busy = true;
+            setControlsDisabled(true);
+            errorEl.textContent = createdSet ? 'Adding members…' : 'Creating…';
+            try {
+              let failed;
+              if (!createdSet) {
+                const result = await createLiveSetWithMembers(
+                  client, name, checkedIds());
+                createdSet = result.set;
+                failed = result.failed;
+              } else {
+                failed = (await addLiveSetMembers(
+                  client, createdSet.id, pendingIds)).failed;
+              }
+              if (!accountStillMine()) {
+                close(null);
+                return false;
+              }
+              if (failed.length) {
+                pendingIds = failed.map((f) => f.user_id);
+                errorEl.textContent =
+                  `Set created, but ${failed.length} member${failed.length === 1 ? '' : 's'} ` +
+                  'could not be added. Tap Retry to try again, or Cancel and add them from inside the set.';
+                const primary = body.closest('.modal')?.querySelector('.btn-primary');
+                if (primary) primary.textContent = 'Retry adding';
+                return false;
+              }
+              close(null);
+              ctx.navigate(`#/live/${encodeURIComponent(createdSet.id)}`);
+              return false;
+            } catch (err) {
+              errorEl.textContent = errorText(err, 'Could not create live set');
+              return false;
+            } finally {
+              busy = false;
+              setControlsDisabled(false);
+            }
+          },
+        },
+      ],
+    });
+  }
+
   const createBtn = h('button', {
     type: 'button', class: 'btn btn-primary',
-    onclick: async () => {
-      const name = nameInput.value.trim();
-      if (!name) {
-        statusEl.textContent = 'Give the live set a name first.';
-        nameInput.focus();
-        return;
-      }
-      createBtn.disabled = true;
-      statusEl.textContent = 'Creating…';
-      try {
-        const set = await client.createSet(name);
-        if (!accountStillMine()) return;
-        if (set?.id) {
-          ctx.navigate(`#/live/${encodeURIComponent(set.id)}`);
-          return;
-        }
-        statusEl.textContent = 'Created — refresh to see it.';
-        load();
-      } catch (err) {
-        statusEl.textContent = errorText(err, 'Could not create live set');
-      } finally {
-        createBtn.disabled = false;
-      }
-    },
+    onclick: () => { openCreateDialog(); },
   }, '+ New live set');
-  nameInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      createBtn.click();
-    }
-  });
 
   wrap.append(
     h('h1', { class: 'view-title' }, 'Live Set'),
@@ -831,7 +1165,7 @@ export function liveSetsView(ctx) {
       'One set list for the whole band — every member can add songs, ' +
       'change keys and reorder, and everyone sees it update live. ' +
       'The owner manages who is in the set.'),
-    h('div', { class: 'live-create-row' }, nameInput, createBtn),
+    h('div', { class: 'live-create-row' }, createBtn),
     statusEl,
     listEl,
   );
@@ -859,7 +1193,7 @@ export function liveSetsView(ctx) {
     }));
     if (!sets.length) {
       listEl.append(h('p', { class: 'empty-note' },
-        'No live sets yet — create one above, then add the band.'));
+        'No live sets yet — tap + New live set to create one.'));
     }
   };
 
@@ -880,6 +1214,7 @@ export function liveSetsView(ctx) {
         client.listBand().catch(() => []),
       ]);
       if (!stillCurrent()) return;
+      if (Array.isArray(band) && band.length) latestBand = band;
       // Cache the sets under THIS account's key only; the band list
       // (names + emails) stays in memory and is never cached.
       cacheWrite(liveListCacheKey(myId), {
@@ -912,8 +1247,7 @@ export function liveSetsView(ctx) {
     }
   }
   load();
-  // Keep the list fresh (e.g. someone adds you to a set) without
-  // touching the create input above it.
+  // Keep the list fresh (e.g. someone adds you to a set).
   whileMounted(wrap, 5000, () => {
     if (document.visibilityState === 'visible' && navigator.onLine) load({ quiet: true });
   });
@@ -948,8 +1282,16 @@ export function liveSetDetailView(ctx, setId) {
   );
 
   let snapshot = null; // last applied server snapshot (version-guarded)
-  let presence = [];
-  let presenceUnavailable = false;
+  // Viewing presence: heartbeat rows are the source of truth;
+  // realtime entries only fill in people with no heartbeat row.
+  let heartbeatRows = [];
+  let realtimePresence = [];
+  let serverOffsetMs = 0; // server clock minus device clock
+  let heartbeatTimer = null;
+  let presencePollTimer = null;
+  let heartbeatInFlight = false;
+  let presencePollInFlight = false;
+  let presenceToken = 0;
   let readOnly = false; // offline snapshot on screen
   let gone = false; // set deleted / membership removed (server said so)
   let busy = false;
@@ -970,26 +1312,130 @@ export function liveSetDetailView(ctx, setId) {
     statusEl.textContent = text;
   }
 
+  function selfPerson() {
+    const me = (snapshot?.members || [])
+      .find((m) => String(m.user_id) === myId) || {};
+    const profile = ctx.account.state.profile || {};
+    return {
+      user_id: myId,
+      display_name: me.display_name || profile.display_name || '',
+      email: me.email || profile.email || '',
+      avatar_url: me.avatar_url || profile.avatar_url || '',
+    };
+  }
+
+  // "Live" for my own Viewing icon: set loaded, online, editable.
+  const viewingLive = () =>
+    Boolean(snapshot && !readOnly && !gone && navigator.onLine &&
+      accountStillMine());
+
   function renderPresence() {
-    if (!presence.length) {
-      presenceEl.replaceChildren(
-        presenceUnavailable
-          ? h('p', { class: 'hint live-presence-note' },
-              'Presence unavailable — changes still update automatically.')
-          : h('span', {}),
-      );
+    if (!snapshot || gone) {
+      presenceEl.replaceChildren();
       return;
     }
+    const entries = mergeViewing({
+      heartbeatRows: enrichPresenceRows(heartbeatRows, [
+        ...(snapshot.members || []),
+        ...(snapshot.band || []),
+      ]),
+      realtimeEntries: realtimePresence,
+      self: selfPerson(),
+      selfLive: viewingLive(),
+      now: Date.now() + serverOffsetMs,
+    });
     presenceEl.replaceChildren(
-      h('span', { class: 'live-presence-label' }, 'Here now'),
-      h('span', { class: 'live-presence-avatars' },
-        ...presence.map((person) => avatarEl({
-          display_name: person.name,
-          avatar_url: person.avatar_url,
-        }))),
-      h('span', { class: 'hint live-presence-names', dir: 'auto' },
-        presence.map((p) => p.name || 'Band member').join(', ')),
+      h('span', { class: 'live-presence-label' }, 'Viewing'),
+      entries.length
+        ? h('span', { class: 'live-presence-avatars' },
+            ...entries.map((person) => avatarEl(person,
+              `live-avatar live-viewing-avatar live-viewing-${person.state}`)))
+        : h('span', { class: 'hint live-presence-names' }, 'No one recently'),
+      entries.length
+        ? h('span', { class: 'hint live-presence-names', dir: 'auto' },
+            entries.map((person) =>
+              `${personLabel(person)}${person.is_self ? ' (you)' : ''}`)
+              .join(', '))
+        : null,
     );
+  }
+
+  async function sendHeartbeat() {
+    if (heartbeatInFlight || !viewingLive() || !wrap.isConnected ||
+        document.visibilityState !== 'visible') {
+      return;
+    }
+    heartbeatInFlight = true;
+    try {
+      const row = await client.heartbeatPresence(setId, myId);
+      if (!accountStillMine() || gone) return;
+      const serverSeen = Date.parse(String(row?.last_seen || ''));
+      if (Number.isFinite(serverSeen)) {
+        const offset = serverSeen - Date.now();
+        // Trust a sane offset (device clocks can be minutes out);
+        // ignore anything absurd rather than skewing everyone.
+        if (Math.abs(offset) < 12 * 60 * 60 * 1000) serverOffsetMs = offset;
+      }
+      // Reflect my own row immediately; the 5s poll confirms it.
+      const mine = {
+        set_id: setId,
+        user_id: myId,
+        last_seen: row?.last_seen ||
+          new Date(Date.now() + serverOffsetMs).toISOString(),
+      };
+      heartbeatRows = [
+        mine,
+        ...heartbeatRows.filter((r) => String(r.user_id) !== myId),
+      ];
+      renderPresence();
+    } catch {
+      // Heartbeat table not applied yet, or a transient failure:
+      // realtime presence + my own icon carry the row, and the
+      // next 10s tick retries. No "unavailable" message.
+    } finally {
+      heartbeatInFlight = false;
+    }
+  }
+
+  async function pollPresence() {
+    if (presencePollInFlight || !snapshot || gone || !wrap.isConnected ||
+        !accountStillMine() || document.visibilityState !== 'visible' ||
+        !navigator.onLine) {
+      return;
+    }
+    presencePollInFlight = true;
+    const token = ++presenceToken;
+    try {
+      const rows = await client.listPresence(setId);
+      if (token !== presenceToken || !accountStillMine() || gone) return;
+      heartbeatRows = rows;
+      renderPresence();
+    } catch {
+      // Keep the last rows: they age green -> grey -> gone on the
+      // re-render below instead of vanishing on one failed poll.
+      if (token === presenceToken) renderPresence();
+    } finally {
+      presencePollInFlight = false;
+    }
+  }
+
+  function startPresence() {
+    if (heartbeatTimer || presencePollTimer || gone) return;
+    sendHeartbeat();
+    pollPresence();
+    heartbeatTimer = setInterval(sendHeartbeat, 10000);
+    presencePollTimer = setInterval(() => {
+      renderPresence(); // age rings even between successful polls
+      pollPresence();
+    }, 5000);
+  }
+
+  function stopPresence() {
+    clearInterval(heartbeatTimer);
+    clearInterval(presencePollTimer);
+    heartbeatTimer = null;
+    presencePollTimer = null;
+    presenceToken += 1; // in-flight poll must not render after leave
   }
 
   function keyStepper(item, song) {
@@ -1168,84 +1614,91 @@ export function liveSetDetailView(ctx, setId) {
     );
   }
 
+  async function renameDialog() {
+    if (readOnly) { setStatus('Offline — read-only. Changes need a connection.'); return; }
+    if (gone || !isOwner()) return;
+    const name = await promptText({
+      title: 'Rename live set',
+      label: 'Live set name',
+      value: snapshot.set.name,
+    });
+    if (name && name.trim() && name.trim() !== snapshot.set.name) {
+      mutate(() => client.renameSet(setId, name.trim()));
+    }
+  }
+
+  async function deleteSetDialog() {
+    if (readOnly) { setStatus('Offline — read-only. Changes need a connection.'); return; }
+    if (gone || !isOwner()) return;
+    const ok = await confirmDialog({
+      title: 'Delete live set?',
+      message: `Delete “${snapshot.set.name}” for everyone? The songs stay in the library.`,
+      confirmLabel: 'Delete live set',
+      danger: true,
+    });
+    if (!ok || busy) return;
+    busy = true;
+    try {
+      await client.deleteSet(setId);
+      cacheClear(liveSnapshotCacheKey(myId, setId));
+      stopPresence();
+      if (closeRealtime) closeRealtime();
+      if (accountStillMine()) ctx.navigate('#/live');
+    } catch (err) {
+      setStatus(errorText(err, 'Could not delete live set'));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function leaveSetDialog() {
+    if (readOnly) { setStatus('Offline — read-only. Changes need a connection.'); return; }
+    if (gone || isOwner()) return;
+    const ok = await confirmDialog({
+      title: 'Leave live set?',
+      message: `Leave “${snapshot.set.name}”? The owner can add you back.`,
+      confirmLabel: 'Leave',
+      danger: true,
+    });
+    if (!ok || busy) return;
+    busy = true;
+    try {
+      await client.removeMember(setId, myId);
+      cacheClear(liveSnapshotCacheKey(myId, setId));
+      stopPresence();
+      if (closeRealtime) closeRealtime();
+      if (accountStillMine()) ctx.navigate('#/live');
+    } catch (err) {
+      setStatus(errorText(err, 'Could not leave live set'));
+    } finally {
+      busy = false;
+    }
+  }
+
+  // One visible action (+ Add song); everything else lives in the
+  // ⋮ overflow, same pattern as the song header. Owner: Add
+  // member / Rename / Delete set. Member: Leave set.
   function renderActions() {
     if (!snapshot || gone) {
       actionsEl.replaceChildren();
       return;
     }
-    const buttons = [
+    const menuItems = isOwner()
+      ? [
+          { label: 'Add member', onClick: addMemberDialog },
+          { label: 'Rename', onClick: renameDialog },
+          { label: 'Delete set', danger: true, onClick: deleteSetDialog },
+        ]
+      : [
+          { label: 'Leave set', danger: true, onClick: leaveSetDialog },
+        ];
+    actionsEl.replaceChildren(
       h('button', {
         type: 'button', class: 'btn btn-primary', disabled: readOnly,
         onclick: addSongDialog,
       }, '+ Add song'),
-    ];
-    if (isOwner()) {
-      buttons.push(
-        h('button', {
-          type: 'button', class: 'btn', disabled: readOnly,
-          onclick: addMemberDialog,
-        }, '+ Add member'),
-        h('button', {
-          type: 'button', class: 'btn', disabled: readOnly,
-          onclick: async () => {
-            const name = await promptText({
-              title: 'Rename live set',
-              label: 'Live set name',
-              value: snapshot.set.name,
-            });
-            if (name && name.trim() && name.trim() !== snapshot.set.name) {
-              mutate(() => client.renameSet(setId, name.trim()));
-            }
-          },
-        }, 'Rename'),
-        h('button', {
-          type: 'button', class: 'btn btn-danger-text', disabled: readOnly,
-          onclick: async () => {
-            const ok = await confirmDialog({
-              title: 'Delete live set?',
-              message: `Delete “${snapshot.set.name}” for everyone? The songs stay in the library.`,
-              confirmLabel: 'Delete live set',
-              danger: true,
-            });
-            if (!ok || busy) return;
-            busy = true;
-            try {
-              await client.deleteSet(setId);
-              cacheClear(liveSnapshotCacheKey(myId, setId));
-              if (accountStillMine()) ctx.navigate('#/live');
-            } catch (err) {
-              setStatus(errorText(err, 'Could not delete live set'));
-            } finally {
-              busy = false;
-            }
-          },
-        }, 'Delete set'),
-      );
-    } else {
-      buttons.push(h('button', {
-        type: 'button', class: 'btn', disabled: readOnly,
-        onclick: async () => {
-          const ok = await confirmDialog({
-            title: 'Leave live set?',
-            message: `Leave “${snapshot.set.name}”? The owner can add you back.`,
-            confirmLabel: 'Leave',
-            danger: true,
-          });
-          if (!ok || busy) return;
-          busy = true;
-          try {
-            await client.removeMember(setId, myId);
-            cacheClear(liveSnapshotCacheKey(myId, setId));
-            if (accountStillMine()) ctx.navigate('#/live');
-          } catch (err) {
-            setStatus(errorText(err, 'Could not leave live set'));
-          } finally {
-            busy = false;
-          }
-        },
-      }, 'Leave set'));
-    }
-    actionsEl.replaceChildren(...buttons);
+      overflowMenu(menuItems, { ariaLabel: 'Live set actions' }),
+    );
   }
 
   function renderSnapshot() {
@@ -1259,6 +1712,7 @@ export function liveSetDetailView(ctx, setId) {
 
   function showGone() {
     gone = true;
+    stopPresence();
     if (closeRealtime) closeRealtime();
     titleEl.textContent = 'Live Set';
     presenceEl.replaceChildren();
@@ -1334,6 +1788,7 @@ export function liveSetDetailView(ctx, setId) {
         });
       }
       ensureRealtime();
+      startPresence();
     } catch (err) {
       if (!stillCurrent() || err?.code === 'live_set_superseded') return;
       if (!snapshot) {
@@ -1461,7 +1916,8 @@ export function liveSetDetailView(ctx, setId) {
   }
 
   async function addMemberDialog() {
-    if (readOnly || gone || !isOwner()) return;
+    if (readOnly) { setStatus('Offline — read-only. Changes need a connection.'); return; }
+    if (gone || !isOwner()) return;
     const search = h('input', {
       class: 'field-input', type: 'search', dir: 'auto',
       placeholder: 'Search name or email…',
@@ -1536,33 +1992,43 @@ export function liveSetDetailView(ctx, setId) {
       onChange: () => { if (accountStillMine()) scheduleRefetch(); },
       onPresence: (entries) => {
         if (!accountStillMine()) return;
-        presence = entries;
+        realtimePresence = entries;
         renderPresence();
       },
-      onStatus: (status) => {
-        if (!accountStillMine()) return;
-        if (status === 'presence-unavailable') {
-          presenceUnavailable = true;
-          renderPresence();
-        }
-      },
+      // No status UI: heartbeat presence is the source of truth,
+      // so a denied/failed realtime presence channel shows no
+      // "unavailable" message — polling carries everything.
+      onStatus: () => {},
     });
   }
 
   refetch();
+
+  // Leaving the view: stop every timer, drop the visibility
+  // listener, and leave both realtime channels (phx_leave inside
+  // close()). My heartbeat row simply ages out for everyone else
+  // (green -> grey -> gone); there is no delete-own-row policy.
+  let wasConnected = false;
+  let cleanedUp = false;
+  function cleanupView() {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    clearInterval(pollTimer);
+    clearInterval(cleanupTimer);
+    clearTimeout(refetchTimer);
+    stopPresence();
+    document.removeEventListener('visibilitychange', onVisibility);
+    if (closeRealtime) closeRealtime();
+  }
+  const cleanupTimer = setInterval(() => {
+    if (wrap.isConnected) wasConnected = true;
+    else if (wasConnected) cleanupView();
+  }, 1000);
+
   // Poll fallback: every 5s while visible, check the version row and
   // refetch the whole set only when it moved (or we have nothing).
-  // Also the cleanup watchdog: leaving the view closes the socket.
-  let wasConnected = false;
   const pollTimer = setInterval(async () => {
-    if (!wrap.isConnected) {
-      if (wasConnected) {
-        clearInterval(pollTimer);
-        clearTimeout(refetchTimer);
-        if (closeRealtime) closeRealtime();
-      }
-      return;
-    }
+    if (!wrap.isConnected) return;
     wasConnected = true;
     if (gone || !accountStillMine() ||
         document.visibilityState !== 'visible' || !navigator.onLine) {
@@ -1592,20 +2058,22 @@ export function liveSetDetailView(ctx, setId) {
       /* transient — next poll retries; realtime may still deliver */
     }
   }, 5000);
+
   // Returning to the tab: catch up immediately (also refreshes
-  // member names/avatars, which do not bump the version).
-  const onVisible = () => {
+  // member names/avatars, which do not bump the version), and
+  // heartbeat + poll presence straight away so my ring is green
+  // again without waiting for the next 10s/5s tick. While hidden,
+  // heartbeats pause (gated on visibility) and my row ages to
+  // grey for everyone else, which is the truth.
+  const onVisibility = () => {
     if (document.visibilityState === 'visible' && wrap.isConnected && !gone) {
+      wasConnected = true;
       refetch({ quiet: true });
+      sendHeartbeat();
+      pollPresence();
     }
   };
-  document.addEventListener('visibilitychange', onVisible);
-  const visibilityCleanup = setInterval(() => {
-    if (wasConnected && !wrap.isConnected) {
-      document.removeEventListener('visibilitychange', onVisible);
-      clearInterval(visibilityCleanup);
-    }
-  }, 5000);
+  document.addEventListener('visibilitychange', onVisibility);
 
   return wrap;
 }

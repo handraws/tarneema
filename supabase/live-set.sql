@@ -22,11 +22,18 @@
 -- the fallback. There is deliberately NO realtime publication entry for
 -- live_set_items / live_set_members, and nothing here touches playlists.
 --
--- Presence: private channel topic 'live-set:<set-id>'. Authorization
--- policies on realtime.messages (bottom) restrict it to set members.
--- If those policies could not be created (older project without
--- realtime.messages), the client degrades to polling and simply shows
--- no presence — it never falls back to a public presence channel.
+-- Presence ("Viewing" row): heartbeat table live_set_presence is
+-- the source of truth — the detail view upserts its own row every
+-- 10s while visible and polls every 5s (green ring <25s, grey
+-- 25-60s, then the row drops off the row; rows themselves are
+-- kept, one per member per set). A private realtime presence
+-- channel 'live-set:<set-id>' is still attempted (authorization
+-- policies on realtime.messages at the bottom restrict it to set
+-- members) and can fill in someone with no heartbeat row yet, but
+-- it never overrides heartbeat freshness, and there is no public
+-- fallback and no "presence unavailable" state. Presence writes
+-- deliberately do NOT bump live_sets.version (no bump trigger on
+-- live_set_presence), so heartbeats never trigger set refetches.
 
 create extension if not exists pgcrypto;
 
@@ -112,6 +119,18 @@ begin
   end if;
 end $$;
 
+-- Heartbeat presence: one row per member per set, upserted by the
+-- detail view. last_seen is server-stamped by trigger below, so a
+-- skewed device clock cannot fake or stale anyone's freshness.
+create table if not exists public.live_set_presence (
+  set_id    uuid not null references public.live_sets (id) on delete cascade,
+  user_id   uuid not null references public.profiles (id) on delete cascade,
+  last_seen timestamptz not null default now(),
+  primary key (set_id, user_id)
+);
+
+create index if not exists live_set_presence_set_seen_idx
+  on public.live_set_presence (set_id, last_seen desc);
 create index if not exists live_sets_owner_idx
   on public.live_sets (owner_id);
 create index if not exists live_set_members_user_idx
@@ -251,6 +270,30 @@ drop trigger if exists live_sets_protect on public.live_sets;
 create trigger live_sets_protect
   before update on public.live_sets
   for each row execute function public.protect_live_set();
+
+-- Presence heartbeat: identity immutable on update, last_seen
+-- always server time (the client's value is ignored). No version
+-- bump: heartbeats must never look like set edits.
+create or replace function public.stamp_live_set_presence()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if tg_op = 'UPDATE' then
+    new.set_id = old.set_id;
+    new.user_id = old.user_id;
+  end if;
+  new.last_seen = now();
+  return new;
+end;
+$$;
+
+drop trigger if exists live_set_presence_stamp on public.live_set_presence;
+create trigger live_set_presence_stamp
+  before insert or update on public.live_set_presence
+  for each row execute function public.stamp_live_set_presence();
 
 -- ---------------------------------------------------------------------------
 -- RPCs
@@ -439,6 +482,7 @@ $$;
 alter table public.live_sets        enable row level security;
 alter table public.live_set_members enable row level security;
 alter table public.live_set_items   enable row level security;
+alter table public.live_set_presence enable row level security;
 
 -- live_sets
 drop policy if exists live_sets_select_member on public.live_sets;
@@ -513,6 +557,37 @@ create policy live_set_items_delete_member on public.live_set_items
   for delete to authenticated
   using (public.is_live_set_member(set_id) or public.is_live_set_owner(set_id));
 
+-- live_set_presence: members (or owner) read everyone's heartbeat;
+-- each person inserts/updates ONLY their own row, and only while a
+-- member. No DELETE policy: leaving just stops the heartbeat and
+-- the row ages out of the Viewing row (25s green, 60s gone). The
+-- upsert (insert ... on conflict do update) needs both the insert
+-- and update policies, which is exactly this pair.
+drop policy if exists live_set_presence_select_member on public.live_set_presence;
+create policy live_set_presence_select_member on public.live_set_presence
+  for select to authenticated
+  using (public.is_live_set_member(set_id) or public.is_live_set_owner(set_id));
+
+drop policy if exists live_set_presence_insert_own on public.live_set_presence;
+create policy live_set_presence_insert_own on public.live_set_presence
+  for insert to authenticated
+  with check (
+    user_id = auth.uid()
+    and (public.is_live_set_member(set_id) or public.is_live_set_owner(set_id))
+  );
+
+drop policy if exists live_set_presence_update_own on public.live_set_presence;
+create policy live_set_presence_update_own on public.live_set_presence
+  for update to authenticated
+  using (
+    user_id = auth.uid()
+    and (public.is_live_set_member(set_id) or public.is_live_set_owner(set_id))
+  )
+  with check (
+    user_id = auth.uid()
+    and (public.is_live_set_member(set_id) or public.is_live_set_owner(set_id))
+  );
+
 
 -- One copy of a song per set (Andrew, staging feedback). Dedupe any
 -- existing rows first (keep earliest position) so the index can build
@@ -568,6 +643,10 @@ grant select, insert, update, delete
   to authenticated;
 grant all on public.live_sets, public.live_set_members,
   public.live_set_items to service_role;
+-- Presence: no delete grant either (see policies above).
+revoke all on public.live_set_presence from public, anon;
+grant select, insert, update on public.live_set_presence to authenticated;
+grant all on public.live_set_presence to service_role;
 
 revoke all on function public.is_live_set_member(uuid) from public, anon;
 revoke all on function public.is_live_set_owner(uuid) from public, anon;
@@ -589,6 +668,7 @@ grant execute on function public.list_band_profiles()
 revoke all on function public.bump_live_set_version() from public, anon, authenticated;
 revoke all on function public.protect_live_set_item() from public, anon, authenticated;
 revoke all on function public.protect_live_set() from public, anon, authenticated;
+revoke all on function public.stamp_live_set_presence() from public, anon, authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Realtime: publish live_sets ONLY (version bump -> full refetch).
@@ -624,7 +704,7 @@ end $$;
 --
 -- Wrapped in a DO block: on a project without realtime.messages this
 -- raises a NOTICE instead of failing the whole file, and the client
--- degrades to polling with no presence row. Verify on staging that
+-- degrades to heartbeat presence + polling. Verify on staging that
 -- the two policies below exist (query at the bottom) before relying
 -- on presence in production.
 -- ---------------------------------------------------------------------------
@@ -632,7 +712,7 @@ end $$;
 do $$
 begin
   if to_regclass('realtime.messages') is null then
-    raise notice 'realtime.messages not found: presence authorization skipped (client will poll, no presence)';
+    raise notice 'realtime.messages not found: presence authorization skipped (heartbeat presence + polling carry on)';
     return;
   end if;
 
@@ -671,7 +751,7 @@ begin
   $policy$;
 exception
   when others then
-    raise notice 'presence authorization policies not created (%): client will poll, no presence', sqlerrm;
+    raise notice 'presence authorization policies not created (%): heartbeat presence + polling carry on', sqlerrm;
 end $$;
 
 -- ---------------------------------------------------------------------------
@@ -688,7 +768,16 @@ end $$;
 --      select policyname, cmd from pg_policies
 --      where schemaname = 'realtime' and tablename = 'messages'
 --        and policyname like 'live_set_presence%';
---   4. Two-account check in the app: owner creates a set, adds member;
+--   4. Heartbeat presence table + policies:
+--      select policyname, cmd from pg_policies
+--      where schemaname = 'public' and tablename = 'live_set_presence'
+--      order by policyname;
+--      -- expect select/insert/update only, no delete; then, with
+--      -- two members viewing one set, both rows appear and
+--      -- last_seen advances ~every 10s:
+--      select set_id, user_id, last_seen from public.live_set_presence
+--      order by last_seen desc;
+--   5. Two-account check in the app: owner creates a set, adds member;
 --      member adds/transposes/reorders a song and the owner's screen
 --      updates; a third signed-in non-member sees no set and cannot
 --      read its items by id; member cannot rename/delete the set or

@@ -1482,18 +1482,38 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 
 /* Live Set (band-shared set list) */
 .live-create-row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.8rem 0 0.4rem; }
-.live-create-input { flex: 1 1 14rem; min-height: 44px; }
 .live-create-row .btn { min-height: 44px; }
+.live-create-dialog { display: flex; flex-direction: column; gap: 0.7rem; }
+.live-create-error { min-height: 1.2em; }
+.live-member-picker { display: flex; flex-direction: column; gap: 0.4rem; }
+.live-picker-hint { margin: 0; }
+.live-member-pick {
+  display: flex; align-items: center; gap: 0.65rem; cursor: pointer;
+  min-height: 48px; padding: 0.45rem 0.6rem;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.live-member-pick:hover { border-color: var(--accent); }
+.live-member-pick:has(.live-member-checkbox:checked) { border-color: var(--accent); }
+.live-member-checkbox { width: 1.3rem; height: 1.3rem; flex: none; accent-color: var(--accent); }
+.live-member-pick-text { display: flex; flex-direction: column; min-width: 0; }
+.live-member-pick-email { overflow-wrap: anywhere; }
 .live-status { margin: 0.5rem 0; min-height: 1.2em; }
 .live-section-title { font-size: 1.05rem; margin: 1.4rem 0 0.6rem; }
 .live-title { margin-bottom: 0.4rem; overflow-wrap: anywhere; }
-.live-actions { display: flex; gap: 0.45rem; flex-wrap: wrap; margin: 0.6rem 0 0.9rem; }
+.live-actions { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; margin: 0.6rem 0 0.9rem; }
 .live-actions .btn { min-height: 44px; }
+.live-actions .overflow-menu-toggle { width: 44px; height: 44px; padding: 0; }
 .live-presence { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; min-height: 2.4rem; }
 .live-presence-label { font-weight: 650; color: var(--muted); font-size: 0.88rem; }
-.live-presence-avatars { display: inline-flex; }
+.live-presence-avatars { display: inline-flex; padding: 3px; }
 .live-presence-avatars .live-avatar { margin-inline-start: -0.45rem; border: 2px solid var(--bg); }
 .live-presence-avatars .live-avatar:first-child { margin-inline-start: 0; }
+/* Viewing rings: green = heartbeat <25s ago, grey = 25-60s. The
+   extra spread keeps the ring clear of the overlapping neighbour. */
+.live-viewing-live { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #22c55e; }
+.live-viewing-recent { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #9ca3af; opacity: 0.65; }
+.live-viewing-recent .live-avatar-img { filter: grayscale(70%); }
 .live-avatar {
   position: relative; flex: none; overflow: hidden;
   width: 2.25rem; height: 2.25rem; border-radius: 50%;

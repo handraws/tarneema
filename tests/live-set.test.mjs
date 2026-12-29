@@ -9,6 +9,12 @@ import {
   movedIds,
   presenceEntries,
   applyPresenceDiff,
+  presenceFreshness,
+  bandPickerCandidates,
+  enrichPresenceRows,
+  mergeViewing,
+  addLiveSetMembers,
+  createLiveSetWithMembers,
   createRequestSequencer,
   createLiveSetClient,
   liveListCacheKey,
@@ -24,6 +30,7 @@ const liveSet = read('../js/live-set.js');
 const app = read('../js/app.js');
 const account = read('../js/account.js');
 const sw = read('../sw.js');
+const css = read('../css/app.css');
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -278,7 +285,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v79', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v80', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -290,7 +297,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v79', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v79'/);
+  assert.match(sw, /CACHE_VERSION = 'v80'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -589,4 +596,258 @@ test('sql: one song per set + avatar bucket own-folder write', () => {
   assert.match(liveSet, /disabled: count > 0/);
   assert.match(liveSet, /Already in set/);
   assert.match(liveSet, /presence join denied/);
+});
+
+// ---------------------------------------------------------------------------
+// Create dialog: modal + member picker (no inline name input)
+// ---------------------------------------------------------------------------
+
+test('bandPickerCandidates excludes self/extra ids, dedupes, keeps order', () => {
+  const band = [
+    { id: 'me', display_name: 'Me' },
+    { id: 'u2', display_name: 'Sara' },
+    { id: 'u1', display_name: 'Andrew' },
+    { id: 'u2', display_name: 'Sara again' },
+    { id: '', display_name: 'Nobody' },
+    null,
+  ];
+  assert.deepEqual(
+    bandPickerCandidates(band, 'me').map((p) => p.id), ['u2', 'u1']);
+  assert.deepEqual(
+    bandPickerCandidates(band, 'me', ['u1']).map((p) => p.id), ['u2']);
+  assert.deepEqual(bandPickerCandidates(null, 'me'), []);
+  assert.deepEqual(bandPickerCandidates(band, null).map((p) => p.id),
+    ['me', 'u2', 'u1']);
+});
+
+test('createLiveSetWithMembers creates first, then adds; failures collected', async () => {
+  const calls = [];
+  const client = {
+    createSet: async (name) => { calls.push(`create:${name}`); return { id: 's1', name }; },
+    addMember: async (setId, userId) => {
+      calls.push(`add:${setId}:${userId}`);
+      if (userId === 'bad') throw new Error('nope');
+      return {};
+    },
+  };
+  const result = await createLiveSetWithMembers(
+    client, 'Sunday', ['u1', 'bad', 'u2', 'u1']);
+  assert.equal(result.set.id, 's1');
+  assert.deepEqual(result.added, ['u1', 'u2']); // deduped, order kept
+  assert.deepEqual(result.failed.map((f) => f.user_id), ['bad']);
+  assert.deepEqual(calls, [
+    'create:Sunday', 'add:s1:u1', 'add:s1:bad', 'add:s1:u2',
+  ]);
+  // Retry adds only the failed ids — never re-creates the set.
+  const retry = await addLiveSetMembers(
+    { addMember: async () => ({}) }, 's1', result.failed.map((f) => f.user_id));
+  assert.deepEqual(retry, { added: ['bad'], failed: [] });
+  await assert.rejects(
+    createLiveSetWithMembers({ createSet: async () => null }, 'X', []),
+    /not created/);
+});
+
+test('list view: New live set opens a modal picker, no inline input', () => {
+  assert.doesNotMatch(liveSet, /live-create-input/);
+  assert.doesNotMatch(css, /live-create-input/);
+  // The row holds only the button now.
+  assert.match(liveSet, /h\('div', \{ class: 'live-create-row' \}, createBtn\)/);
+  assert.match(liveSet, /onclick: \(\) => \{ openCreateDialog\(\); \}/);
+  // Existing openModal pattern, name field + checkbox picker from
+  // list_band_profiles (client.listBand), self excluded.
+  assert.match(liveSet, /await openModal\(\{\s+title: 'New live set'/);
+  assert.match(liveSet, /field\('Live set name', nameInput\)/);
+  assert.match(liveSet, /type: 'checkbox', class: 'live-member-checkbox'/);
+  assert.match(liveSet, /bandPickerCandidates\(band, myId\)/);
+  assert.match(liveSet, /client\.listBand\(\)\.then/);
+  assert.match(liveSet, /label: 'Cancel', kind: 'ghost'/);
+  assert.match(liveSet, /label: 'Create', kind: 'primary'/);
+  // Create then add selected; a retry never creates a second set.
+  assert.match(liveSet, /createLiveSetWithMembers\(\s+client, name, checkedIds\(\)\)/);
+  assert.match(liveSet, /addLiveSetMembers\(\s+client, createdSet\.id, pendingIds\)/);
+  assert.match(liveSet, /Retry adding/);
+  assert.match(css, /\.live-member-pick \{/);
+  assert.match(css, /\.live-member-checkbox \{[^}]*accent-color: var\(--accent\)/);
+});
+
+// ---------------------------------------------------------------------------
+// Heartbeat presence: freshness, merge, client, SQL, wiring
+// ---------------------------------------------------------------------------
+
+test('presenceFreshness: green <25s, grey 25-60s, then gone', () => {
+  const now = Date.parse('2026-12-30T00:00:00.000Z');
+  const at = (ageMs) => new Date(now - ageMs).toISOString();
+  assert.equal(presenceFreshness(at(0), now), 'live');
+  assert.equal(presenceFreshness(at(24999), now), 'live');
+  assert.equal(presenceFreshness(at(25000), now), 'recent');
+  assert.equal(presenceFreshness(at(60000), now), 'recent');
+  assert.equal(presenceFreshness(at(60001), now), null);
+  assert.equal(presenceFreshness(at(-5000), now), 'live'); // clock skew
+  assert.equal(presenceFreshness('junk', now), null);
+  assert.equal(presenceFreshness(null, now), null);
+});
+
+test('mergeViewing: heartbeat is truth, realtime fills gaps, self always live', () => {
+  const now = Date.parse('2026-12-30T00:00:00.000Z');
+  const at = (ageMs) => new Date(now - ageMs).toISOString();
+  const heartbeatRows = enrichPresenceRows([
+    { user_id: 'grey', last_seen: at(40000) },
+    { user_id: 'stale', last_seen: at(120000) },
+    { user_id: 'green', last_seen: at(5000) },
+  ], [
+    { user_id: 'grey', display_name: 'Grey', email: 'g@example.com', avatar_url: '' },
+    { id: 'green', display_name: 'Green', email: '', avatar_url: 'https://x/g.png' },
+  ]);
+  assert.equal(heartbeatRows[0].display_name, 'Grey');
+  assert.equal(heartbeatRows[2].avatar_url, 'https://x/g.png');
+
+  const entries = mergeViewing({
+    heartbeatRows,
+    realtimeEntries: [
+      // Must not upgrade the grey heartbeat or resurrect the stale one.
+      { user_id: 'grey', name: 'Grey', avatar_url: 'https://x/grey.png' },
+      { user_id: 'stale', name: 'Stale', avatar_url: '' },
+      // No heartbeat row at all: realtime-only shows live.
+      { user_id: 'rt', name: 'Realtime', avatar_url: '' },
+    ],
+    self: { user_id: 'me', display_name: 'Me', email: '', avatar_url: '' },
+    selfLive: true,
+    now,
+  });
+  assert.deepEqual(entries.map((e) => [e.user_id, e.state]), [
+    ['me', 'live'], // own icon first, always shown when live
+    ['green', 'live'],
+    ['rt', 'live'],
+    ['grey', 'recent'],
+  ]);
+  // Realtime filled the grey person's missing avatar, not freshness.
+  assert.equal(entries[3].avatar_url, 'https://x/grey.png');
+  assert.equal(entries[0].is_self, true);
+
+  // Not live (offline copy): no forced self entry.
+  const offline = mergeViewing({
+    heartbeatRows: [],
+    realtimeEntries: [],
+    self: { user_id: 'me', display_name: 'Me' },
+    selfLive: false,
+    now,
+  });
+  assert.deepEqual(offline, []);
+});
+
+test('client: heartbeat upsert + presence poll REST shapes', async () => {
+  const calls = [];
+  const client = createLiveSetClient({
+    account: {
+      rest: async (path, opts) => {
+        calls.push([path, opts]);
+        return [{ set_id: 's1', user_id: 'me', last_seen: '2026-12-30T00:00:00Z' }];
+      },
+    },
+  });
+  const row = await client.heartbeatPresence('s1', 'me');
+  assert.equal(row.user_id, 'me');
+  assert.equal(calls[0][0],
+    '/rest/v1/live_set_presence?on_conflict=set_id,user_id');
+  assert.equal(calls[0][1].method, 'POST');
+  assert.equal(calls[0][1].body.set_id, 's1');
+  assert.equal(calls[0][1].body.user_id, 'me');
+  assert.ok(calls[0][1].body.last_seen);
+  assert.match(calls[0][1].headers.Prefer,
+    /resolution=merge-duplicates,return=representation/);
+
+  const rows = await client.listPresence('s1');
+  assert.equal(rows.length, 1);
+  assert.match(calls[1][0],
+    /^\/rest\/v1\/live_set_presence\?set_id=eq\.s1&select=set_id,user_id,last_seen/);
+});
+
+test('sql: live_set_presence heartbeat table, member-only RLS, own-row write', () => {
+  assert.match(sql, /create table if not exists public\.live_set_presence/);
+  assert.match(sql, /last_seen timestamptz not null default now\(\)/);
+  // PK (set_id, user_id) on the presence table specifically.
+  const table = sql.slice(sql.indexOf('create table if not exists public.live_set_presence'),
+    sql.indexOf('create index if not exists live_set_presence_set_seen_idx'));
+  assert.match(table, /primary key \(set_id, user_id\)/);
+  assert.match(table, /references public\.live_sets \(id\) on delete cascade/);
+  assert.match(sql, /alter table public\.live_set_presence enable row level security/);
+  // Member-only select; insert/update own row only, while a member.
+  assert.match(sql, /policy live_set_presence_select_member on public\.live_set_presence\s+for select to authenticated\s+using \(public\.is_live_set_member\(set_id\) or public\.is_live_set_owner\(set_id\)\)/);
+  assert.match(sql, /policy live_set_presence_insert_own on public\.live_set_presence\s+for insert to authenticated\s+with check \(\s+user_id = auth\.uid\(\)/);
+  assert.match(sql, /policy live_set_presence_update_own on public\.live_set_presence\s+for update to authenticated\s+using \(\s+user_id = auth\.uid\(\)[\s\S]*?with check \(\s+user_id = auth\.uid\(\)/);
+  // No delete policy / grant: leaving ages the row out instead.
+  assert.doesNotMatch(sql, /policy live_set_presence_\w+ on public\.live_set_presence\s+for delete/);
+  assert.match(sql, /grant select, insert, update on public\.live_set_presence to authenticated/);
+  assert.match(sql, /revoke all on public\.live_set_presence from public, anon/);
+  // Server-stamped last_seen, immutable identity, NO version bump.
+  assert.match(sql, /function public\.stamp_live_set_presence\(\)/);
+  assert.match(sql, /new\.last_seen = now\(\);/);
+  assert.match(sql, /trigger live_set_presence_stamp\s+before insert or update on public\.live_set_presence/);
+  assert.doesNotMatch(sql, /on public\.live_set_presence\s+for each row execute function public\.bump_live_set_version/);
+  assert.match(sql, /revoke all on function public\.stamp_live_set_presence\(\) from public, anon, authenticated/);
+  // Idempotent re-apply: every presence policy drops first.
+  for (const policy of [
+    'live_set_presence_select_member',
+    'live_set_presence_insert_own',
+    'live_set_presence_update_own',
+  ]) {
+    assert.ok(sql.includes(`drop policy if exists ${policy} on public.live_set_presence`), policy);
+  }
+});
+
+test('detail: Viewing row, heartbeat 10s, poll 5s, visibility, cleanup', () => {
+  assert.match(liveSet, /h\('span', \{ class: 'live-presence-label' \}, 'Viewing'\)/);
+  assert.doesNotMatch(liveSet, /Here now/);
+  assert.doesNotMatch(liveSet, /Presence unavailable|presenceUnavailable/);
+  assert.match(liveSet, /live-viewing-\$\{person\.state\}/);
+  assert.match(css, /\.live-viewing-live \{[^}]*#22c55e/);
+  assert.match(css, /\.live-viewing-recent \{[^}]*#9ca3af/);
+  // Heartbeat every 10s while detail open; viewing poll every 5s.
+  assert.match(liveSet, /heartbeatTimer = setInterval\(sendHeartbeat, 10000\)/);
+  assert.match(liveSet, /presencePollTimer = setInterval\(/);
+  assert.match(liveSet, /pollPresence\(\);\s+\}, 5000\)/);
+  assert.match(liveSet, /client\.heartbeatPresence\(setId, myId\)/);
+  assert.match(liveSet, /client\.listPresence\(setId\)/);
+  // Visibility return heartbeats + polls immediately; hidden pauses.
+  assert.match(liveSet, /addEventListener\('visibilitychange', onVisibility\)/);
+  const onVisibility = liveSet.slice(liveSet.indexOf('const onVisibility'));
+  assert.match(onVisibility, /sendHeartbeat\(\);/);
+  assert.match(onVisibility, /pollPresence\(\);/);
+  // Cleanup on leave: intervals, listener, realtime phx_leave.
+  assert.match(liveSet, /function stopPresence\(\) \{[\s\S]*?clearInterval\(heartbeatTimer\);[\s\S]*?clearInterval\(presencePollTimer\);/);
+  assert.match(liveSet, /function cleanupView\(\) \{[\s\S]*?stopPresence\(\);[\s\S]*?removeEventListener\('visibilitychange', onVisibility\);[\s\S]*?closeRealtime\(\)/);
+  assert.match(liveSet, /send\(presenceTopic, 'phx_leave'/);
+  // Realtime presence attempt kept (private channel), heartbeat wins.
+  assert.match(liveSet, /realtimePresence = entries;/);
+  assert.match(liveSet, /private: true/);
+});
+
+// ---------------------------------------------------------------------------
+// Detail actions: only + Add song visible, rest in the ⋮ menu
+// ---------------------------------------------------------------------------
+
+test('detail actions: + Add song + overflow menu only', () => {
+  const start = liveSet.indexOf('function renderActions()');
+  const actions = liveSet.slice(start, liveSet.indexOf('function renderSnapshot()'));
+  assert.match(actions, /'\+ Add song'/);
+  assert.match(actions, /overflowMenu\(menuItems, \{ ariaLabel: 'Live set actions' \}\)/);
+  // Exactly one visible button is built here (the menu toggle is
+  // overflowMenu's own ⋮ button from ui.js).
+  assert.equal([...actions.matchAll(/h\('button'/g)].length, 1);
+  // Owner menu vs member menu.
+  assert.match(actions, /label: 'Add member', onClick: addMemberDialog/);
+  assert.match(actions, /label: 'Rename', onClick: renameDialog/);
+  assert.match(actions, /label: 'Delete set', danger: true, onClick: deleteSetDialog/);
+  assert.match(actions, /label: 'Leave set', danger: true, onClick: leaveSetDialog/);
+  assert.match(actions, /isOwner\(\)\s+\? \[/);
+  // No old visible secondary buttons anywhere in the detail view.
+  assert.doesNotMatch(liveSet, /\}, '\+ Add member'\)/);
+  assert.doesNotMatch(liveSet, /\}, 'Rename'\)/);
+  assert.doesNotMatch(liveSet, /\}, 'Delete set'\)/);
+  assert.doesNotMatch(liveSet, /\}, 'Leave set'\)/);
+  // Menu handlers keep their guards (owner/member, read-only).
+  assert.match(liveSet, /async function renameDialog\(\) \{[\s\S]*?if \(gone \|\| !isOwner\(\)\) return;/);
+  assert.match(liveSet, /async function deleteSetDialog\(\) \{[\s\S]*?if \(gone \|\| !isOwner\(\)\) return;/);
+  assert.match(liveSet, /async function leaveSetDialog\(\) \{[\s\S]*?if \(gone \|\| isOwner\(\)\) return;/);
+  assert.match(css, /\.live-actions \.overflow-menu-toggle \{ width: 44px; height: 44px;/);
 });
