@@ -78,7 +78,7 @@ button { font: inherit; color: inherit; }
   color: var(--muted);
   font-weight: 600;
 }
-.nav-link.active { background: var(--surface-2); color: var(--text); }
+.nav-link.active { background: #232838; color: #fff; }
 .header-spacer { flex: 1; }
 /* Staging-only marker (*.pages.dev): never rendered in production. */
 .staging-badge {
@@ -686,7 +686,7 @@ a.song-card:hover { border-color: var(--accent); }
 .key-filter-chip {
   min-width: 3em; min-height: 38px; padding: 0.3rem 0.7rem;
   border-radius: 999px; border: 1px solid var(--border);
-  background: var(--surface-2); color: var(--text);
+  background: #232838; color: #fff;
   font-weight: 650; cursor: pointer; direction: ltr;
 }
 .key-filter-chip.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
@@ -1298,7 +1298,7 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 }
 .dup-group-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; }
 .badge-confidence-high { background: var(--warn-bg); color: var(--warn-text); }
-.badge-confidence-medium { background: var(--surface-2); color: var(--text); }
+.badge-confidence-medium { background: #232838; color: #fff; }
 .badge-confidence-low { background: var(--surface-2); color: var(--muted); }
 .badge-confidence-decided, .badge-decided { background: var(--surface-2); color: var(--muted); }
 .badge-recommended { background: var(--accent); color: var(--accent-text); align-self: flex-start; }
@@ -1509,7 +1509,11 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .live-presence-avatars { display: inline-flex; padding: 3px; }
 .live-viewing-btn {
   position: relative; flex: none; padding: 0; margin-inline-start: -0.45rem;
-  background: none; border: 0; border-radius: 50%; cursor: pointer;
+  width: 2.25rem; height: 2.25rem; display: inline-flex;
+  align-items: center; justify-content: center; overflow: visible;
+  appearance: none; -webkit-appearance: none;
+  background: transparent; background-color: transparent;
+  border: 0; border-radius: 50%; box-shadow: none; cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
 .live-viewing-btn:first-child { margin-inline-start: 0; }
@@ -1517,9 +1521,9 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 /* Name tooltip above the tapped Viewing icon. */
 .live-viewing-tip {
   position: absolute; bottom: calc(100% + 8px); left: 50%;
-  transform: translateX(-50%); z-index: 5;
+  transform: translateX(-50%); z-index: 20;
   padding: 0.25rem 0.6rem; border-radius: 999px; white-space: nowrap;
-  background: var(--surface-2); color: var(--text);
+  background: #232838; color: #fff;
   border: 1px solid var(--border); font-size: 0.82rem; font-weight: 600;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); pointer-events: none;
 }

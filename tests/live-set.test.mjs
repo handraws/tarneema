@@ -294,7 +294,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v85', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v86', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -306,7 +306,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v85', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v85'/);
+  assert.match(sw, /CACHE_VERSION = 'v86'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -1308,6 +1308,9 @@ test('Viewing row is icons only; tap shows name tooltip above icon', () => {
   assert.match(css, /\.live-viewing-live \{[^}]*#22c55e/);
   // Tooltip sits above the icon; tap elsewhere dismisses.
   assert.match(css, /\.live-viewing-tip \{[^}]*bottom: calc\(100% \+ 8px\)/);
+  // Native button chrome must not show as white boxes (Android).
+  assert.match(css, /\.live-viewing-btn \{[^}]*appearance: none/);
+  assert.match(css, /\.live-viewing-btn \{[^}]*background: transparent/);
   assert.match(liveSet, /document\.addEventListener\('click', onDocumentClick\)/);
   assert.match(liveSet, /viewingTipId = null;\n      renderPresence\(\);/);
 });
