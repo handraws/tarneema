@@ -56,9 +56,18 @@ export function isStagingHostname(hostname) {
  * load. Any other hostname returns the config object itself,
  * unchanged — production behaviour is identical to before.
  */
+const PRODUCTION_HOSTNAMES = new Set(['handraws.github.io', 'localhost', '127.0.0.1']);
+
 export function resolveConfig(config, hostname) {
-  if (!isStagingHostname(hostname)) return config;
-  return { ...(config || {}), ...STAGING_SUPABASE, environment: 'staging' };
+  if (isStagingHostname(hostname)) {
+    return { ...(config || {}), ...STAGING_SUPABASE, environment: 'staging' };
+  }
+  const host = typeof hostname === 'string' ? hostname.toLowerCase().replace(/\.$/, '') : '';
+  if (PRODUCTION_HOSTNAMES.has(host)) return config;
+  // Fail closed (ChatGPT/Gemini review): an unrecognised host — e.g. a
+  // future custom staging domain — must never silently use production
+  // Supabase. Accounts disabled; library/playlists work locally.
+  return { ...(config || {}), supabaseUrl: '', supabaseAnonKey: '', environment: 'unknown' };
 }
 
 /** Accounts are on only when both public config values are present. */

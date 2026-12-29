@@ -52,13 +52,21 @@ test('isStagingHostname: only *.pages.dev matches', () => {
   }
 });
 
-test('resolveConfig: production and other hostnames return config untouched', () => {
-  for (const host of ['handraws.github.io', 'localhost', 'tarneema.app', '']) {
-    // Same object reference: literally no change on the prod path.
+test('resolveConfig: production hostnames return config untouched', () => {
+  for (const host of ['handraws.github.io', 'localhost', '127.0.0.1']) {
     assert.equal(resolveConfig(prodConfig, host), prodConfig, host);
   }
   assert.equal(resolveConfig(null, 'handraws.github.io'), null);
   assert.equal(prodConfig.environment, undefined);
+});
+
+test('resolveConfig: unknown hostnames fail closed, never production', () => {
+  for (const host of ['tarneema.app', '', 'staging.example.com', null]) {
+    const resolved = resolveConfig(prodConfig, host);
+    assert.equal(resolved.supabaseUrl, '', String(host));
+    assert.equal(resolved.supabaseAnonKey, '', String(host));
+    assert.equal(accountsEnabled(resolved), false, String(host));
+  }
 });
 
 test('resolveConfig: staging hostname swaps Supabase, keeps the rest', () => {
