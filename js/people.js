@@ -2,13 +2,20 @@
 // Data is read directly from PostgREST (profiles / audit_log) under
 // RLS — admin reads all profiles + audit, editors read own audit —
 // so these screens work in staging where no library-ops Edge
-// Function is deployed. Role changes go through the set_role RPC
-// (security definer, admin-checked; supabase/people.sql) with a
-// direct profiles PATCH fallback (RLS + protect trigger enforce
-// admin-only). Revert still uses library-ops (production).
+// Function is deployed. Role + display-name changes go through the
+// set_role / set_display_name RPCs (security definer, admin-checked;
+// supabase/people.sql) with a direct profiles PATCH fallback (RLS +
+// protect trigger enforce admin-only). Delete-user and change-email
+// need the Auth Admin API, so they go through library-ops
+// (admin-only ops); where that function is not deployed (staging)
+// they fail with a clear message and nothing is changed locally.
+// Admin accounts are protected: an admin cannot be deleted, have
+// their email/access changed, or be renamed by someone else; your
+// own row only allows a name change here (access/email via profile
+// / Supabase dashboard). Revert still uses library-ops.
 // No toasts — inline status lines only.
 
-import { h, confirmDialog } from './ui.js';
+import { h, confirmDialog, openModal, field, overflowMenu } from './ui.js';
 import { roleLabel } from './account.js';
 
 
@@ -70,6 +77,95 @@ export async function setPersonRole(account, userId, role) {
   }
 }
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Validate + normalise an email for change-email. */
+export function validatePersonEmail(raw) {
+  const email = String(raw || '').trim().toLowerCase();
+  if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
+    return { ok: false, message: 'Enter a valid email address.' };
+  }
+  return { ok: true, email };
+}
+
+/**
+ * Which ⋮ actions are allowed for a row. Admin rows are protected
+ * (no delete / email / access change; another admin cannot be
+ * renamed); your own row allows a name change only.
+ */
+export function personMenuState(person, currentUserId) {
+  const isSelf = String(person?.id) === String(currentUserId);
+  const isAdmin = person?.role === 'admin';
+  return {
+    isSelf,
+    isAdmin,
+    canChangeAccess: !isSelf && !isAdmin,
+    canChangeName: isSelf || !isAdmin,
+    canChangeEmail: !isSelf && !isAdmin,
+    canDelete: !isSelf && !isAdmin,
+  };
+}
+
+export async function setPersonName(account, userId, rawName) {
+  const name = String(rawName || '').trim();
+  if (!name) throw new Error('Enter a name.');
+  if (name.length > 100) throw new Error('That name is too long (100 characters max).');
+  try {
+    await account.rest('/rest/v1/rpc/set_display_name', {
+      method: 'POST', body: { target_id: userId, new_name: name },
+    });
+  } catch (err) {
+    // RPC not applied yet: direct PATCH, still guarded by profiles
+    // RLS (admin all) + protect trigger (other admins locked).
+    if (err.status !== 404 && err.code !== 'PGRST202') throw err;
+    await account.rest(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
+      method: 'PATCH', body: { display_name: name },
+      headers: { Prefer: 'return=minimal' },
+    });
+  }
+  return name;
+}
+
+/** Delete + email go through library-ops (Auth Admin API, admin-only). */
+export async function deletePerson(callOp, userId) {
+  if (typeof callOp !== 'function') {
+    const err = new Error('library-ops is not available here.');
+    err.code = 'unknown-op';
+    throw err;
+  }
+  return callOp('delete-user', { userId });
+}
+
+export async function changePersonEmail(callOp, userId, rawEmail) {
+  const checked = validatePersonEmail(rawEmail);
+  if (!checked.ok) throw new Error(checked.message);
+  if (typeof callOp !== 'function') {
+    const err = new Error('library-ops is not available here.');
+    err.code = 'unknown-op';
+    throw err;
+  }
+  return callOp('change-email', { userId, email: checked.email });
+}
+
+/**
+ * Friendly failure for a People action. An old/missing library-ops
+ * function (staging, or not redeployed yet) must read as "not
+ * available", never as a fake success.
+ */
+export function peopleOpError(err, action) {
+  if (err?.code === 'unknown-op' || err?.status === 404 || err?.status === 0 ||
+      err instanceof TypeError) {
+    return `Could not ${action}: the updated library-ops function is not ` +
+      'deployed on this project yet (staging has no function). Nothing was changed.';
+  }
+  return `Could not ${action}: ${err?.message || 'something went wrong.'}`;
+}
+
+const REVERTIBLE_ACTIONS = new Set([
+  'add-song', 'edit-song', 'delete-song', 'review-tick', 'mark-ready',
+  'duplicates-resolve', 'import-songs', 'restore-library', 'set-role',
+]);
+
 export async function loadActivity(account) {
   const [entries, profiles] = await Promise.all([
     account.rest('/rest/v1/audit_log?select=id,actor_id,role_at_time,action,song_id,song_title,before,created_at&order=created_at.desc&limit=100'),
@@ -84,7 +180,7 @@ export async function loadActivity(account) {
     action: row.action,
     songTitle: row.song_title,
     createdAt: row.created_at,
-    revertible: !!row.before,
+    revertible: !!row.before && REVERTIBLE_ACTIONS.has(row.action),
   }));
 }
 
@@ -109,9 +205,11 @@ function fmtDateTime(value) {
 }
 
 /**
- * People screen. ctx: { account, rerender(), currentUserId }
- * Lists accounts with role pickers (viewer/contributor/editor); the
- * admin row is locked. Search filters by name/email.
+ * People screen. ctx: { account, callOp(op, payload), currentUserId }
+ * Lists accounts with role pickers + a ⋮ menu per person (change
+ * access level / name / email, delete user). Admin rows are
+ * protected and your own row is name-only (personMenuState).
+ * Search filters by name/email.
  */
 export function peopleView(ctx) {
   const wrap = h('div', { class: 'view people-view' });
@@ -126,13 +224,203 @@ export function peopleView(ctx) {
     h('p', { class: 'hint' },
       'Viewers can view songs. Contributors can add new songs. ' +
       'Editors can add and edit songs and work the review queue. ' +
-      'Only you (Admin) can delete songs or change roles.'),
+      'Only you (Admin) can delete songs or change roles. ' +
+      'Tap ⋮ on a person to change their name or email, or delete them.'),
     h('div', { class: 'library-controls' }, h('div', { class: 'search-wrap' }, searchInput)),
     statusEl,
     listEl,
   );
 
   let people = [];
+  let busy = false;
+  const label = (person) => person.displayName || person.email || '(no name)';
+
+  async function applyRole(person, nextRole) {
+    statusEl.textContent = 'Saving role…';
+    await setPersonRole(ctx.account, person.id, nextRole);
+    person.role = nextRole;
+    statusEl.textContent = `${label(person)} is now ${roleLabel(nextRole)}.`;
+    renderList();
+  }
+
+  async function changeAccess(person) {
+    const select = h('select', {
+      class: 'field-input', 'aria-label': `Access level for ${label(person)}`,
+    });
+    for (const role of ASSIGNABLE_ROLES) {
+      const option = h('option', { value: role }, roleLabel(role));
+      if (person.role === role) option.selected = true;
+      select.append(option);
+    }
+    const errorEl = h('p', { class: 'hint people-dialog-error', 'aria-live': 'polite' });
+    await openModal({
+      title: 'Change access level',
+      body: h('div', { class: 'people-dialog' },
+        h('p', { class: 'modal-message' },
+          `${label(person)} is currently ${roleLabel(person.role)}. ` +
+          'A new level takes effect on their next save.'),
+        field('Access level', select),
+        errorEl),
+      actions: [
+        { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+        {
+          label: 'Save access level', kind: 'primary',
+          onClick: async (close) => {
+            if (select.value === person.role) { close(null); return; }
+            try {
+              await applyRole(person, select.value);
+              close(true);
+            } catch (err) {
+              errorEl.textContent = peopleOpError(err, 'change access level');
+              return false;
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  async function changeName(person) {
+    const input = h('input', {
+      class: 'field-input', type: 'text', dir: 'auto', maxlength: 100,
+      value: person.displayName || '', 'aria-label': `Name for ${label(person)}`,
+    });
+    const errorEl = h('p', { class: 'hint people-dialog-error', 'aria-live': 'polite' });
+    await openModal({
+      title: 'Change name',
+      body: h('div', { class: 'people-dialog' },
+        h('p', { class: 'modal-message' },
+          'This is the name the band sees for this person.'),
+        field('Name', input),
+        errorEl),
+      actions: [
+        { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+        {
+          label: 'Save name', kind: 'primary',
+          onClick: async (close) => {
+            const name = input.value.trim();
+            if (!name) { errorEl.textContent = 'Enter a name.'; return false; }
+            if (name === (person.displayName || '')) { close(null); return; }
+            try {
+              statusEl.textContent = 'Saving name…';
+              person.displayName = await setPersonName(ctx.account, person.id, name);
+              statusEl.textContent = `Name changed to ${person.displayName}.`;
+              renderList();
+              close(true);
+            } catch (err) {
+              errorEl.textContent = peopleOpError(err, 'change name');
+              return false;
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  async function changeEmail(person) {
+    const input = h('input', {
+      class: 'field-input', type: 'email', dir: 'ltr', autocomplete: 'off',
+      value: person.email || '', 'aria-label': `New email for ${label(person)}`,
+    });
+    const errorEl = h('p', { class: 'hint people-dialog-error', 'aria-live': 'polite' });
+    await openModal({
+      title: 'Change email',
+      body: h('div', { class: 'people-dialog' },
+        h('p', { class: 'modal-message' },
+          `${label(person)} will sign in with the new email from now on — ` +
+          'sign-in codes go to the new address and the old email stops working. ' +
+          'Their playlists and access level stay the same.'),
+        field('New email', input),
+        errorEl),
+      actions: [
+        { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+        {
+          label: 'Change email', kind: 'primary',
+          onClick: async (close) => {
+            const checked = validatePersonEmail(input.value);
+            if (!checked.ok) { errorEl.textContent = checked.message; return false; }
+            if (checked.email === String(person.email || '').toLowerCase()) {
+              errorEl.textContent = 'That is already their email.';
+              return false;
+            }
+            const ok = await confirmDialog({
+              title: 'Change email?',
+              message:
+                `Change ${label(person)} from ${person.email} to ${checked.email}? ` +
+                'They will need the new email to sign in.',
+              confirmLabel: 'Yes, change email',
+              cancelLabel: 'Cancel',
+            });
+            if (!ok) return false;
+            try {
+              statusEl.textContent = 'Changing email…';
+              await changePersonEmail(ctx.callOp, person.id, checked.email);
+              person.email = checked.email;
+              statusEl.textContent =
+                `${label(person)} will now sign in as ${checked.email}.`;
+              renderList();
+              close(true);
+            } catch (err) {
+              statusEl.textContent = peopleOpError(err, 'change email');
+              errorEl.textContent = statusEl.textContent;
+              return false;
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  async function deleteUser(person) {
+    const input = h('input', {
+      class: 'field-input', type: 'text', dir: 'ltr', autocomplete: 'off',
+      placeholder: 'DELETE', 'aria-label': 'Type DELETE to confirm',
+    });
+    const errorEl = h('p', { class: 'hint people-dialog-error', 'aria-live': 'polite' });
+    await openModal({
+      title: 'Delete user?',
+      body: h('div', { class: 'people-dialog' },
+        h('p', { class: 'modal-message' },
+          `Permanently delete ${label(person)} (${person.email || 'no email'})? ` +
+          'Their account, playlists, favourites, live-set memberships and ' +
+          'any live sets they own are removed. Songs they added or edited ' +
+          'stay in the library. This cannot be undone.'),
+        field('Type DELETE to confirm', input),
+        errorEl),
+      actions: [
+        { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+        {
+          label: 'Delete user', kind: 'danger',
+          onClick: async (close) => {
+            if (input.value.trim() !== 'DELETE') {
+              errorEl.textContent = 'Type DELETE to confirm, or Cancel.';
+              return false;
+            }
+            try {
+              statusEl.textContent = 'Deleting user…';
+              await deletePerson(ctx.callOp, person.id);
+              people = people.filter((row) => String(row.id) !== String(person.id));
+              statusEl.textContent = `${label(person)} deleted. ` +
+                `${people.length} account${people.length === 1 ? '' : 's'} left.`;
+              renderList();
+              close(true);
+            } catch (err) {
+              statusEl.textContent = peopleOpError(err, 'delete user');
+              errorEl.textContent = statusEl.textContent;
+              return false;
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  const guarded = (fn) => async (person) => {
+    if (busy) return;
+    busy = true;
+    try { await fn(person); } finally { busy = false; }
+  };
+
   const renderList = () => {
     const query = searchInput.value.trim().toLowerCase();
     const shown = people.filter((person) =>
@@ -140,11 +428,11 @@ export function peopleView(ctx) {
       String(person.displayName || '').toLowerCase().includes(query) ||
       String(person.email || '').toLowerCase().includes(query));
     listEl.replaceChildren(...shown.map((person) => {
-      const isSelf = String(person.id) === String(ctx.currentUserId);
+      const menu = personMenuState(person, ctx.currentUserId);
       const locked = person.role === 'admin';
       const select = h('select', {
         class: 'filter-select people-role-select',
-        'aria-label': `Role for ${person.displayName || person.email}`,
+        'aria-label': `Role for ${label(person)}`,
         disabled: locked,
       });
       if (locked) {
@@ -162,7 +450,7 @@ export function peopleView(ctx) {
         const ok = await confirmDialog({
           title: 'Change role?',
           message:
-            `Make ${person.displayName || person.email} a ${roleLabel(nextRole)}? ` +
+            `Make ${label(person)} a ${roleLabel(nextRole)}? ` +
             'It takes effect on their next save.',
           confirmLabel: `Make ${roleLabel(nextRole)}`,
           cancelLabel: 'Cancel',
@@ -171,31 +459,61 @@ export function peopleView(ctx) {
           select.value = previousRole;
           return;
         }
-        statusEl.textContent = 'Saving role…';
         try {
-          await setPersonRole(ctx.account, person.id, nextRole);
-          person.role = nextRole;
-          statusEl.textContent =
-            `${person.displayName || person.email} is now ${roleLabel(nextRole)}.`;
+          await applyRole(person, nextRole);
         } catch (err) {
           select.value = previousRole;
-          statusEl.textContent = `Could not change role: ${err.message}`;
+          statusEl.textContent = peopleOpError(err, 'change role');
         }
       });
+      const protectedReason = menu.isSelf
+        ? 'You cannot do this to your own account here'
+        : 'Admin accounts are protected';
+      const actions = overflowMenu([
+        {
+          label: 'Change access level',
+          ariaLabel: `Change access level for ${label(person)}`,
+          disabled: !menu.canChangeAccess,
+          title: menu.canChangeAccess ? '' : protectedReason,
+          onClick: () => guarded(changeAccess)(person),
+        },
+        {
+          label: 'Change name',
+          ariaLabel: `Change name for ${label(person)}`,
+          disabled: !menu.canChangeName,
+          title: menu.canChangeName ? '' : protectedReason,
+          onClick: () => guarded(changeName)(person),
+        },
+        {
+          label: 'Change email',
+          ariaLabel: `Change email for ${label(person)}`,
+          disabled: !menu.canChangeEmail,
+          title: menu.canChangeEmail ? '' : protectedReason,
+          onClick: () => guarded(changeEmail)(person),
+        },
+        {
+          label: 'Delete user',
+          ariaLabel: `Delete ${label(person)}`,
+          danger: true,
+          disabled: !menu.canDelete,
+          title: menu.canDelete ? '' : protectedReason,
+          onClick: () => guarded(deleteUser)(person),
+        },
+      ], { ariaLabel: `Options for ${label(person)}` });
       return h('div', { class: 'song-card people-card' },
         h('span', { class: 'song-card-main' },
-          h('span', { class: 'song-card-title', dir: 'auto' },
-            person.displayName || person.email || '(no name)'),
+          h('span', { class: 'song-card-title', dir: 'auto' }, label(person)),
           h('span', { class: 'song-card-sub' },
             [
               person.displayName && person.email ? person.email : null,
-              isSelf ? 'you' : null,
+              menu.isSelf ? 'you' : null,
               `joined ${fmtDate(person.joinedAt)}`,
               `last active ${fmtDate(person.lastActiveAt)}`,
               `${person.songsAdded || 0} added · ${person.songsEdited || 0} edited`,
             ].filter(Boolean).join(' · '))),
         h('span', { class: 'badge badge-role' }, roleLabel(person.role)),
         select,
+        actions,
       );
     }));
     if (!shown.length) {
@@ -229,6 +547,9 @@ const ACTION_LABELS = {
   'import-songs': 'imported',
   'restore-library': 'restored',
   'set-role': 'changed role for',
+  'set-name': 'changed name for',
+  'change-email': 'changed email for',
+  'delete-user': 'deleted user',
   'audit-revert': 'reverted a change to',
   'live-set-create': 'created live set',
   'live-set-add': 'added to live set',

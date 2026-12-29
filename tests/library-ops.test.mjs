@@ -229,3 +229,41 @@ test('app: save failure bar with reason, Retry and Discard', () => {
   assert.match(app, /saveError = opErrorMessage\(err\); setSaveStatus\(saveError\)/);
   assert.match(read('css/app.css'), /\.save-bar \{/);
 });
+
+test('people admin ops: admin-only, never queued offline', () => {
+  assert.equal(OP_MIN_ROLE['delete-user'], 'admin');
+  assert.equal(OP_MIN_ROLE['change-email'], 'admin');
+  assert.equal(canPerformOp('editor', 'delete-user'), false);
+  assert.equal(canPerformOp('editor', 'change-email'), false);
+  assert.equal(canPerformOp('admin', 'delete-user'), true);
+  const queue = normalizeOpsQueue([
+    makeOp('delete-user', { userId: '2' }),
+    makeOp('change-email', { userId: '2', email: 'a@b.co' }),
+    makeOp('add-song', { song: { title: 'x' } }),
+  ]);
+  assert.deepEqual(queue.map((e) => e.op), ['add-song']);
+});
+
+test('Edge Function: delete-user/change-email guards + audit', () => {
+  const fn = read('supabase/functions/library-ops/index.ts');
+  assert.match(fn, /"delete-user": "admin"/);
+  assert.match(fn, /"change-email": "admin"/);
+  assert.match(fn, /op === "change-email"[\s\S]*?changeEmail\(caller, payload\)/);
+  assert.match(fn, /op === "delete-user"[\s\S]*?deleteUser\(caller, payload\)/);
+  // Self + admin protection and UUID validation server-side.
+  assert.match(fn, /self-protected/);
+  assert.match(fn, /admin-protected/);
+  assert.match(fn, /UUID_RE\.test\(userId\)/);
+  // Auth Admin API with service headers; email confirmed, mirrored,
+  // rolled back on mirror failure; duplicate email is a 409.
+  assert.match(fn, /auth\/v1\/admin\//);
+  assert.match(fn, /email_confirm: true/);
+  assert.match(fn, /email-mirror/);
+  assert.match(fn, /email-exists/);
+  assert.match(fn, /method: "DELETE"/);
+  assert.match(fn, /action: "change-email"/);
+  assert.match(fn, /action: "delete-user"/);
+  // People ops are not library ops (no GitHub commit path).
+  const libraryOps = fn.match(/const LIBRARY_OPS = new Set\(\[([\s\S]*?)\]\);/)[1];
+  assert.doesNotMatch(libraryOps, /delete-user|change-email/);
+});

@@ -4,7 +4,10 @@
 -- Edge Function: profiles/audit_log RLS already allows admin-read-all
 -- and editor-own-audit (schema.sql). This adds:
 --   1. set_role RPC (security definer, admin-checked, audit-logged)
---   2. live-set audit triggers (create/add/remove/key-change)
+--   2. set_display_name RPC (same; self or non-admin target only)
+--   3. live-set audit triggers (create/add/remove/key-change)
+-- Delete-user / change-email are NOT here: they need the Auth Admin
+-- API, so they live in the library-ops Edge Function (admin ops).
 
 create or replace function public.set_role(target_id uuid, new_role text)
 returns void
@@ -42,6 +45,43 @@ $$;
 
 revoke all on function public.set_role(uuid, text) from public, anon;
 grant execute on function public.set_role(uuid, text) to authenticated;
+
+-- Admin rename from the People ⋮ menu. Self-rename is allowed (same
+-- as the profile dialog); renaming ANOTHER admin is not. Audit-logged.
+create or replace function public.set_display_name(target_id uuid, new_name text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  target_role text;
+  old_name text;
+  clean_name text := btrim(coalesce(new_name, ''));
+begin
+  if not public.is_admin() then
+    raise exception 'Only an admin can change names here';
+  end if;
+  if clean_name = '' or char_length(clean_name) > 100 then
+    raise exception 'Name must be 1-100 characters';
+  end if;
+  select role, coalesce(display_name, email) into target_role, old_name
+    from public.profiles where id = target_id;
+  if target_role is null then
+    raise exception 'No such account';
+  end if;
+  if target_role = 'admin' and target_id <> auth.uid() then
+    raise exception 'Admin accounts are protected';
+  end if;
+  update public.profiles set display_name = clean_name where id = target_id;
+  insert into public.audit_log (actor_id, role_at_time, action, song_title)
+  values (auth.uid(), 'admin', 'set-name',
+          old_name || ' -> ' || clean_name);
+end;
+$$;
+
+revoke all on function public.set_display_name(uuid, text) from public, anon;
+grant execute on function public.set_display_name(uuid, text) to authenticated;
 
 -- Live-set audit: who did what, for the Activity screen. Reorder is
 -- deliberately not logged (one drag = many position updates).
@@ -97,8 +137,8 @@ begin
   end if;
 end $$;
 
--- Tighten direct-PATCH parity with set_role (team review): even an
--- admin PATCH cannot self-change, touch an admin, or promote to admin.
+-- Tighten direct-PATCH parity with set_role/set_display_name: even an
+-- admin PATCH cannot self-change role, touch an admin, or promote to admin.
 create or replace function public.protect_profile_role()
 returns trigger
 language plpgsql
@@ -116,6 +156,17 @@ begin
   end if;
   if new.email is distinct from old.email and auth.uid() is not null then
     raise exception 'Email cannot be changed here';
+  end if;
+  if new.display_name is distinct from old.display_name and auth.uid() is not null then
+    if btrim(coalesce(new.display_name, '')) = ''
+       or char_length(btrim(new.display_name)) > 100 then
+      raise exception 'Name must be 1-100 characters';
+    end if;
+    -- Direct-PATCH parity with set_display_name: only the admin
+    -- themself may rename an admin account.
+    if old.role = 'admin' and old.id <> auth.uid() then
+      raise exception 'Admin accounts are protected';
+    end if;
   end if;
   return new;
 end;

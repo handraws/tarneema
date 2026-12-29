@@ -69,6 +69,9 @@ const OP_MIN_ROLE: Record<string, string> = {
   "import-songs": "admin",
   "restore-library": "admin",
   "set-role": "admin",
+  // People ⋮ admin ops (Auth Admin API; never queued client-side).
+  "delete-user": "admin",
+  "change-email": "admin",
   "list-people": "admin",
   "audit-list": "editor",
   "audit-revert": "admin",
@@ -879,7 +882,10 @@ async function auditList(caller: { id: string; role: string }, payload: Json): P
       actorName: names.get(String(row.actor_id)) ?? "Unknown",
       roleAtTime: row.role_at_time, action: row.action,
       songId: row.song_id, songTitle: row.song_title, createdAt: row.created_at,
-      revertible: String(row.action) !== "audit-revert",
+      revertible: [
+        "add-song", "edit-song", "delete-song", "review-tick", "mark-ready",
+        "duplicates-resolve", "import-songs", "restore-library", "set-role",
+      ].includes(String(row.action)),
     })),
   };
 }
@@ -984,6 +990,151 @@ async function assignPlaylist(
 }
 
 // ---------------------------------------------------------------------------
+// People admin ops: delete-user / change-email via the Auth Admin API
+// (service role). Admin-only (OP_MIN_ROLE + verifyCaller); admin
+// accounts and the caller themself are protected server-side, so a
+// crafted request cannot delete/demote/lock out an admin. Deleting
+// the auth user cascades profiles -> playlists, favourites, assigned
+// playlists, live-set ownership/memberships (schema FKs); audit rows
+// keep the record with actor set null where the actor was deleted.
+// ---------------------------------------------------------------------------
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+async function authAdmin(path: string, init: RequestInit = {}): Promise<Json> {
+  const res = await fetch(`${SUPABASE_URL}/auth/v1/admin/${path}`, {
+    ...init,
+    headers: {
+      ...serviceHeaders(),
+      "Content-Type": "application/json",
+      ...(init.headers ?? {}),
+    },
+  });
+  const data = await res.json().catch(() => null) as Json | null;
+  if (!res.ok) {
+    const detail = String(
+      data?.msg ?? data?.message ?? data?.error_description ?? data?.error ?? "",
+    );
+    if (res.status === 404) {
+      throw new OpError(404, "no-auth-user", "That account was not found in Auth.");
+    }
+    if (/already.*(registered|exists)|duplicate|unique/i.test(detail)) {
+      throw new OpError(409, "email-exists", "Another account already uses that email.");
+    }
+    throw new OpError(
+      502, "auth-admin",
+      `Auth Admin request failed (HTTP ${res.status})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  return (data ?? {}) as Json;
+}
+
+async function peopleTarget(caller: { id: string }, payload: Json): Promise<Json> {
+  const userId = String(payload.userId ?? "");
+  if (!UUID_RE.test(userId)) {
+    throw new OpError(400, "bad-user", "Pick a person.");
+  }
+  if (userId === caller.id) {
+    throw new OpError(403, "self-protected", "You cannot do that to your own account here.");
+  }
+  const rows = await db(
+    `profiles?id=eq.${encodeURIComponent(userId)}&select=id,email,display_name,role`,
+  ) as Json[];
+  const target = Array.isArray(rows) ? rows[0] : null;
+  if (!target) throw new OpError(404, "no-person", "That person was not found.");
+  if (target.role === "admin") {
+    throw new OpError(403, "admin-protected", "Admin accounts are protected.");
+  }
+  return target;
+}
+
+async function changeEmail(
+  caller: { id: string; role: string }, payload: Json,
+): Promise<Json> {
+  const email = String(payload.email ?? "").trim().toLowerCase();
+  if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
+    throw new OpError(400, "bad-email", "Enter a valid email address.");
+  }
+  const target = await peopleTarget(caller, payload);
+  const oldEmail = String(target.email ?? "").toLowerCase();
+  if (email === oldEmail) {
+    throw new OpError(400, "same-email", "That is already their email.");
+  }
+  const dupes = await db(
+    `profiles?email=ilike.${encodeURIComponent(email)}&select=id,email`,
+  ) as Json[];
+  if ((Array.isArray(dupes) ? dupes : []).some(
+    (row) => String(row.id) !== String(target.id) &&
+      String(row.email ?? "").toLowerCase() === email,
+  )) {
+    throw new OpError(409, "email-exists", "Another account already uses that email.");
+  }
+  // Auth first (email_confirm: admin-set, no confirmation mail; they
+  // sign in with the new email and request a code there), then mirror
+  // into profiles. If the mirror fails, roll Auth back so the two
+  // never disagree silently.
+  await authAdmin(`users/${encodeURIComponent(String(target.id))}`, {
+    method: "PUT",
+    body: JSON.stringify({ email, email_confirm: true }),
+  });
+  try {
+    await db(`profiles?id=eq.${encodeURIComponent(String(target.id))}`, {
+      method: "PATCH",
+      body: JSON.stringify({ email }),
+    });
+  } catch (err) {
+    let rolledBack = true;
+    try {
+      await authAdmin(`users/${encodeURIComponent(String(target.id))}`, {
+        method: "PUT",
+        body: JSON.stringify({ email: oldEmail, email_confirm: true }),
+      });
+    } catch { rolledBack = false; }
+    throw new OpError(
+      502, "email-mirror",
+      rolledBack
+        ? "Email change failed and was rolled back — nothing changed."
+        : "Auth email changed but the profile copy failed and rollback " +
+          "also failed — check this account in the Supabase dashboard.",
+    );
+  }
+  const auditOk = await writeAudit({
+    actor_id: caller.id, role_at_time: caller.role, action: "change-email",
+    song_id: null,
+    song_title: `${String(target.display_name || oldEmail)} (${oldEmail} -> ${email})`,
+    before: { userId: target.id, email: oldEmail },
+    after: { userId: target.id, email },
+  });
+  return { userId: target.id, email, ...(auditOk ? {} : { auditWarning: true }) };
+}
+
+async function deleteUser(
+  caller: { id: string; role: string }, payload: Json,
+): Promise<Json> {
+  const target = await peopleTarget(caller, payload);
+  // Last-admin is already covered (admin targets are refused), but
+  // keep the explicit invariant if roles ever change shape.
+  const admins = await db("profiles?role=eq.admin&select=id") as unknown[];
+  if (!Array.isArray(admins) || admins.length < 1) {
+    throw new OpError(403, "last-admin", "The last admin cannot be deleted.");
+  }
+  await authAdmin(`users/${encodeURIComponent(String(target.id))}`, {
+    method: "DELETE",
+  });
+  const auditOk = await writeAudit({
+    actor_id: caller.id, role_at_time: caller.role, action: "delete-user",
+    song_id: null,
+    song_title: String(target.display_name || target.email || target.id),
+    before: {
+      userId: target.id, email: target.email,
+      displayName: target.display_name, role: target.role,
+    },
+    after: null,
+  });
+  return { userId: target.id, deleted: true, ...(auditOk ? {} : { auditWarning: true }) };
+}
+
+// ---------------------------------------------------------------------------
 // Main handler
 // ---------------------------------------------------------------------------
 
@@ -1027,6 +1178,8 @@ Deno.serve(async (req: Request) => {
     if (op === "list-people") return reply(req, 200, { ok: true, op, ...(await listPeople()) });
     if (op === "audit-list") return reply(req, 200, { ok: true, op, ...(await auditList(caller, payload)) });
     if (op === "set-role") return reply(req, 200, { ok: true, op, ...(await setRole(caller, payload)) });
+    if (op === "change-email") return reply(req, 200, { ok: true, op, ...(await changeEmail(caller, payload)) });
+    if (op === "delete-user") return reply(req, 200, { ok: true, op, ...(await deleteUser(caller, payload)) });
     if (op === "list-my-assigned") return reply(req, 200, { ok: true, op, ...(await listMyAssigned(caller)) });
     if (op === "list-assignments") return reply(req, 200, { ok: true, op, ...(await listAssignments(caller)) });
     if (op === "assign-playlist") return reply(req, 200, { ok: true, op, ...(await assignPlaylist(caller, payload, true)) });

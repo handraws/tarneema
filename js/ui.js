@@ -271,7 +271,7 @@ export function selectInput(options, value, attrs = {}) {
  * ⋮ overflow menu: one icon button holding labelled secondary actions,
  * so headers stay a single tidy row. Closes on outside tap, Escape
  * (focus returns to the toggle), or picking an item. Items:
- * [{ label, danger?, ariaLabel?, onClick }].
+ * [{ label, danger?, disabled?, title?, ariaLabel?, onClick }].
  */
 export function overflowMenu(items, { ariaLabel = 'More actions' } = {}) {
   const menu = h('div', { class: 'overflow-menu', role: 'menu', hidden: true });
@@ -292,8 +292,10 @@ export function overflowMenu(items, { ariaLabel = 'More actions' } = {}) {
       type: 'button',
       class: `overflow-menu-item${item.danger ? ' overflow-menu-item-danger' : ''}`,
       role: 'menuitem',
+      disabled: item.disabled || false,
+      title: item.title || null,
       'aria-label': item.ariaLabel || item.label,
-      onclick: async () => { close(); await item.onClick(); },
+      onclick: async () => { if (item.disabled) return; close(); await item.onClick(); },
     }, item.label));
   }
   const toggle = h('button', {

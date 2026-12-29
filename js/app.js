@@ -2881,6 +2881,7 @@ function render() {
   else if (parts[0] === 'people' && isRoleAdmin()) {
     view = peopleView({
       account,
+      callOp: (op, payload) => account.callLibraryOp(op, payload),
       currentUserId: account?.state?.user?.id,
       rerender: () => render(),
     });

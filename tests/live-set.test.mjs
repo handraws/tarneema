@@ -306,7 +306,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v86', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v87'/);
+  assert.match(sw, /CACHE_VERSION = 'v88'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
