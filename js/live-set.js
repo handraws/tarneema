@@ -1,0 +1,1686 @@
+// Live Set: one shared set list the whole band edits together.
+//
+// Safety model (learned from the rolled-back shared playlists):
+// - This is a SEPARATE feature with its own tables (live_sets /
+//   live_set_members / live_set_items, see supabase/live-set.sql).
+//   Personal playlists and playlist-sync.js are never touched here.
+// - Andrew approved: ANY member edits items (add / transpose /
+//   reorder / remove / note). Membership and rename/delete are
+//   owner-managed; there is no self-join.
+// - Sync is version-based, never merge-based: every change bumps
+//   live_sets.version server-side (trigger). Realtime watches that
+//   one row; on a bump (or a 5s poll seeing a newer version) the
+//   client refetches the WHOLE set over REST and swaps it in only
+//   if its version is not older (applySnapshot). Nothing is ever
+//   deleted locally because a payload was absent/older, and the
+//   offline snapshot in localStorage is read-only — it is never
+//   uploaded, so a stale device cannot resurrect old state. Offline
+//   cache keys are scoped to the signed-in account's userId, the
+//   band list and member emails are never cached, and app.js purges
+//   every live cache on sign-out / account change — so a second
+//   person signing in on the same device can never see the first
+//   person's sets offline. Snapshot fetches are sequenced (only the
+//   latest request may apply) and version-checked end to end (see
+//   fetchSnapshot), so overlapping polls/realtime bumps cannot swap
+//   in a torn or stale set.
+// - Realtime is a raw Phoenix WebSocket (no supabase-js vendoring,
+//   same minimal-client approach as account.js): postgres_changes
+//   on live_sets filtered by id, plus a PRIVATE presence channel
+//   'live-set:<id>' (member-only via realtime.messages policies).
+//   If the socket fails for any reason, 5s polling carries updates
+//   and presence simply does not show — never a public fallback.
+
+import { h, confirmDialog, promptText, field, openModal } from './ui.js';
+import { searchSongs } from './search.js';
+import { currentKeyOf, songDirection } from './render.js';
+import { normalizeTranspose, stepTranspose, spokenKey, normalizeKey } from './music.js';
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested in tests/live-set.test.mjs)
+// ---------------------------------------------------------------------------
+
+/** Avatar initials from a display name, else email, else '?'. */
+export function initials(name, email) {
+  const clean = String(name || '').trim();
+  if (clean) {
+    const parts = clean.split(/\s+/).filter(Boolean);
+    const letters = parts.slice(0, 2).map((p) => [...p][0] || '');
+    const out = letters.join('').toUpperCase();
+    if (out) return out;
+  }
+  const mail = String(email || '').trim();
+  if (mail) return [...mail][0].toUpperCase();
+  return '?';
+}
+
+/** Items in playing order: position, then creation, then id (stable). */
+export function sortItems(items) {
+  return [...(Array.isArray(items) ? items : [])].sort((a, b) => {
+    const pa = Number(a?.position) || 0;
+    const pb = Number(b?.position) || 0;
+    if (pa !== pb) return pa - pb;
+    const ca = String(a?.created_at || '');
+    const cb = String(b?.created_at || '');
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    return String(a?.id || '') < String(b?.id || '') ? -1 : 1;
+  });
+}
+
+/**
+ * Version guard for whole-set snapshots. Returns the snapshot to
+ * keep: `incoming` only when it is a real snapshot whose version is
+ * not older than the current one. An absent/malformed/older payload
+ * NEVER replaces (or deletes) what is on screen — the rolled-back
+ * shared playlists died from exactly that class of bug. Equal
+ * versions apply (idempotent refetch; profile names may be fresher).
+ */
+export function applySnapshot(current, incoming) {
+  if (!incoming || typeof incoming !== 'object' || !incoming.set) {
+    return current || null;
+  }
+  const incomingVersion = Number(incoming.set.version);
+  if (!current || !current.set) {
+    return Number.isFinite(incomingVersion) ? incoming : current || null;
+  }
+  const currentVersion = Number(current.set.version);
+  if (!Number.isFinite(incomingVersion)) return current;
+  if (Number.isFinite(currentVersion) && incomingVersion < currentVersion) {
+    return current;
+  }
+  return incoming;
+}
+
+/** Step a transpose offset by semitones, wrapped to -6..+6 (the same
+ *  convention as playlist keys; the DB allows -11..11). */
+export function nextTranspose(current, delta) {
+  return stepTranspose(current, delta);
+}
+
+/** Item ids after moving index one step dir (-1/+1), or null if the
+ *  move is impossible. Pure; the reorder RPC re-validates server-side. */
+export function movedIds(items, index, dir) {
+  const sorted = sortItems(items);
+  const to = index + (dir < 0 ? -1 : 1);
+  if (index < 0 || index >= sorted.length || to < 0 || to >= sorted.length) {
+    return null;
+  }
+  const ids = sorted.map((item) => item.id);
+  [ids[index], ids[to]] = [ids[to], ids[index]];
+  return ids;
+}
+
+/**
+ * Flatten a Phoenix presence state ({ key: [meta, ...] }) into one
+ * entry per person, deduped by user_id (two devices = one avatar),
+ * sorted by name. Metas without a user_id fall back to their key.
+ */
+export function presenceEntries(state) {
+  const byUser = new Map();
+  if (state && typeof state === 'object') {
+    for (const [key, metas] of Object.entries(state)) {
+      for (const meta of Array.isArray(metas) ? metas : []) {
+        if (!meta || typeof meta !== 'object') continue;
+        const userId = String(meta.user_id || key || '');
+        if (!userId || byUser.has(userId)) continue;
+        byUser.set(userId, {
+          user_id: userId,
+          name: String(meta.name || ''),
+          avatar_url: typeof meta.avatar_url === 'string' ? meta.avatar_url : '',
+        });
+      }
+    }
+  }
+  return [...byUser.values()].sort((a, b) =>
+    (a.name || a.user_id).localeCompare(b.name || b.user_id));
+}
+
+/** Apply a Phoenix presence_diff ({ joins, leaves }) to a state map. */
+export function applyPresenceDiff(state, diff) {
+  const next = { ...(state && typeof state === 'object' ? state : {}) };
+  const joins = diff?.joins && typeof diff.joins === 'object' ? diff.joins : {};
+  const leaves = diff?.leaves && typeof diff.leaves === 'object' ? diff.leaves : {};
+  for (const [key, metas] of Object.entries(joins)) {
+    next[key] = Array.isArray(metas) ? metas : [];
+  }
+  for (const [key, metas] of Object.entries(leaves)) {
+    const goneRefs = new Set(
+      (Array.isArray(metas) ? metas : []).map((m) => m?.phx_ref).filter(Boolean),
+    );
+    const kept = (Array.isArray(next[key]) ? next[key] : [])
+      .filter((m) => !goneRefs.has(m?.phx_ref));
+    if (kept.length) next[key] = kept;
+    else delete next[key];
+  }
+  return next;
+}
+
+export function isValidAvatarUrl(value) {
+  const v = String(value || '').trim();
+  return !v || (/^https?:\/\/\S+$/.test(v) && v.length <= 2048);
+}
+
+/**
+ * Latest-request-wins sequencing, keyed (e.g. 'list', 'set:<id>').
+ * begin() returns a token; only the most recent token for a key
+ * isLatest(). Views capture a token before an async fetch and check
+ * it after every await, so a slow earlier poll/realtime refetch can
+ * never apply (render or cache) over a newer one — and invalidate()
+ * on sign-out/account change makes every in-flight request stale.
+ */
+export function createRequestSequencer() {
+  const latest = new Map();
+  return {
+    begin(key) {
+      const token = (latest.get(key) || 0) + 1;
+      latest.set(key, token);
+      return token;
+    },
+    current(key) {
+      return latest.get(key) || 0;
+    },
+    isLatest(key, token) {
+      return token > 0 && latest.get(key) === token;
+    },
+    invalidate(key) {
+      latest.set(key, (latest.get(key) || 0) + 1);
+    },
+    invalidateAll() {
+      for (const key of latest.keys()) {
+        latest.set(key, latest.get(key) + 1);
+      }
+    },
+  };
+}
+
+/** Shared sequencer for the live views (across view instances, so a
+ *  fetch started by a view the user already left cannot apply over
+ *  the view they opened next). */
+const liveRequests = createRequestSequencer();
+const LIST_REQUEST_KEY = 'live-list';
+const snapshotRequestKey = (setId) => `live-set:${setId}`;
+
+// ---------------------------------------------------------------------------
+// REST client (via ctx.account.rest — RLS scopes everything server-side)
+// ---------------------------------------------------------------------------
+
+const SET_SELECT = 'id,name,owner_id,version,created_at,updated_at';
+const ITEM_SELECT =
+  'id,set_id,song_id,transpose_offset,position,note,created_by,created_at,updated_at';
+
+export function createLiveSetClient(ctx) {
+  const rest = (path, opts) => ctx.account.rest(path, opts);
+  const eq = (v) => encodeURIComponent(String(v));
+  // fetchSnapshot sequencing within this client: starting a newer
+  // snapshot fetch supersedes any still in flight (the view-level
+  // sequencer above decides what may apply; this stops a superseded
+  // fetch wasting retries and ever resolving as if it were current).
+  let snapshotSeq = 0;
+  return {
+    async listSets() {
+      const rows = await rest(
+        `/rest/v1/live_sets?select=${SET_SELECT}&order=updated_at.desc`,
+      );
+      return Array.isArray(rows) ? rows : [];
+    },
+    async getSet(setId) {
+      const rows = await rest(
+        `/rest/v1/live_sets?id=eq.${eq(setId)}&select=${SET_SELECT}`,
+      );
+      return Array.isArray(rows) && rows[0] ? rows[0] : null;
+    },
+    async listBand() {
+      const rows = await rest('/rest/v1/rpc/list_band_profiles', {
+        method: 'POST',
+        body: {},
+      });
+      return Array.isArray(rows) ? rows : [];
+    },
+    /**
+     * Whole-set snapshot: set + members (enriched with band profiles,
+     * since profiles RLS hides other people's rows) + sorted items.
+     * Resolves null when the set is gone / not visible to me.
+     *
+     * Coherence: the set row is read first, then members/items, then
+     * the set row is RE-READ. Every item/membership change bumps
+     * live_sets.version server-side, so an unchanged version across
+     * the whole window proves members/items match that version. If
+     * the version moved mid-fetch (someone edited while we read),
+     * the torn snapshot is discarded and refetched, up to
+     * maxAttempts; still moving after that throws
+     * 'live_set_changed_during_fetch' and the caller keeps what is
+     * on screen until the next poll/realtime bump. A newer
+     * fetchSnapshot on this client supersedes this one: it throws
+     * 'live_set_superseded' instead of resolving stale data.
+     * `band` (with emails) is returned for in-memory use only — it
+     * must never be cached; see cacheableLiveSnapshot().
+     */
+    async fetchSnapshot(setId, { maxAttempts = 3 } = {}) {
+      const seq = ++snapshotSeq;
+      const superseded = () => {
+        const err = new Error('live_set_superseded');
+        err.code = 'live_set_superseded';
+        return err;
+      };
+      // Band profiles only enrich names/avatars; they do not affect
+      // the version, so fetch once across any coherence retries.
+      const bandPromise = this.listBand().catch(() => []);
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const set = await this.getSet(setId);
+        if (seq !== snapshotSeq) throw superseded();
+        if (!set) return null;
+        const [memberRows, itemRows, band] = await Promise.all([
+          rest(`/rest/v1/live_set_members?set_id=eq.${eq(setId)}` +
+            '&select=set_id,user_id,joined_at&order=joined_at.asc'),
+          rest(`/rest/v1/live_set_items?set_id=eq.${eq(setId)}` +
+            `&select=${ITEM_SELECT}&order=position.asc`),
+          bandPromise,
+        ]);
+        if (seq !== snapshotSeq) throw superseded();
+        // Re-check the version AFTER the items fetch: this is what
+        // makes the snapshot one coherent server state.
+        const confirm = await this.getSet(setId);
+        if (seq !== snapshotSeq) throw superseded();
+        if (!confirm) return null; // deleted / membership removed mid-fetch
+        if (Number(confirm.version) !== Number(set.version)) {
+          continue; // changed while reading — refetch the whole set
+        }
+        const profileById = new Map(band.map((p) => [String(p.id), p]));
+        const members = (Array.isArray(memberRows) ? memberRows : []).map((m) => {
+          const profile = profileById.get(String(m.user_id)) || {};
+          return {
+            ...m,
+            display_name: profile.display_name || '',
+            email: profile.email || '',
+            avatar_url: profile.avatar_url || '',
+          };
+        });
+        return {
+          set: confirm,
+          members,
+          items: sortItems(Array.isArray(itemRows) ? itemRows : []),
+          band,
+          fetchedAt: new Date().toISOString(),
+        };
+      }
+      const err = new Error('live_set_changed_during_fetch');
+      err.code = 'live_set_changed_during_fetch';
+      throw err;
+    },
+    async createSet(name) {
+      const rows = await rest('/rest/v1/rpc/create_live_set', {
+        method: 'POST',
+        body: { p_name: name },
+      });
+      return Array.isArray(rows) ? rows[0] : rows;
+    },
+    renameSet(setId, name) {
+      return rest(`/rest/v1/live_sets?id=eq.${eq(setId)}`, {
+        method: 'PATCH',
+        body: { name },
+        headers: { Prefer: 'return=representation' },
+      });
+    },
+    deleteSet(setId) {
+      return rest(`/rest/v1/live_sets?id=eq.${eq(setId)}`, { method: 'DELETE' });
+    },
+    addMember(setId, userId) {
+      return rest('/rest/v1/live_set_members', {
+        method: 'POST',
+        body: { set_id: setId, user_id: userId },
+        headers: { Prefer: 'return=representation' },
+      });
+    },
+    removeMember(setId, userId) {
+      return rest(
+        `/rest/v1/live_set_members?set_id=eq.${eq(setId)}&user_id=eq.${eq(userId)}`,
+        { method: 'DELETE' },
+      );
+    },
+    addItem(setId, songId, position, createdBy) {
+      return rest('/rest/v1/live_set_items', {
+        method: 'POST',
+        body: {
+          set_id: setId,
+          song_id: String(songId),
+          transpose_offset: 0,
+          position,
+          created_by: createdBy,
+        },
+        headers: { Prefer: 'return=representation' },
+      });
+    },
+    updateItem(itemId, patch) {
+      return rest(`/rest/v1/live_set_items?id=eq.${eq(itemId)}`, {
+        method: 'PATCH',
+        body: patch,
+        headers: { Prefer: 'return=representation' },
+      });
+    },
+    deleteItem(itemId) {
+      return rest(`/rest/v1/live_set_items?id=eq.${eq(itemId)}`, {
+        method: 'DELETE',
+      });
+    },
+    reorder(setId, expectedVersion, orderedIds) {
+      return rest('/rest/v1/rpc/reorder_live_set_items', {
+        method: 'POST',
+        body: {
+          p_set_id: setId,
+          p_expected_version: expectedVersion,
+          p_ordered_ids: orderedIds,
+        },
+      });
+    },
+    saveProfile(userId, patch) {
+      return rest(`/rest/v1/profiles?id=eq.${eq(userId)}`, {
+        method: 'PATCH',
+        body: patch,
+        headers: { Prefer: 'return=representation' },
+      });
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Offline snapshot cache (read-only, never uploaded)
+//
+// Privacy rules (review blocker):
+// - Keys are scoped by the signed-in account's userId:
+//   tarneema.live-set.u.<userId>.list
+//   tarneema.live-set.u.<userId>.snapshot.<setId>
+//   No userId => no key => nothing is read or written. One account
+//   can never read another account's offline copy on a shared device.
+// - The band list and member emails are NEVER cached (see
+//   cacheableLiveList / cacheableLiveSnapshot): the picker data and
+//   addresses exist in memory only, for the signed-in session.
+// - purgeLiveSetCaches() removes legacy unscoped keys plus other
+//   accounts' keys; app.js calls it on sign-out / account change.
+// ---------------------------------------------------------------------------
+
+const LIVE_CACHE_PREFIX = 'tarneema.live-set.';
+const scopedCachePrefix = (userId) =>
+  `${LIVE_CACHE_PREFIX}u.${encodeURIComponent(String(userId))}.`;
+
+export function liveListCacheKey(userId) {
+  return userId ? `${scopedCachePrefix(userId)}list` : null;
+}
+
+export function liveSnapshotCacheKey(userId, setId) {
+  return userId && setId
+    ? `${scopedCachePrefix(userId)}snapshot.${encodeURIComponent(String(setId))}`
+    : null;
+}
+
+const pick = (row, fields) => {
+  const out = {};
+  for (const field of fields) {
+    if (row && row[field] !== undefined) out[field] = row[field];
+  }
+  return out;
+};
+const SET_CACHE_FIELDS = ['id', 'name', 'owner_id', 'version', 'created_at', 'updated_at'];
+
+/** The only list shape allowed into localStorage: set rows, no band. */
+export function cacheableLiveList(sets) {
+  return (Array.isArray(sets) ? sets : [])
+    .filter((set) => set && set.id)
+    .map((set) => pick(set, SET_CACHE_FIELDS));
+}
+
+/**
+ * The only snapshot shape allowed into localStorage: set + members
+ * (names/avatars for the offline member row, but NO emails) + items.
+ * The band list is dropped entirely. Also applied when reading the
+ * cache back, so a tampered/legacy payload cannot smuggle emails
+ * onto the offline screen.
+ */
+export function cacheableLiveSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || !snapshot.set?.id) return null;
+  return {
+    set: pick(snapshot.set, SET_CACHE_FIELDS),
+    members: (Array.isArray(snapshot.members) ? snapshot.members : []).map((m) =>
+      pick(m, ['set_id', 'user_id', 'joined_at', 'display_name', 'avatar_url'])),
+    items: (Array.isArray(snapshot.items) ? snapshot.items : []).map((item) =>
+      pick(item, [
+        'id', 'set_id', 'song_id', 'transpose_offset', 'position', 'note',
+        'created_by', 'created_at', 'updated_at',
+      ])),
+    band: [],
+    fetchedAt: snapshot.fetchedAt || null,
+  };
+}
+
+/**
+ * Remove live-set offline caches from storage. With keepUserId, that
+ * account's scoped keys survive (session restore keeps its offline
+ * copy) while legacy unscoped keys and every other account's keys
+ * are removed. Without it, ALL live caches go (sign-out, account
+ * change, confirmed guest). Unrelated keys are never touched.
+ * Returns how many keys were removed.
+ */
+export function purgeLiveSetCaches({ keepUserId = null, storage } = {}) {
+  const store = storage || globalThis.localStorage;
+  if (!store) return 0;
+  const keepPrefix = keepUserId ? scopedCachePrefix(keepUserId) : null;
+  let removed = 0;
+  try {
+    const keys = [];
+    for (let i = 0; i < store.length; i++) {
+      const key = store.key(i);
+      if (key) keys.push(key);
+    }
+    for (const key of keys) {
+      if (!key.startsWith(LIVE_CACHE_PREFIX)) continue;
+      if (keepPrefix && key.startsWith(keepPrefix)) continue;
+      store.removeItem(key);
+      removed += 1;
+    }
+  } catch { /* private mode etc. — scoped keys still gate reads */ }
+  // Sign-out / account change (no keeper): any in-flight live fetch
+  // is now stale — it must not re-cache or render data for the
+  // account that just went away. A fresh view begins a new token.
+  if (!keepUserId) liveRequests.invalidateAll();
+  return removed;
+}
+
+function cacheWrite(key, value) {
+  if (!key) return;
+  try {
+    globalThis.localStorage?.setItem(key, JSON.stringify(value));
+  } catch { /* private mode / quota — cache is best-effort */ }
+}
+function cacheRead(key) {
+  if (!key) return null;
+  try {
+    const raw = globalThis.localStorage?.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+function cacheClear(key) {
+  if (!key) return;
+  try {
+    globalThis.localStorage?.removeItem(key);
+  } catch { /* ignore */ }
+}
+
+// ---------------------------------------------------------------------------
+// Small shared UI pieces
+// ---------------------------------------------------------------------------
+
+function avatarEl(person, className = 'live-avatar') {
+  const name = person?.display_name || person?.name || '';
+  const email = person?.email || '';
+  const url = String(person?.avatar_url || '').trim();
+  const wrap = h('span', {
+    class: className,
+    title: name || email || '',
+    'aria-hidden': 'true',
+  }, initials(name, email));
+  if (url && /^https?:\/\//.test(url)) {
+    const img = h('img', {
+      class: 'live-avatar-img',
+      src: url,
+      alt: '',
+      referrerpolicy: 'no-referrer',
+      loading: 'lazy',
+    });
+    img.addEventListener('error', () => img.remove());
+    wrap.append(img);
+  }
+  return wrap;
+}
+
+function personLabel(person) {
+  return person?.display_name || person?.name || person?.email || '(band member)';
+}
+
+function fmtWhen(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  return Number.isNaN(d.getTime())
+    ? ''
+    : d.toLocaleString([], {
+        day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit',
+      });
+}
+
+function errorText(err, fallback) {
+  const message = String(err?.message || '');
+  if (err?.code === 'live_set_changed_during_fetch') {
+    return 'This set is changing quickly — retrying in a moment…';
+  }
+  if (/version_conflict/.test(message)) {
+    return 'Someone else just changed this set — refreshed to the latest.';
+  }
+  if (/not_a_member/.test(message)) {
+    return 'You are not a member of this set any more.';
+  }
+  if (err?.status === 404 || /could not find|does not exist|schema cache/i.test(message)) {
+    return 'Live Set is not set up on the server yet (live-set.sql).';
+  }
+  return message ? `${fallback}: ${message}` : fallback;
+}
+
+/** Run `fn` every ms while the view is in the DOM; self-cleans. */
+function whileMounted(wrap, ms, fn) {
+  let wasConnected = false;
+  const timer = setInterval(() => {
+    if (wrap.isConnected) {
+      wasConnected = true;
+      fn();
+    } else if (wasConnected) {
+      clearInterval(timer);
+    }
+  }, ms);
+  return () => clearInterval(timer);
+}
+
+// ---------------------------------------------------------------------------
+// Realtime (raw Phoenix WebSocket; polling is the fallback)
+// ---------------------------------------------------------------------------
+
+/**
+ * Connect postgres_changes (live_sets row only) + private presence.
+ * callbacks: onChange() — a version bump landed, refetch;
+ * onPresence(entries); onStatus('live'|'presence-unavailable'|
+ * 'unavailable'). Returns close(). Never throws.
+ */
+function connectLiveRealtime(ctx, { setId, self, onChange, onPresence, onStatus }) {
+  const account = ctx.account;
+  let closed = false;
+  let ws = null;
+  let heartbeatTimer = null;
+  let tokenTimer = null;
+  let reconnectTimer = null;
+  let attempt = 0;
+  let refCounter = 0;
+  let presenceState = {};
+  const dbTopic = `realtime:live-set-changes:${setId}`;
+  const presenceTopic = `realtime:live-set:${setId}`;
+  let dbJoinRef = null;
+  let presenceJoinRef = null;
+
+  const nextRef = () => String(++refCounter);
+  const send = (topic, event, payload, joinRef) => {
+    if (!ws || ws.readyState !== 1) return;
+    try {
+      ws.send(JSON.stringify({
+        topic, event, payload, ref: nextRef(), join_ref: joinRef || null,
+      }));
+    } catch { /* socket dying — close handler reconnects */ }
+  };
+
+  async function start() {
+    if (closed) return;
+    const base = account?.supabaseUrl;
+    const anonKey = account?.anonKey;
+    if (!base || !anonKey || typeof WebSocket === 'undefined') {
+      onStatus('unavailable');
+      return;
+    }
+    let token = null;
+    try {
+      token = await account.accessToken();
+    } catch { /* handled below */ }
+    if (closed) return;
+    if (!token) {
+      onStatus('unavailable');
+      return;
+    }
+    const url = `${base.replace(/^http/, 'ws')}/realtime/v1/websocket` +
+      `?apikey=${encodeURIComponent(anonKey)}&vsn=1.0.0`;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+
+    ws.addEventListener('open', () => {
+      attempt = 0;
+      dbJoinRef = nextRef();
+      ws.send(JSON.stringify({
+        topic: dbTopic,
+        event: 'phx_join',
+        payload: {
+          config: {
+            broadcast: { ack: false, self: false },
+            presence: { key: self.id, enabled: false },
+            postgres_changes: [{
+              event: '*',
+              schema: 'public',
+              table: 'live_sets',
+              filter: `id=eq.${setId}`,
+            }],
+            private: false,
+          },
+          access_token: token,
+        },
+        ref: dbJoinRef,
+        join_ref: dbJoinRef,
+      }));
+      presenceJoinRef = nextRef();
+      ws.send(JSON.stringify({
+        topic: presenceTopic,
+        event: 'phx_join',
+        payload: {
+          config: {
+            broadcast: { ack: false, self: false },
+            presence: { key: self.id },
+            private: true,
+          },
+          access_token: token,
+        },
+        ref: presenceJoinRef,
+        join_ref: presenceJoinRef,
+      }));
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = setInterval(
+        () => send('phoenix', 'heartbeat', {}, null), 25000);
+      // Keep channel auth fresh across token rotation.
+      clearInterval(tokenTimer);
+      tokenTimer = setInterval(async () => {
+        try {
+          const fresh = await account.accessToken();
+          if (fresh && !closed) {
+            send(dbTopic, 'access_token', { access_token: fresh }, dbJoinRef);
+            send(presenceTopic, 'access_token',
+              { access_token: fresh }, presenceJoinRef);
+          }
+        } catch { /* next reconnect re-auths */ }
+      }, 30 * 60 * 1000);
+    });
+
+    ws.addEventListener('message', (event) => {
+      let msg = null;
+      try {
+        msg = JSON.parse(String(event.data || ''));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.event === 'phx_reply') {
+        const status = msg.payload?.status;
+        if (msg.ref === presenceJoinRef) {
+          if (status === 'ok') {
+            send(presenceTopic, 'presence', {
+              type: 'presence',
+              event: 'track',
+              payload: {
+                user_id: self.id,
+                name: self.name || '',
+                avatar_url: self.avatar_url || '',
+                online_at: new Date().toISOString(),
+              },
+            }, presenceJoinRef);
+          } else {
+            // Private presence denied (policies not applied yet, or
+            // not a member): no public fallback, polling carries on.
+            onStatus('presence-unavailable');
+          }
+        } else if (msg.ref === dbJoinRef) {
+          onStatus(status === 'ok' ? 'live' : 'unavailable');
+        }
+        return;
+      }
+      if (msg.topic === dbTopic && msg.event === 'postgres_changes') {
+        onChange(msg.payload?.data || null);
+        return;
+      }
+      if (msg.topic === presenceTopic && msg.event === 'presence_state') {
+        presenceState = msg.payload && typeof msg.payload === 'object'
+          ? msg.payload : {};
+        onPresence(presenceEntries(presenceState));
+        return;
+      }
+      if (msg.topic === presenceTopic && msg.event === 'presence_diff') {
+        presenceState = applyPresenceDiff(presenceState, msg.payload);
+        onPresence(presenceEntries(presenceState));
+      }
+    });
+
+    const onDead = () => {
+      clearInterval(heartbeatTimer);
+      clearInterval(tokenTimer);
+      if (!closed) {
+        onStatus('unavailable');
+        scheduleReconnect();
+      }
+    };
+    ws.addEventListener('error', () => {
+      try { ws.close(); } catch { /* already closed */ }
+    });
+    ws.addEventListener('close', onDead);
+  }
+
+  function scheduleReconnect() {
+    if (closed || reconnectTimer) return;
+    attempt += 1;
+    const delay = Math.min(30000, 2000 * attempt);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      start();
+    }, delay);
+  }
+
+  start();
+  return function close() {
+    closed = true;
+    clearInterval(heartbeatTimer);
+    clearInterval(tokenTimer);
+    clearTimeout(reconnectTimer);
+    if (ws) {
+      send(presenceTopic, 'phx_leave', {}, presenceJoinRef);
+      send(dbTopic, 'phx_leave', {}, dbJoinRef);
+      try { ws.close(); } catch { /* ignore */ }
+      ws = null;
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// List view (#/live) + My profile
+// ---------------------------------------------------------------------------
+
+function profileSection(ctx, client, statusEl) {
+  const ownerId = String(ctx.account.userId() || '');
+  const profile = ctx.account.state.profile || {};
+  const user = ctx.account.state.user || {};
+  const nameInput = h('input', {
+    class: 'field-input', type: 'text', dir: 'auto',
+    value: profile.display_name || user.user_metadata?.full_name || '',
+    placeholder: 'Your name (shown to the band)',
+    'aria-label': 'Display name',
+  });
+  const avatarInput = h('input', {
+    class: 'field-input', type: 'url', dir: 'ltr',
+    value: profile.avatar_url || '',
+    placeholder: 'Photo URL (https://…) — optional',
+    'aria-label': 'Avatar photo URL',
+  });
+  const preview = h('span', { class: 'live-profile-preview' });
+  const renderPreview = () => {
+    preview.replaceChildren(avatarEl({
+      display_name: nameInput.value,
+      email: profile.email || user.email || '',
+      avatar_url: avatarInput.value.trim(),
+    }, 'live-avatar live-avatar-large'));
+  };
+  nameInput.addEventListener('input', renderPreview);
+  avatarInput.addEventListener('input', renderPreview);
+  renderPreview();
+
+  const saveBtn = h('button', {
+    type: 'button', class: 'btn btn-small',
+    onclick: async () => {
+      const displayName = nameInput.value.trim();
+      const avatarUrl = avatarInput.value.trim();
+      if (!isValidAvatarUrl(avatarUrl)) {
+        statusEl.textContent = 'Photo URL must start with https:// (or be empty).';
+        return;
+      }
+      saveBtn.disabled = true;
+      statusEl.textContent = 'Saving profile…';
+      try {
+        const patch = {
+          display_name: displayName || null,
+          avatar_url: avatarUrl || null,
+        };
+        // Never patch a profile as a different account than the one
+        // this section was rendered for.
+        if (String(ctx.account.userId() || '') !== ownerId) return;
+        await client.saveProfile(ownerId, patch);
+        if (String(ctx.account.userId() || '') !== ownerId) return;
+        ctx.account.setProfileLocal?.(patch);
+        statusEl.textContent = 'Profile saved ✓';
+      } catch (err) {
+        statusEl.textContent = errorText(err, 'Could not save profile');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    },
+  }, 'Save profile');
+
+  return h('section', { class: 'live-profile', 'aria-label': 'My profile' },
+    h('h2', { class: 'live-section-title' }, 'My profile'),
+    h('div', { class: 'live-profile-row' },
+      preview,
+      h('div', { class: 'live-profile-fields' },
+        field('Name', nameInput),
+        field('Photo URL', avatarInput),
+      ),
+    ),
+    h('div', { class: 'live-profile-actions' }, saveBtn),
+  );
+}
+
+export function liveSetsView(ctx) {
+  const client = createLiveSetClient(ctx);
+  const myId = String(ctx.account.userId() || '');
+  const accountStillMine = () =>
+    Boolean(myId) && String(ctx.account.userId() || '') === myId;
+  const wrap = h('div', { class: 'view live-view' });
+  const statusEl = h('p', { class: 'hint live-status', 'aria-live': 'polite' },
+    'Loading live sets…');
+  const listEl = h('div', { class: 'song-list live-list' });
+  const nameInput = h('input', {
+    class: 'field-input live-create-input', type: 'text', dir: 'auto',
+    placeholder: 'New live set name, e.g. Sunday morning',
+    'aria-label': 'New live set name',
+  });
+  const createBtn = h('button', {
+    type: 'button', class: 'btn btn-primary',
+    onclick: async () => {
+      const name = nameInput.value.trim();
+      if (!name) {
+        statusEl.textContent = 'Give the live set a name first.';
+        nameInput.focus();
+        return;
+      }
+      createBtn.disabled = true;
+      statusEl.textContent = 'Creating…';
+      try {
+        const set = await client.createSet(name);
+        if (!accountStillMine()) return;
+        if (set?.id) {
+          ctx.navigate(`#/live/${encodeURIComponent(set.id)}`);
+          return;
+        }
+        statusEl.textContent = 'Created — refresh to see it.';
+        load();
+      } catch (err) {
+        statusEl.textContent = errorText(err, 'Could not create live set');
+      } finally {
+        createBtn.disabled = false;
+      }
+    },
+  }, '+ New live set');
+  nameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      createBtn.click();
+    }
+  });
+
+  wrap.append(
+    h('h1', { class: 'view-title' }, 'Live Set'),
+    h('p', { class: 'hint' },
+      'One set list for the whole band — every member can add songs, ' +
+      'change keys and reorder, and everyone sees it update live. ' +
+      'The owner manages who is in the set.'),
+    h('div', { class: 'live-create-row' }, nameInput, createBtn),
+    statusEl,
+    listEl,
+    profileSection(ctx, client, statusEl),
+  );
+
+  const renderList = (sets, band, readOnly) => {
+    const profileById = new Map((band || []).map((p) => [String(p.id), p]));
+    listEl.replaceChildren(...sets.map((set) => {
+      const owner = profileById.get(String(set.owner_id));
+      const mine = String(set.owner_id) === myId;
+      return h('a', {
+        class: 'song-card live-set-card',
+        href: `#/live/${encodeURIComponent(set.id)}`,
+      },
+        h('span', { class: 'song-card-main' },
+          h('span', { class: 'song-card-title', dir: 'auto' },
+            set.name || '(untitled live set)'),
+          h('span', { class: 'song-card-sub' },
+            [
+              mine ? 'You own this set' : `Owner: ${personLabel(owner)}`,
+              set.updated_at ? `updated ${fmtWhen(set.updated_at)}` : null,
+              readOnly ? 'offline copy — read-only' : null,
+            ].filter(Boolean).join(' · '))),
+        h('span', { class: 'song-card-meta' }, '›'),
+      );
+    }));
+    if (!sets.length) {
+      listEl.append(h('p', { class: 'empty-note' },
+        'No live sets yet — create one above, then add the band.'));
+    }
+  };
+
+  let loading = false;
+  async function load({ quiet = false } = {}) {
+    if (loading) return;
+    loading = true;
+    // Only the latest list request may apply, and only while the
+    // account that started it is still signed in — a sign-out /
+    // account change mid-fetch must not render or re-cache this
+    // account's sets (purgeLiveSetCaches already removed them).
+    const token = liveRequests.begin(LIST_REQUEST_KEY);
+    const stillCurrent = () =>
+      liveRequests.isLatest(LIST_REQUEST_KEY, token) && accountStillMine();
+    try {
+      const [sets, band] = await Promise.all([
+        client.listSets(),
+        client.listBand().catch(() => []),
+      ]);
+      if (!stillCurrent()) return;
+      // Cache the sets under THIS account's key only; the band list
+      // (names + emails) stays in memory and is never cached.
+      cacheWrite(liveListCacheKey(myId), {
+        savedAt: new Date().toISOString(),
+        sets: cacheableLiveList(sets),
+      });
+      // Quiet polls only refresh the list — never clobber a profile /
+      // create status message the user is reading.
+      if (!quiet) {
+        statusEl.textContent = sets.length
+          ? `${sets.length} live set${sets.length === 1 ? '' : 's'}`
+          : '';
+      }
+      renderList(sets, band, false);
+    } catch (err) {
+      if (!stillCurrent()) return;
+      const cached = cacheRead(liveListCacheKey(myId));
+      const cachedSets = cacheableLiveList(cached?.sets);
+      if (cachedSets.length) {
+        statusEl.textContent =
+          `Offline — showing your last saved list from ${fmtWhen(cached.savedAt)} (read-only).`;
+        // No band from cache, ever: owner names resolve online only.
+        renderList(cachedSets, [], true);
+      } else {
+        statusEl.textContent = errorText(err, 'Could not load live sets');
+        renderList([], [], false);
+      }
+    } finally {
+      loading = false;
+    }
+  }
+  load();
+  // Keep the list fresh (e.g. someone adds you to a set) without
+  // touching the create/profile inputs above it.
+  whileMounted(wrap, 5000, () => {
+    if (document.visibilityState === 'visible' && navigator.onLine) load({ quiet: true });
+  });
+  return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Detail view (#/live/:id)
+// ---------------------------------------------------------------------------
+
+export function liveSetDetailView(ctx, setId) {
+  const client = createLiveSetClient(ctx);
+  const myId = String(ctx.account.userId() || '');
+  const wrap = h('div', { class: 'view live-detail-view' });
+  const titleEl = h('h1', { class: 'view-title live-title', dir: 'auto' }, 'Live Set');
+  const presenceEl = h('div', { class: 'live-presence', 'aria-live': 'polite' });
+  const statusEl = h('p', { class: 'hint live-status', 'aria-live': 'polite' },
+    'Loading…');
+  const actionsEl = h('div', { class: 'live-actions' });
+  const membersEl = h('section', { class: 'live-members' });
+  const itemsEl = h('div', { class: 'song-list live-items' });
+  wrap.append(
+    h('div', { class: 'song-topbar' },
+      h('a', { class: 'btn btn-small btn-ghost back-link', href: '#/live' },
+        '‹ Live Sets')),
+    titleEl,
+    presenceEl,
+    statusEl,
+    actionsEl,
+    itemsEl,
+    membersEl,
+  );
+
+  let snapshot = null; // last applied server snapshot (version-guarded)
+  let presence = [];
+  let presenceUnavailable = false;
+  let readOnly = false; // offline snapshot on screen
+  let gone = false; // set deleted / membership removed (server said so)
+  let busy = false;
+  let closeRealtime = null;
+  let refetchTimer = null;
+
+  const isOwner = () =>
+    Boolean(snapshot && String(snapshot.set.owner_id) === myId);
+  // This view belongs to the account that opened it. After sign-out
+  // or an account change it must not fetch, render, cache or
+  // navigate as that account (app.js also purges + re-renders).
+  const accountStillMine = () =>
+    Boolean(myId) && String(ctx.account.userId() || '') === myId;
+  const songById = (id) =>
+    (ctx.library?.songs || []).find((s) => String(s.id) === String(id));
+
+  function setStatus(text) {
+    statusEl.textContent = text;
+  }
+
+  function renderPresence() {
+    if (!presence.length) {
+      presenceEl.replaceChildren(
+        presenceUnavailable
+          ? h('p', { class: 'hint live-presence-note' },
+              'Presence unavailable — changes still update automatically.')
+          : h('span', {}),
+      );
+      return;
+    }
+    presenceEl.replaceChildren(
+      h('span', { class: 'live-presence-label' }, 'Here now'),
+      h('span', { class: 'live-presence-avatars' },
+        ...presence.map((person) => avatarEl({
+          display_name: person.name,
+          avatar_url: person.avatar_url,
+        }))),
+      h('span', { class: 'hint live-presence-names', dir: 'auto' },
+        presence.map((p) => p.name || 'Band member').join(', ')),
+    );
+  }
+
+  function keyStepper(item, song) {
+    const transpose = normalizeTranspose(item.transpose_offset);
+    const playingKey = currentKeyOf(song, transpose);
+    const offsetLabel = transpose === 0
+      ? 'Original'
+      : (transpose > 0 ? `+${transpose}` : `${transpose}`);
+    const step = (delta) => () => mutate(async () => {
+      await client.updateItem(item.id, {
+        transpose_offset: nextTranspose(item.transpose_offset, delta),
+      });
+    });
+    return h('span', {
+      class: 'playlist-key-pill live-key-pill', role: 'group',
+      'aria-label': `Playing key ${spokenKey(playingKey)}, ${offsetLabel}`,
+    },
+      h('button', {
+        type: 'button', class: 'key-pill-arrow', disabled: readOnly,
+        'aria-label': 'Lower key', title: 'Lower key', onclick: step(-1),
+      }, '‹'),
+      h('button', {
+        type: 'button', class: 'key-pill-value', disabled: readOnly,
+        title: 'Tap to reset to original key',
+        'aria-label': `Playing key ${spokenKey(playingKey)}. Tap to reset to ${spokenKey(normalizeKey(song.originalKey || 'C'))}`,
+        onclick: () => {
+          if (transpose) {
+            mutate(() => client.updateItem(item.id, { transpose_offset: 0 }));
+          }
+        },
+      },
+        h('span', { class: 'key-pill-name' }, playingKey),
+        h('span', { class: 'key-pill-sub' }, offsetLabel)),
+      h('button', {
+        type: 'button', class: 'key-pill-arrow', disabled: readOnly,
+        'aria-label': 'Raise key', title: 'Raise key', onclick: step(1),
+      }, '›'),
+    );
+  }
+
+  function renderItems() {
+    const items = snapshot ? sortItems(snapshot.items) : [];
+    if (!items.length) {
+      itemsEl.replaceChildren(h('p', { class: 'empty-note' },
+        readOnly
+          ? 'This offline copy has no songs.'
+          : 'No songs yet — tap + Add song. Anyone in the set can add.'));
+      return;
+    }
+    itemsEl.replaceChildren(...items.map((item, index) => {
+      const song = songById(item.song_id);
+      const transpose = normalizeTranspose(item.transpose_offset);
+      const titleNode = song
+        ? h('a', {
+            class: 'song-card-main playlist-item-link tap-strip',
+            href: ctx.showChords === false
+              ? `#/song/${encodeURIComponent(song.id)}`
+              : `#/song/${encodeURIComponent(song.id)}?t=${transpose}`,
+            dir: songDirection(song),
+            'aria-label': `Open song: ${song.title || '(untitled)'}`,
+          },
+            h('span', { class: 'playlist-index', 'aria-hidden': 'true' },
+              String(index + 1)),
+            h('span', { class: 'tap-strip-text' },
+              h('span', { class: 'song-card-title', dir: 'auto' },
+                song.title || '(untitled)'),
+              item.note
+                ? h('span', { class: 'song-card-sub live-item-note', dir: 'auto' },
+                    item.note)
+                : null))
+        : h('span', { class: 'song-card-main' },
+            h('span', { class: 'song-card-title' },
+              '(song no longer in library)'),
+            item.note
+              ? h('span', { class: 'song-card-sub live-item-note', dir: 'auto' },
+                  item.note)
+              : null);
+      const move = (dir) => () => {
+        const ids = movedIds(items, index, dir);
+        if (!ids) return;
+        mutate(
+          () => client.reorder(setId, snapshot.set.version, ids),
+          { conflictOk: true },
+        );
+      };
+      return h('div', { class: 'song-card playlist-item live-item' },
+        titleNode,
+        h('span', { class: 'live-item-controls' },
+          song && ctx.showChords !== false ? keyStepper(item, song) : null,
+          h('button', {
+            type: 'button', class: 'btn btn-small btn-ghost live-move-btn',
+            disabled: readOnly || index === 0,
+            'aria-label': 'Move up', title: 'Move up', onclick: move(-1),
+          }, '↑'),
+          h('button', {
+            type: 'button', class: 'btn btn-small btn-ghost live-move-btn',
+            disabled: readOnly || index === items.length - 1,
+            'aria-label': 'Move down', title: 'Move down', onclick: move(1),
+          }, '↓'),
+          h('button', {
+            type: 'button', class: 'btn btn-small btn-ghost',
+            disabled: readOnly,
+            'aria-label': item.note ? 'Edit note' : 'Add note',
+            title: item.note ? 'Edit note' : 'Add note',
+            onclick: async () => {
+              const note = await promptText({
+                title: 'Song note',
+                label: 'Note (shown under the title for everyone)',
+                value: item.note || '',
+                multiline: true,
+              });
+              if (note === null) return;
+              mutate(() => client.updateItem(item.id, {
+                note: note.trim() ? note.trim() : null,
+              }));
+            },
+          }, '📝'),
+          h('button', {
+            type: 'button', class: 'playlist-remove-btn',
+            disabled: readOnly,
+            'aria-label': 'Remove from live set',
+            title: 'Remove from live set',
+            onclick: async () => {
+              const ok = await confirmDialog({
+                title: 'Remove song?',
+                message: `Remove «${song?.title || 'this song'}» from “${snapshot.set.name}” for everyone?`,
+                confirmLabel: 'Remove',
+                danger: true,
+              });
+              if (ok) mutate(() => client.deleteItem(item.id));
+            },
+          }, '✕'),
+        ),
+      );
+    }));
+  }
+
+  function renderMembers() {
+    const members = snapshot?.members || [];
+    membersEl.replaceChildren(
+      h('h2', { class: 'live-section-title' },
+        `Band in this set (${members.length})`),
+      h('div', { class: 'live-member-list' },
+        ...members.map((member) => {
+          const isMe = String(member.user_id) === myId;
+          const owner = String(member.user_id) === String(snapshot.set.owner_id);
+          return h('div', { class: 'live-member-row' },
+            avatarEl(member),
+            h('span', { class: 'live-member-name', dir: 'auto' },
+              personLabel(member)),
+            owner ? h('span', { class: 'badge badge-role' }, 'Owner') : null,
+            isMe ? h('span', { class: 'hint' }, 'you') : null,
+            isOwner() && !isMe && !readOnly
+              ? h('button', {
+                  type: 'button', class: 'btn btn-small btn-ghost',
+                  'aria-label': `Remove ${personLabel(member)} from this set`,
+                  onclick: async () => {
+                    const ok = await confirmDialog({
+                      title: 'Remove member?',
+                      message: `Remove ${personLabel(member)} from “${snapshot.set.name}”? They will no longer see or edit this set.`,
+                      confirmLabel: 'Remove',
+                      danger: true,
+                    });
+                    if (ok) {
+                      mutate(() => client.removeMember(setId, member.user_id));
+                    }
+                  },
+                }, 'Remove')
+              : null,
+          );
+        })),
+      isOwner() && !readOnly
+        ? h('p', { class: 'hint' },
+            'Only you can add or remove people. Everyone in the set can edit the songs.')
+        : null,
+    );
+  }
+
+  function renderActions() {
+    if (!snapshot || gone) {
+      actionsEl.replaceChildren();
+      return;
+    }
+    const buttons = [
+      h('button', {
+        type: 'button', class: 'btn btn-primary', disabled: readOnly,
+        onclick: addSongDialog,
+      }, '+ Add song'),
+    ];
+    if (isOwner()) {
+      buttons.push(
+        h('button', {
+          type: 'button', class: 'btn', disabled: readOnly,
+          onclick: addMemberDialog,
+        }, '+ Add member'),
+        h('button', {
+          type: 'button', class: 'btn', disabled: readOnly,
+          onclick: async () => {
+            const name = await promptText({
+              title: 'Rename live set',
+              label: 'Live set name',
+              value: snapshot.set.name,
+            });
+            if (name && name.trim() && name.trim() !== snapshot.set.name) {
+              mutate(() => client.renameSet(setId, name.trim()));
+            }
+          },
+        }, 'Rename'),
+        h('button', {
+          type: 'button', class: 'btn btn-danger-text', disabled: readOnly,
+          onclick: async () => {
+            const ok = await confirmDialog({
+              title: 'Delete live set?',
+              message: `Delete “${snapshot.set.name}” for everyone? The songs stay in the library.`,
+              confirmLabel: 'Delete live set',
+              danger: true,
+            });
+            if (!ok || busy) return;
+            busy = true;
+            try {
+              await client.deleteSet(setId);
+              cacheClear(liveSnapshotCacheKey(myId, setId));
+              if (accountStillMine()) ctx.navigate('#/live');
+            } catch (err) {
+              setStatus(errorText(err, 'Could not delete live set'));
+            } finally {
+              busy = false;
+            }
+          },
+        }, 'Delete set'),
+      );
+    } else {
+      buttons.push(h('button', {
+        type: 'button', class: 'btn', disabled: readOnly,
+        onclick: async () => {
+          const ok = await confirmDialog({
+            title: 'Leave live set?',
+            message: `Leave “${snapshot.set.name}”? The owner can add you back.`,
+            confirmLabel: 'Leave',
+            danger: true,
+          });
+          if (!ok || busy) return;
+          busy = true;
+          try {
+            await client.removeMember(setId, myId);
+            cacheClear(liveSnapshotCacheKey(myId, setId));
+            if (accountStillMine()) ctx.navigate('#/live');
+          } catch (err) {
+            setStatus(errorText(err, 'Could not leave live set'));
+          } finally {
+            busy = false;
+          }
+        },
+      }, 'Leave set'));
+    }
+    actionsEl.replaceChildren(...buttons);
+  }
+
+  function renderSnapshot() {
+    if (!snapshot) return;
+    titleEl.textContent = snapshot.set.name || '(untitled live set)';
+    renderPresence();
+    renderActions();
+    renderItems();
+    renderMembers();
+  }
+
+  function showGone() {
+    gone = true;
+    if (closeRealtime) closeRealtime();
+    titleEl.textContent = 'Live Set';
+    presenceEl.replaceChildren();
+    actionsEl.replaceChildren();
+    itemsEl.replaceChildren(h('p', { class: 'empty-note' },
+      'This live set is gone, or you are no longer a member.'));
+    membersEl.replaceChildren();
+    setStatus('');
+  }
+
+  function showOfflineCopy() {
+    if (!accountStillMine()) return false;
+    const cached = cacheRead(liveSnapshotCacheKey(myId, setId));
+    // Re-sanitize on read and verify it is this set: the offline
+    // screen must never show a band list or member emails, whatever
+    // ended up in storage.
+    const offline = cacheableLiveSnapshot(cached?.snapshot);
+    if (offline && String(offline.set.id) === String(setId)) {
+      snapshot = offline;
+      readOnly = true;
+      renderSnapshot();
+      setStatus(
+        `Offline — read-only copy saved ${fmtWhen(cached.savedAt)}. ` +
+        'Changes need a connection; nothing here will be uploaded.');
+      return true;
+    }
+    return false;
+  }
+
+  async function refetch({ quiet = false } = {}) {
+    if (gone || !accountStillMine()) return;
+    // Sequencing: only the latest refetch for this set may apply.
+    // Poll, realtime, visibility and post-mutation refetches overlap
+    // freely; a superseded one (or one whose account signed out /
+    // changed mid-flight, which also invalidates every token via
+    // purgeLiveSetCaches) renders and caches nothing.
+    const key = snapshotRequestKey(setId);
+    const token = liveRequests.begin(key);
+    const stillCurrent = () =>
+      liveRequests.isLatest(key, token) && accountStillMine();
+    try {
+      const fresh = await client.fetchSnapshot(setId);
+      if (!stillCurrent()) return;
+      if (!fresh) {
+        // Server answered: set deleted or membership removed. (An
+        // absent/older payload inside applySnapshot never does this;
+        // only an explicit empty result from the server does.)
+        cacheClear(liveSnapshotCacheKey(myId, setId));
+        showGone();
+        return;
+      }
+      const applied = applySnapshot(snapshot, fresh);
+      const changed = applied !== snapshot;
+      snapshot = applied;
+      if (readOnly) {
+        readOnly = false;
+        renderSnapshot();
+        setStatus('Back online — live again ✓');
+      } else if (changed) {
+        renderSnapshot();
+        if (!quiet) setStatus('');
+      }
+      // Cache under THIS account's key, stripped of band/emails.
+      // Never overwrite a newer cached copy (another tab may have
+      // saved a later version while this fetch was in flight).
+      const cacheKey = liveSnapshotCacheKey(myId, setId);
+      const existing = cacheRead(cacheKey);
+      if (!(Number(existing?.snapshot?.set?.version) >
+          Number(applied?.set?.version))) {
+        cacheWrite(cacheKey, {
+          savedAt: new Date().toISOString(),
+          snapshot: cacheableLiveSnapshot(applied),
+        });
+      }
+      ensureRealtime();
+    } catch (err) {
+      if (!stillCurrent() || err?.code === 'live_set_superseded') return;
+      if (!snapshot) {
+        if (!showOfflineCopy()) {
+          setStatus(errorText(err, 'Could not load this live set'));
+          itemsEl.replaceChildren(h('p', { class: 'empty-note' },
+            'Check your connection and try again.'));
+        }
+      } else if (!navigator.onLine) {
+        readOnly = true;
+        renderSnapshot();
+        setStatus('Offline — read-only. Changes need a connection.');
+      }
+      // Transient failure with a snapshot on screen: keep showing it;
+      // the next poll/realtime bump retries. Never blank the set.
+    }
+  }
+
+  function scheduleRefetch() {
+    if (refetchTimer) return;
+    refetchTimer = setTimeout(() => {
+      refetchTimer = null;
+      refetch({ quiet: true });
+    }, 250);
+  }
+
+  /** One mutation at a time; always refetch after (win or lose) so
+   *  the screen shows server truth, guarded by version. */
+  async function mutate(fn, { conflictOk = false } = {}) {
+    if (busy || readOnly || gone || !accountStillMine()) return;
+    busy = true;
+    setStatus('Saving…');
+    try {
+      await fn();
+      setStatus('');
+    } catch (err) {
+      setStatus(errorText(err, 'Could not save that change'));
+      if (!conflictOk && /version_conflict/.test(String(err?.message || ''))) {
+        setStatus('Someone else just changed this set — refreshed to the latest.');
+      }
+    } finally {
+      busy = false;
+      await refetch({ quiet: true });
+    }
+  }
+
+  async function addSongDialog() {
+    if (readOnly || gone) return;
+    const search = h('input', {
+      class: 'field-input', type: 'text', dir: 'auto',
+      placeholder: 'Search title or lyrics…',
+      'aria-label': 'Search songs to add',
+    });
+    const list = h('div', { class: 'picker-list' });
+    let closeModal = () => {};
+    const renderList = () => {
+      const all = searchSongs(ctx.library?.songs || [], search.value);
+      const results = all.slice(0, 30);
+      list.replaceChildren(...results.map(({ song }) => {
+        const count = (snapshot?.items || [])
+          .filter((i) => String(i.song_id) === String(song.id)).length;
+        return h('button', {
+          type: 'button', class: 'picker-item',
+          onclick: () => {
+            closeModal(null);
+            mutate(async () => {
+              // Position = end of set; if someone added at the same
+              // moment (unique position), refetch and retry once.
+              for (let attemptNo = 0; attemptNo < 2; attemptNo++) {
+                const items = snapshot?.items || [];
+                const position = items.length
+                  ? Math.max(...items.map((i) => Number(i.position) || 0)) + 1
+                  : 0;
+                try {
+                  await client.addItem(setId, song.id, position, myId);
+                  return;
+                } catch (err) {
+                  if (attemptNo === 0 && (err?.status === 409 ||
+                      /duplicate|unique/i.test(String(err?.message || '')))) {
+                    // Through refetch(), not a bare fetchSnapshot:
+                    // sequencing + account guards decide what applies.
+                    await refetch({ quiet: true });
+                    continue;
+                  }
+                  throw err;
+                }
+              }
+            });
+          },
+        },
+          h('span', { class: 'picker-item-title', dir: 'auto' },
+            song.title || '(untitled)'),
+          count
+            ? h('span', { class: 'hint picker-item-meta' },
+                `already in set ×${count}`)
+            : ctx.showChords === false || !song.originalKey
+              ? null
+              : h('span', { class: 'key-chip' },
+                  normalizeKey(song.originalKey)),
+        );
+      }));
+      if (!results.length) {
+        list.append(h('p', { class: 'hint' }, 'No songs match.'));
+      }
+      if (all.length > results.length) {
+        list.append(h('p', { class: 'hint picker-cap-hint' },
+          search.value.trim()
+            ? `Showing first ${results.length} of ${all.length} — keep typing to narrow it down`
+            : `Showing first ${results.length} — type to search`));
+      }
+    };
+    search.addEventListener('input', renderList);
+    renderList();
+    await openModal({
+      title: `Add song to “${snapshot?.set?.name || 'live set'}”`,
+      body: h('div', {}, field('Search', search), list),
+      actions: [{ label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) }],
+      onOpen: (close) => { closeModal = close; },
+    });
+  }
+
+  async function addMemberDialog() {
+    if (readOnly || gone || !isOwner()) return;
+    const search = h('input', {
+      class: 'field-input', type: 'search', dir: 'auto',
+      placeholder: 'Search name or email…',
+      'aria-label': 'Search band members to add',
+    });
+    const list = h('div', { class: 'picker-list' });
+    let closeModal = () => {};
+    let band = snapshot?.band || [];
+    const renderList = () => {
+      const memberIds = new Set(
+        (snapshot?.members || []).map((m) => String(m.user_id)));
+      const query = search.value.trim().toLowerCase();
+      const candidates = band.filter((person) =>
+        !memberIds.has(String(person.id)) &&
+        (!query ||
+          String(person.display_name || '').toLowerCase().includes(query) ||
+          String(person.email || '').toLowerCase().includes(query)));
+      list.replaceChildren(...candidates.map((person) =>
+        h('button', {
+          type: 'button', class: 'picker-item',
+          onclick: () => {
+            closeModal(null);
+            mutate(() => client.addMember(setId, person.id));
+          },
+        },
+          avatarEl(person),
+          h('span', { class: 'picker-item-title', dir: 'auto' },
+            personLabel(person)),
+          person.display_name && person.email
+            ? h('span', { class: 'hint picker-item-meta' }, person.email)
+            : null,
+        )));
+      if (!candidates.length) {
+        list.append(h('p', { class: 'hint' },
+          band.length
+            ? 'Everyone with an account is already in this set (or no one matches).'
+            : 'No band accounts found yet — they need to sign in once first.'));
+      }
+    };
+    search.addEventListener('input', renderList);
+    renderList();
+    // Refresh the picker source in case someone just signed up.
+    client.listBand().then((fresh) => {
+      if (accountStillMine() && Array.isArray(fresh) && fresh.length) {
+        band = fresh;
+        renderList();
+      }
+    }).catch(() => { /* keep snapshot band */ });
+    await openModal({
+      title: 'Add member',
+      body: h('div', {},
+        h('p', { class: 'hint' },
+          'They will be able to see and edit this set straight away.'),
+        field('Search', search), list),
+      actions: [{ label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) }],
+      onOpen: (close) => { closeModal = close; },
+    });
+  }
+
+  function ensureRealtime() {
+    if (closeRealtime || gone || !snapshot || !accountStillMine()) return;
+    const me = (snapshot.members || [])
+      .find((m) => String(m.user_id) === myId) || {};
+    const profile = ctx.account.state.profile || {};
+    closeRealtime = connectLiveRealtime(ctx, {
+      setId,
+      self: {
+        id: myId,
+        name: me.display_name || profile.display_name || profile.email || '',
+        avatar_url: me.avatar_url || profile.avatar_url || '',
+      },
+      onChange: () => { if (accountStillMine()) scheduleRefetch(); },
+      onPresence: (entries) => {
+        if (!accountStillMine()) return;
+        presence = entries;
+        renderPresence();
+      },
+      onStatus: (status) => {
+        if (!accountStillMine()) return;
+        if (status === 'presence-unavailable') {
+          presenceUnavailable = true;
+          renderPresence();
+        }
+      },
+    });
+  }
+
+  refetch();
+  // Poll fallback: every 5s while visible, check the version row and
+  // refetch the whole set only when it moved (or we have nothing).
+  // Also the cleanup watchdog: leaving the view closes the socket.
+  let wasConnected = false;
+  const pollTimer = setInterval(async () => {
+    if (!wrap.isConnected) {
+      if (wasConnected) {
+        clearInterval(pollTimer);
+        clearTimeout(refetchTimer);
+        if (closeRealtime) closeRealtime();
+      }
+      return;
+    }
+    wasConnected = true;
+    if (gone || !accountStillMine() ||
+        document.visibilityState !== 'visible' || !navigator.onLine) {
+      return;
+    }
+    if (!snapshot || readOnly) {
+      refetch({ quiet: true });
+      return;
+    }
+    // Capture the refetch sequence: if a refetch started (or the
+    // account changed) while this version check was in flight, its
+    // answer is stale and must not declare the set gone.
+    const seqAtStart = liveRequests.current(snapshotRequestKey(setId));
+    try {
+      const row = await client.getSet(setId);
+      if (!accountStillMine() ||
+          liveRequests.current(snapshotRequestKey(setId)) !== seqAtStart) {
+        return;
+      }
+      if (!row) {
+        cacheClear(liveSnapshotCacheKey(myId, setId));
+        showGone();
+      } else if (Number(row.version) > Number(snapshot.set.version)) {
+        scheduleRefetch();
+      }
+    } catch {
+      /* transient — next poll retries; realtime may still deliver */
+    }
+  }, 5000);
+  // Returning to the tab: catch up immediately (also refreshes
+  // member names/avatars, which do not bump the version).
+  const onVisible = () => {
+    if (document.visibilityState === 'visible' && wrap.isConnected && !gone) {
+      refetch({ quiet: true });
+    }
+  };
+  document.addEventListener('visibilitychange', onVisible);
+  const visibilityCleanup = setInterval(() => {
+    if (wasConnected && !wrap.isConnected) {
+      document.removeEventListener('visibilitychange', onVisible);
+      clearInterval(visibilityCleanup);
+    }
+  }, 5000);
+
+  return wrap;
+}

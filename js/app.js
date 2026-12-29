@@ -8,6 +8,8 @@
 //   #/review                (editor/admin — needs-review queue)
 //   #/people                (admin only — role management)
 //   #/activity              (editor own / admin all — audit log)
+//   #/live                  (signed-in — Live Sets the band edits together)
+//   #/live/:id              (one live set; members only, RLS-enforced)
 //   #/import-playlist?d=…   (shared playlist link — save as new playlist)
 
 import { h, openModal, confirmDialog, field, overflowMenu, isModalOpen } from './ui.js';
@@ -86,6 +88,7 @@ import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagin
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
+import { liveSetsView, liveSetDetailView, purgeLiveSetCaches } from './live-set.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -149,6 +152,9 @@ function clearListScroll() {
 }
 
 const accountRole = () => account?.role || null;
+// Signed in (including 'unavailable' with a kept session, so the
+// read-only offline Live Set copy stays reachable). Guests: no user.
+const isSignedIn = () => Boolean(account?.userId());
 // Role-based permissions are the only editing gate: signed-out users and
 // viewers are never offered edit controls, and the Edge Function
 // re-checks the role server-side for every queued operation.
@@ -438,6 +444,9 @@ const ctx = {
   get library() {
     return library;
   },
+  get account() {
+    return account;
+  },
   get dirty() {
     return dirty;
   },
@@ -589,6 +598,18 @@ async function loadAll() {
   // client (handles ?code= sign-in callback, restores session) in the
   // background and re-render the header/sidebar when its state lands.
   account = createAccountClient(config);
+  // Last account userId seen by the change handler below; lets it
+  // tell a session restore (null -> user: keep that user's scoped
+  // Live Set offline cache, purge everyone else's + legacy keys)
+  // apart from sign-out / account change (user -> null/other:
+  // purge ALL Live Set caches).
+  let lastAccountUserId = null;
+  if (!account.enabled) {
+    // Live Set can never render without accounts; its offline
+    // caches (including legacy unscoped ones) have no business
+    // staying on the device.
+    purgeLiveSetCaches();
+  }
   if (account.enabled) {
     playlistSync = createPlaylistSync({
       account,
@@ -602,6 +623,31 @@ async function loadAll() {
       onStatus: () => renderHeader(),
     });
     account.onChange(() => {
+      const nextUserId = account.userId() ? String(account.userId()) : null;
+      const prevUserId = lastAccountUserId;
+      lastAccountUserId = nextUserId;
+      // Live Set offline-cache privacy, BEFORE any re-render so the
+      // next view cannot read the previous account's copy:
+      // - sign-out or account change (prev user -> null/other):
+      //   purge every live cache and invalidate in-flight fetches.
+      // - session restore / sign-in (null -> user): keep only this
+      //   user's scoped keys; purge legacy + other accounts' keys.
+      // - confirmed guest (null -> null, e.g. dead refresh token):
+      //   purge everything — nobody is signed in to own a copy.
+      if (prevUserId && prevUserId !== nextUserId) {
+        purgeLiveSetCaches();
+      } else if (nextUserId) {
+        purgeLiveSetCaches({ keepUserId: nextUserId });
+      } else {
+        purgeLiveSetCaches();
+      }
+      // Signed out while looking at a live set/list: leave the live
+      // view immediately (render() below also gates the route, but
+      // the hash must not keep pointing at the previous account's
+      // set for the next person who signs in on this device).
+      if (!nextUserId && currentRoute().parts[0] === 'live') {
+        location.hash = '#/';
+      }
       render();
       // Signed in: pull/push playlists; signed out: back to local-only.
       playlistSync.accountChanged();
@@ -1070,7 +1116,9 @@ function renderHeader() {
           ? 'people'
           : parts[0] === 'activity'
             ? 'activity'
-            : 'library';
+            : parts[0] === 'live'
+              ? 'live'
+              : 'library';
   const admin = canAdminTools();
   const closeSidebar = () => {
     if (!sidebarOpen) return;
@@ -1202,6 +1250,9 @@ function renderHeader() {
               { class: 'sidebar-nav', 'aria-label': 'Main' },
               navItem('#/', 'Library', section === 'library'),
               navItem('#/playlists', 'Playlists', section === 'playlists'),
+              isSignedIn()
+                ? navItem('#/live', 'Live Set', section === 'live')
+                : null,
               canReview()
                 ? navItem(
                     '#/review',
@@ -2557,6 +2608,19 @@ function render() {
       canRevert: isRoleAdmin(),
       onReverted: () => reloadLibraryFromSource(),
     });
+  }
+  else if (parts[0] === 'live' && isSignedIn()) {
+    // Live Set gets its own narrow ctx: account REST/realtime, the
+    // library for titles/search, chord visibility, navigation. It
+    // never receives playlist state or playlist-sync (isolation).
+    const liveCtx = {
+      account,
+      library,
+      showChords: showChords(),
+      navigate: ctx.navigate,
+      openSong: ctx.openSong,
+    };
+    view = parts[1] ? liveSetDetailView(liveCtx, parts[1]) : liveSetsView(liveCtx);
   }
   else if (parts[0] === 'import-playlist') view = importPlaylistView(params);
   else view = libraryView();

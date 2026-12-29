@@ -234,11 +234,23 @@ export function createAccountClient(config, deps = {}) {
   }
 
   async function fetchProfile(session) {
-    const rows = await authFetch(
-      `/rest/v1/profiles?id=eq.${encodeURIComponent(session.user?.id || '')}&select=id,email,display_name,role`,
-      { token: session.access_token },
-    );
-    return Array.isArray(rows) && rows[0] ? rows[0] : null;
+    const id = encodeURIComponent(session.user?.id || '');
+    try {
+      const rows = await authFetch(
+        `/rest/v1/profiles?id=eq.${id}&select=id,email,display_name,role,avatar_url`,
+        { token: session.access_token },
+      );
+      return Array.isArray(rows) && rows[0] ? rows[0] : null;
+    } catch {
+      // avatar_url arrives with supabase/live-set.sql; before that SQL
+      // is applied the column does not exist, and sign-in must keep
+      // working exactly as before (profile without an avatar).
+      const rows = await authFetch(
+        `/rest/v1/profiles?id=eq.${id}&select=id,email,display_name,role`,
+        { token: session.access_token },
+      );
+      return Array.isArray(rows) && rows[0] ? rows[0] : null;
+    }
   }
 
   async function adoptSession(session) {
@@ -280,6 +292,35 @@ export function createAccountClient(config, deps = {}) {
     get state() { return state; },
     get role() { return state.profile ? normalizeRole(state.profile.role) : null; },
     userId() { return state.user?.id || state.profile?.id || null; },
+    // Live Set realtime (raw Phoenix WebSocket in live-set.js) needs
+    // the project URL + publishable key to build its socket URL.
+    get supabaseUrl() { return base; },
+    get anonKey() { return anonKey; },
+    /** Fresh access token for the realtime join, refreshing if stale.
+     *  Resolves null when signed out / accounts disabled. */
+    async accessToken() {
+      if (!enabled) return null;
+      let session = loadSession();
+      if (!session) return null;
+      if (!sessionFresh(session)) {
+        try {
+          session = await refreshSession(session);
+          storeSession(session);
+        } catch {
+          return session.access_token || null;
+        }
+      }
+      return session.access_token || null;
+    },
+    /** Merge a profile edit into local state without notifying
+     *  listeners (a notify re-renders the whole route; the Live Set
+     *  view already shows the saved values). Sidebar catches up on
+     *  its next render. */
+    setProfileLocal(patch) {
+      if (state.profile && patch && typeof patch === 'object') {
+        state = { ...state, profile: { ...state.profile, ...patch } };
+      }
+    },
 
     /**
      * Authenticated PostgREST call (playlist sync). Refreshes a stale
