@@ -19,7 +19,7 @@
 //   an update finishes installing); install also skipWaiting()s, and
 //   activate claims clients, so updates apply without a manual reload.
 
-const CACHE_VERSION = 'v88';
+const CACHE_VERSION = 'v89';
 const CACHE = `tarneema-${CACHE_VERSION}`;
 
 const SHELL = [

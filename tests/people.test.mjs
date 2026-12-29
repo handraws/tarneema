@@ -119,3 +119,13 @@ test('people wiring: menu, dialogs, callOp, protections in source', () => {
   assert.match(sql, /'set-name'/);
   assert.match(sql, /Admin accounts are protected/);
 });
+
+test('people card: no inline role select/pill, clean layout classes', () => {
+  const people = fs.readFileSync(new URL('../js/people.js', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../css/app.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(people, /people-role-select/);
+  assert.match(people, /people-email/);
+  assert.match(people, /people-meta/);
+  assert.match(css, /\.people-email \{[^}]*text-overflow: ellipsis/);
+  assert.match(css, /\.people-card \{[^}]*flex-wrap: nowrap/);
+});

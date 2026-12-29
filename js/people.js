@@ -17,6 +17,7 @@
 
 import { h, confirmDialog, openModal, field, overflowMenu } from './ui.js';
 import { roleLabel } from './account.js';
+import { avatarEl } from './live-set.js';
 
 
 async function restProfiles(account) {
@@ -429,43 +430,6 @@ export function peopleView(ctx) {
       String(person.email || '').toLowerCase().includes(query));
     listEl.replaceChildren(...shown.map((person) => {
       const menu = personMenuState(person, ctx.currentUserId);
-      const locked = person.role === 'admin';
-      const select = h('select', {
-        class: 'filter-select people-role-select',
-        'aria-label': `Role for ${label(person)}`,
-        disabled: locked,
-      });
-      if (locked) {
-        select.append(h('option', { value: 'admin', selected: true }, 'Admin'));
-      } else {
-        for (const role of ASSIGNABLE_ROLES) {
-          const option = h('option', { value: role }, roleLabel(role));
-          if (person.role === role) option.selected = true;
-          select.append(option);
-        }
-      }
-      select.addEventListener('change', async () => {
-        const nextRole = select.value;
-        const previousRole = person.role;
-        const ok = await confirmDialog({
-          title: 'Change role?',
-          message:
-            `Make ${label(person)} a ${roleLabel(nextRole)}? ` +
-            'It takes effect on their next save.',
-          confirmLabel: `Make ${roleLabel(nextRole)}`,
-          cancelLabel: 'Cancel',
-        });
-        if (!ok) {
-          select.value = previousRole;
-          return;
-        }
-        try {
-          await applyRole(person, nextRole);
-        } catch (err) {
-          select.value = previousRole;
-          statusEl.textContent = peopleOpError(err, 'change role');
-        }
-      });
       const protectedReason = menu.isSelf
         ? 'You cannot do this to your own account here'
         : 'Admin accounts are protected';
@@ -501,18 +465,18 @@ export function peopleView(ctx) {
         },
       ], { ariaLabel: `Options for ${label(person)}` });
       return h('div', { class: 'song-card people-card' },
-        h('span', { class: 'song-card-main' },
-          h('span', { class: 'song-card-title', dir: 'auto' }, label(person)),
-          h('span', { class: 'song-card-sub' },
-            [
-              person.displayName && person.email ? person.email : null,
-              menu.isSelf ? 'you' : null,
-              `joined ${fmtDate(person.joinedAt)}`,
-              `last active ${fmtDate(person.lastActiveAt)}`,
-              `${person.songsAdded || 0} added · ${person.songsEdited || 0} edited`,
-            ].filter(Boolean).join(' · '))),
-        h('span', { class: 'badge badge-role' }, roleLabel(person.role)),
-        select,
+        avatarEl({ display_name: person.displayName, email: person.email, avatar_url: person.avatarUrl }, 'live-avatar people-avatar'),
+        h('span', { class: 'song-card-main people-main' },
+          h('span', { class: 'people-name-row' },
+            h('span', { class: 'song-card-title people-name', dir: 'auto' }, label(person)),
+            h('span', { class: 'people-role' }, roleLabel(person.role)),
+            menu.isSelf ? h('span', { class: 'people-you' }, 'you') : null),
+          person.displayName && person.email
+            ? h('span', { class: 'people-email', dir: 'ltr', title: person.email }, person.email)
+            : null,
+          h('span', { class: 'people-meta' },
+            `Joined ${fmtDate(person.joinedAt)} · Last active ${fmtDate(person.lastActiveAt)} · ` +
+            `${person.songsAdded || 0} added · ${person.songsEdited || 0} edited`)),
         actions,
       );
     }));
