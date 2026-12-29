@@ -54,9 +54,20 @@ const GH_PATH = Deno.env.get("GITHUB_LIBRARY_PATH") ?? "data/library.json";
 
 const ALLOWED_ORIGINS = new Set([
   "https://handraws.github.io",
+  "https://tarneema-staging.pages.dev",
   "http://localhost:8000",
   "http://127.0.0.1:8000",
 ]);
+// Cloudflare Pages branch/commit previews for the staging project only,
+// e.g. https://live-set.tarneema-staging.pages.dev. Anchored, single
+// label, https only — lookalikes (evil-tarneema-staging.pages.dev,
+// x.tarneema-staging.pages.dev.evil.com, nested labels) do not match.
+const STAGING_PREVIEW_ORIGIN =
+  /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.tarneema-staging\.pages\.dev$/;
+
+function isAllowedOrigin(origin: string): boolean {
+  return ALLOWED_ORIGINS.has(origin) || STAGING_PREVIEW_ORIGIN.test(origin);
+}
 
 const ROLES = ["viewer", "contributor", "editor", "admin"];
 const OP_MIN_ROLE: Record<string, string> = {
@@ -92,7 +103,7 @@ type Json = Record<string, unknown>;
 function corsHeaders(req: Request): Record<string, string> {
   const origin = req.headers.get("origin") ?? "";
   return {
-    "Access-Control-Allow-Origin": ALLOWED_ORIGINS.has(origin)
+    "Access-Control-Allow-Origin": isAllowedOrigin(origin)
       ? origin
       : "https://handraws.github.io",
     "Access-Control-Allow-Headers":

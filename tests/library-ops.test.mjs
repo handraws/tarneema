@@ -267,3 +267,34 @@ test('Edge Function: delete-user/change-email guards + audit', () => {
   const libraryOps = fn.match(/const LIBRARY_OPS = new Set\(\[([\s\S]*?)\]\);/)[1];
   assert.doesNotMatch(libraryOps, /delete-user|change-email/);
 });
+
+test('Edge Function CORS: prod, localhost, staging previews only', () => {
+  const fn = read('supabase/functions/library-ops/index.ts');
+  const m = fn.match(/const STAGING_PREVIEW_ORIGIN =\s*\n?\s*(\/.+\/);/);
+  assert.ok(m, 'staging preview regex present');
+  const re = eval(m[1]); // eslint-disable-line no-eval -- regex literal from source
+  const exact = new Set([...fn.matchAll(/"(https?:\/\/[^"]+)"/g)].map((x) => x[1])
+    .filter((o) => o.includes('github.io') || o.includes('localhost') ||
+      o.includes('127.0.0.1') || o === 'https://tarneema-staging.pages.dev'));
+  const allowed = (o) => exact.has(o) || re.test(o);
+  for (const o of [
+    'https://handraws.github.io',
+    'http://localhost:8000',
+    'http://127.0.0.1:8000',
+    'https://tarneema-staging.pages.dev',
+    'https://live-set.tarneema-staging.pages.dev',
+    'https://97a64945.tarneema-staging.pages.dev',
+  ]) assert.equal(allowed(o), true, o);
+  for (const o of [
+    'https://evil-tarneema-staging.pages.dev',
+    'https://x.tarneema-staging.pages.dev.evil.com',
+    'https://a.b.tarneema-staging.pages.dev',
+    'http://live-set.tarneema-staging.pages.dev',
+    'https://live-set.tarneema-staging.pages.dev:8443',
+    'https://tarneema-staging.pages.dev.evil.com',
+    'https://handraws.github.io.evil.com',
+    'https://evil.com',
+    '',
+  ]) assert.equal(allowed(o), false, o || '(empty)');
+  assert.match(fn, /isAllowedOrigin\(origin\)/);
+});
