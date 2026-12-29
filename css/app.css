@@ -1511,3 +1511,6 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .live-item-controls { display: inline-flex; align-items: center; gap: 0.3rem; flex-wrap: wrap; margin-inline-start: auto; }
 .live-move-btn { min-width: 40px; min-height: 40px; font-size: 1.05rem; }
 .live-item-note { overflow-wrap: anywhere; }
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.profile-photo-actions{display:flex;gap:.5rem;flex-wrap:wrap}
+.picker-item:disabled{opacity:.45;cursor:default}

@@ -658,7 +658,7 @@ function connectLiveRealtime(ctx, { setId, self, onChange, onPresence, onStatus 
         payload: {
           config: {
             broadcast: { ack: false, self: false },
-            presence: { key: self.id },
+            presence: { key: self.id, enabled: true },
             private: true,
           },
           access_token: token,
@@ -708,6 +708,8 @@ function connectLiveRealtime(ctx, { setId, self, onChange, onPresence, onStatus 
           } else {
             // Private presence denied (policies not applied yet, or
             // not a member): no public fallback, polling carries on.
+            console.warn('Live Set presence join denied:',
+              msg.payload?.response || msg.payload);
             onStatus('presence-unavailable');
           }
         } else if (msg.ref === dbJoinRef) {
@@ -1395,6 +1397,8 @@ export function liveSetDetailView(ctx, setId) {
           .filter((i) => String(i.song_id) === String(song.id)).length;
         return h('button', {
           type: 'button', class: 'picker-item',
+          disabled: count > 0,
+          'aria-disabled': count > 0 ? 'true' : undefined,
           onclick: () => {
             closeModal(null);
             mutate(async () => {
@@ -1409,6 +1413,9 @@ export function liveSetDetailView(ctx, setId) {
                   await client.addItem(setId, song.id, position, myId);
                   return;
                 } catch (err) {
+                  if (/live_set_items_set_song_key/.test(String(err?.message || ''))) {
+                    throw new Error('That song is already in this set.');
+                  }
                   if (attemptNo === 0 && (err?.status === 409 ||
                       /duplicate|unique/i.test(String(err?.message || '')))) {
                     // Through refetch(), not a bare fetchSnapshot:
@@ -1426,7 +1433,7 @@ export function liveSetDetailView(ctx, setId) {
             song.title || '(untitled)'),
           count
             ? h('span', { class: 'hint picker-item-meta' },
-                `already in set ×${count}`)
+                'Already in set')
             : ctx.showChords === false || !song.originalKey
               ? null
               : h('span', { class: 'key-chip' },

@@ -162,8 +162,8 @@ export function needsDisplayName(state) {
 
 /**
  * Profile form validation (sidebar Profile dialog + the required
- * name prompt share it): name is required, photo URL is optional
- * and must be http(s) when given (mirrors the avatar_url check
+ * name prompt share it): name is required; avatarUrl is the public
+ * URL of an uploaded photo (mirrors the avatar_url check
  * constraint in supabase/live-set.sql). Returns the trimmed values
  * to save, or a friendly message.
  */
@@ -179,7 +179,7 @@ export function validateProfileInput({ displayName, avatarUrl } = {}) {
   if (avatar && !(/^https?:\/\/\S+$/.test(avatar) && avatar.length <= 2048)) {
     return {
       ok: false,
-      message: 'Photo URL must start with https:// (or be empty).',
+      message: 'That photo could not be saved.',
     };
   }
   return { ok: true, displayName: name, avatarUrl: avatar };

@@ -513,6 +513,49 @@ create policy live_set_items_delete_member on public.live_set_items
   for delete to authenticated
   using (public.is_live_set_member(set_id) or public.is_live_set_owner(set_id));
 
+
+-- One copy of a song per set (Andrew, staging feedback). Dedupe any
+-- existing rows first (keep earliest position) so the index can build
+-- on a set that already contains duplicates.
+delete from public.live_set_items i
+ using public.live_set_items j
+ where i.set_id = j.set_id and i.song_id = j.song_id
+   and (i.position, i.created_at, i.id) > (j.position, j.created_at, j.id);
+create unique index if not exists live_set_items_set_song_key
+  on public.live_set_items (set_id, song_id);
+
+-- ---------------------------------------------------------------------------
+-- Avatar storage: public-read bucket, own-folder write. Path is
+-- <user-id>/avatar.jpg; profiles.avatar_url holds the public URL.
+-- ---------------------------------------------------------------------------
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('avatars', 'avatars', true, 1048576,
+        array['image/jpeg', 'image/png', 'image/webp'])
+on conflict (id) do update
+  set public = true, file_size_limit = 1048576,
+      allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp'];
+
+drop policy if exists avatars_public_read on storage.objects;
+create policy avatars_public_read on storage.objects
+  for select to public using (bucket_id = 'avatars');
+drop policy if exists avatars_own_insert on storage.objects;
+create policy avatars_own_insert on storage.objects
+  for insert to authenticated
+  with check (bucket_id = 'avatars'
+    and (storage.foldername(name))[1] = auth.uid()::text);
+drop policy if exists avatars_own_update on storage.objects;
+create policy avatars_own_update on storage.objects
+  for update to authenticated
+  using (bucket_id = 'avatars'
+    and (storage.foldername(name))[1] = auth.uid()::text)
+  with check (bucket_id = 'avatars'
+    and (storage.foldername(name))[1] = auth.uid()::text);
+drop policy if exists avatars_own_delete on storage.objects;
+create policy avatars_own_delete on storage.objects
+  for delete to authenticated
+  using (bucket_id = 'avatars'
+    and (storage.foldername(name))[1] = auth.uid()::text);
+
 -- ---------------------------------------------------------------------------
 -- Grants (RLS is not enough: PostgREST checks GRANTs first — see the
 -- 27 Dec note in schema.sql). anon gets nothing.
@@ -571,7 +614,9 @@ end $$;
 -- Supabase Realtime Authorization checks RLS policies on
 -- realtime.messages: SELECT = receive, INSERT = send/track, with
 -- realtime.topic() giving the channel topic and `extension` naming
--- the feature ('presence' / 'broadcast'). We grant presence only.
+-- the feature ('presence' / 'broadcast'). Join authorization checks
+-- BOTH extensions even for a presence-only channel, so both are
+-- granted — still member-only on this topic.
 -- The topic pattern is the grouped UUID form (8-4-4-4-12 hex), not
 -- a loose 36-char hex/hyphen class, so anything it matches is safe
 -- to cast ::uuid — a malformed topic simply fails the policy
@@ -596,7 +641,7 @@ begin
     create policy live_set_presence_receive on realtime.messages
       for select to authenticated
       using (
-        extension = 'presence'
+        extension in ('broadcast', 'presence')
         and case
           when realtime.topic() ~ '^live-set:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
             then public.is_live_set_member(
@@ -613,7 +658,7 @@ begin
     create policy live_set_presence_send on realtime.messages
       for insert to authenticated
       with check (
-        extension = 'presence'
+        extension in ('broadcast', 'presence')
         and case
           when realtime.topic() ~ '^live-set:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
             then public.is_live_set_member(

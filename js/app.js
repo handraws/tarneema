@@ -999,9 +999,46 @@ async function signInDialog() {
   clearInterval(cooldownTimer);
 }
 
+
+/** Centre-crop + resize a chosen picture to a 256px JPEG blob. */
+async function resizeAvatar(file) {
+  const bitmap = await createImageBitmap(file);
+  const side = Math.min(bitmap.width, bitmap.height);
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  canvas.getContext('2d').drawImage(bitmap,
+    (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side,
+    0, 0, 256, 256);
+  bitmap.close?.();
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('encode'))),
+      'image/jpeg', 0.85));
+}
+
+/** Upload to avatars/<user-id>/avatar.jpg; returns its public URL. */
+async function uploadAvatar(account, userId, blob) {
+  const token = await account.accessToken();
+  const path = `${encodeURIComponent(userId)}/avatar.jpg`;
+  const res = await fetch(
+    `${account.supabaseUrl}/storage/v1/object/avatars/${path}`,
+    {
+      method: 'POST',
+      headers: {
+        apikey: account.anonKey,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'image/jpeg',
+        'x-upsert': 'true',
+      },
+      body: blob,
+    });
+  if (!res.ok) throw new Error(`photo upload failed (${res.status})`);
+  return `${account.supabaseUrl}/storage/v1/object/public/avatars/${path}` +
+    `?v=${Date.now()}`;
+}
+
 /**
  * Profile dialog: display name (required — the band sees it in Live
- * Set presence/member lists) + optional photo URL, with the
+ * Set presence/member lists) + optional uploaded photo, with the
  * initial-letter avatar as fallback/preview. Two entries:
  * - sidebar Account -> Profile (dismissible, Cancel), and
  * - required prompt on sign-in/session restore when the profile has
@@ -1026,22 +1063,54 @@ async function profileDialog({ required = false } = {}) {
     placeholder: 'Your name (shown to the band)',
     'aria-label': 'Display name (required)',
   });
-  const avatarInput = h('input', {
-    class: 'field-input', type: 'url', dir: 'ltr',
-    value: profile?.avatar_url || '',
-    placeholder: 'Photo URL (https://…) — optional',
-    'aria-label': 'Photo URL (optional)',
+  // Photo: upload/take picture only (no URL field — nobody has one).
+  // Resized/compressed client-side, stored in the avatars bucket at
+  // <user-id>/avatar.jpg; avatar_url holds its public URL. No photo
+  // -> first-letter initial everywhere.
+  let avatarUrl = profile?.avatar_url || '';
+  let pendingPhoto = null; // Blob awaiting upload on Save
+  let removePhoto = false;
+  const photoInput = h('input', {
+    type: 'file', accept: 'image/*', class: 'visually-hidden',
+    'aria-label': 'Upload or take a profile picture',
   });
   const preview = h('span', { class: 'profile-dialog-preview' });
   const renderPreview = () => {
     preview.replaceChildren(avatarEl({
       display_name: nameInput.value,
       email,
-      avatar_url: avatarInput.value.trim(),
+      avatar_url: removePhoto ? '' : avatarUrl,
     }, 'live-avatar live-avatar-large'));
   };
   nameInput.addEventListener('input', renderPreview);
-  avatarInput.addEventListener('input', renderPreview);
+  const photoBtn = h('button', {
+    type: 'button', class: 'btn btn-ghost',
+    onclick: () => photoInput.click(),
+  }, avatarUrl ? 'Change photo' : 'Upload / take picture');
+  const removeBtn = h('button', {
+    type: 'button', class: 'btn btn-ghost',
+    onclick: () => {
+      pendingPhoto = null; removePhoto = true; avatarUrl = '';
+      removeBtn.hidden = true; photoBtn.textContent = 'Upload / take picture';
+      renderPreview();
+    },
+  }, 'Remove photo');
+  removeBtn.hidden = !avatarUrl;
+  photoInput.addEventListener('change', async () => {
+    const file = photoInput.files?.[0];
+    photoInput.value = '';
+    if (!file) return;
+    try {
+      pendingPhoto = await resizeAvatar(file);
+      removePhoto = false;
+      avatarUrl = URL.createObjectURL(pendingPhoto);
+      removeBtn.hidden = false;
+      photoBtn.textContent = 'Change photo';
+      renderPreview();
+    } catch {
+      statusEl.textContent = 'That picture could not be read — try another.';
+    }
+  });
   renderPreview();
   const statusEl = h('p', {
     class: 'form-error account-status', role: 'alert', 'aria-live': 'polite',
@@ -1057,7 +1126,7 @@ async function profileDialog({ required = false } = {}) {
       preview,
       h('div', { class: 'profile-dialog-fields' },
         field('Name (required)', nameInput),
-        field('Photo URL (optional)', avatarInput),
+        h('div', { class: 'profile-photo-actions' }, photoBtn, removeBtn, photoInput),
       ),
     ),
     statusEl,
@@ -1067,13 +1136,10 @@ async function profileDialog({ required = false } = {}) {
     account.userId() && String(account.userId()) === userId;
   const save = async (close) => {
     if (busy) return false;
-    const check = validateProfileInput({
-      displayName: nameInput.value,
-      avatarUrl: avatarInput.value,
-    });
+    const check = validateProfileInput({ displayName: nameInput.value });
     if (!check.ok) {
       statusEl.textContent = check.message;
-      (check.message.startsWith('Photo') ? avatarInput : nameInput).focus();
+      nameInput.focus();
       return false;
     }
     if (!accountStillMine()) return false;
@@ -1083,12 +1149,16 @@ async function profileDialog({ required = false } = {}) {
     // empty; a photo the user actually entered still goes (and any
     // server error is shown, keeping the dialog open).
     const patch = { display_name: check.displayName };
-    if ((profile && 'avatar_url' in profile) || check.avatarUrl) {
-      patch.avatar_url = check.avatarUrl || null;
-    }
     busy = true;
     statusEl.textContent = 'Saving…';
     try {
+      if (pendingPhoto) {
+        patch.avatar_url = await uploadAvatar(account, userId, pendingPhoto);
+      } else if (removePhoto) {
+        patch.avatar_url = null;
+      } else if (profile && 'avatar_url' in profile) {
+        patch.avatar_url = avatarUrl || null;
+      }
       const rows = await account.rest(
         `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
         {
@@ -1133,7 +1203,7 @@ async function profileDialog({ required = false } = {}) {
     }
     return false;
   };
-  for (const input of [nameInput, avatarInput]) {
+  for (const input of [nameInput]) {
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();

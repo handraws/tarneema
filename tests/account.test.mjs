@@ -239,7 +239,7 @@ test('validateProfileInput: name required, photo optional http(s)', () => {
     'ftp://x/y.png', 'example.com/y.png', 'https://x/y z.png']) {
     const res = validateProfileInput({ displayName: 'Sara', avatarUrl: bad });
     assert.equal(res.ok, false, bad);
-    assert.match(res.message, /Photo URL/);
+    assert.match(res.message, /photo/);
   }
 });
 
@@ -264,7 +264,8 @@ test('profile wiring: sidebar Profile, required prompt, no modal loops', () => {
   assert.match(dialog, /\{ label: 'Cancel', kind: 'ghost'/);
   assert.match(dialog, /validateProfileInput\(\{/);
   assert.match(dialog, /field\('Name \(required\)', nameInput\)/);
-  assert.match(dialog, /field\('Photo URL \(optional\)', avatarInput\)/);
+  assert.match(dialog, /Upload \/ take picture/);
+  assert.doesNotMatch(dialog, /Photo URL/);
   // Save patches only the opener's own profile row, re-checks the
   // account after the PATCH, and merges locally so the prompt
   // cannot reappear.

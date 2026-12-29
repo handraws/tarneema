@@ -235,7 +235,7 @@ test('sql: realtime publishes live_sets only; presence is member-only', () => {
   assert.doesNotMatch(sql, /add table public\.playlists/);
   assert.match(sql, /live_set_presence_receive on realtime\.messages/);
   assert.match(sql, /live_set_presence_send on realtime\.messages/);
-  assert.match(sql, /extension = 'presence'/);
+  assert.match(sql, /extension in \('broadcast', 'presence'\)/);
   assert.match(sql, /realtime\.topic\(\) ~ '\^live-set:\[0-9a-fA-F\]\{8\}-/);
   assert.match(sql, /is_live_set_member\(\s+substring\(realtime\.topic\(\) from 10\)::uuid\)/);
 });
@@ -278,7 +278,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v78', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v79', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -290,7 +290,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v78', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v78'/);
+  assert.match(sw, /CACHE_VERSION = 'v79'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -580,4 +580,13 @@ test('sql: presence topic pattern is grouped UUID form in both policies', () => 
     assert.equal(re.test('other:123e4567-e89b-12d3-a456-426614174000'), false);
   }
   assert.doesNotMatch(sql, /\[0-9a-fA-F-\]\{36\}/);
+});
+
+test('sql: one song per set + avatar bucket own-folder write', () => {
+  assert.match(sql, /live_set_items_set_song_key/);
+  assert.match(sql, /insert into storage\.buckets/);
+  assert.match(sql, /avatars_own_insert/);
+  assert.match(liveSet, /disabled: count > 0/);
+  assert.match(liveSet, /Already in set/);
+  assert.match(liveSet, /presence join denied/);
 });
