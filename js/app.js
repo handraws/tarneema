@@ -71,12 +71,6 @@ import {
   showShareLinkDialog,
 } from './share.js';
 import {
-  backupFilename,
-  downloadBackup,
-  validateImportedSongs,
-  planSongImport,
-  applySongImport,
-  validateBackupLibrary,
   reviewQueueSongs,
   reviewQueueState,
   advanceReviewQueue,
@@ -1636,27 +1630,6 @@ function renderHeader() {
               saveStatus ? h('p', { class: 'hint sidebar-status', 'aria-live': 'polite' }, saveStatus) : null,
               !navigator.onLine ? h('p', { class: 'hint' }, 'Offline — library available from cache.') : null,
             ),
-            admin
-              ? h(
-                  'div',
-                  { class: 'sidebar-settings sidebar-admin-tools' },
-                  h('h2', { class: 'sidebar-heading' }, 'Admin tools'),
-                  h('button', {
-                    type: 'button', class: 'btn sidebar-tool-btn',
-                    onclick: () => { closeSidebar(); downloadBackup(library); saveStatus = 'Backup downloaded'; renderHeader(); },
-                  }, '⬇ Backup library'),
-                  h('button', {
-                    type: 'button', class: 'btn sidebar-tool-btn',
-                    onclick: () => { closeSidebar(); importSongsFromFile(); },
-                  }, 'Import songs (JSON)'),
-                  h('button', {
-                    type: 'button', class: 'btn sidebar-tool-btn',
-                    onclick: () => { closeSidebar(); restoreBackupFromFile(); },
-                  }, 'Restore backup'),
-                  h('p', { class: 'hint' },
-                    'Import loads a songs JSON file (e.g. prepared from new Drive sheets). Ask Muse to check Drive for new sheets.'),
-                )
-              : null,
             accountSection(),
           )
         : null,
@@ -2567,105 +2540,6 @@ function playlistView(id) {
 
 
 // ---------------------------------------------------------------------------
-// Admin tools: backup / import / restore (sidebar, admin only)
-// ---------------------------------------------------------------------------
-
-function pickJsonFile() {
-  return new Promise((resolve) => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'application/json,.json';
-    input.addEventListener('change', async () => {
-      const file = input.files && input.files[0];
-      if (!file) return resolve(null);
-      try {
-        resolve(JSON.parse(await file.text()));
-      } catch {
-        await openModal({
-          title: 'Could not read file',
-          body: h('p', { class: 'modal-message' }, 'That file is not valid JSON.'),
-          actions: [{ label: 'OK', kind: 'primary', onClick: (close) => close(true) }],
-        });
-        resolve(null);
-      }
-    });
-    input.click();
-  });
-}
-
-async function importSongsFromFile() {
-  const data = await pickJsonFile();
-  if (data === null) return;
-  const { ok, songs, errors } = validateImportedSongs(data);
-  if (!ok || !songs.length) {
-    await openModal({
-      title: 'Import songs (JSON)',
-      body: h('div', {},
-        h('p', { class: 'modal-message' },
-          ok ? 'No songs found in that file.' : 'That file could not be imported:'),
-        ...(errors || []).map((e) => h('p', { class: 'hint' }, e))),
-      actions: [{ label: 'OK', kind: 'primary', onClick: (close) => close(true) }],
-    });
-    return;
-  }
-  const plan = planSongImport(library.songs, songs);
-  const { counts } = plan;
-  const confirmed = await confirmDialog({
-    title: 'Import songs?',
-    message:
-      `${counts.add} new song${counts.add === 1 ? '' : 's'} will be added, ` +
-      `${counts.update} existing song${counts.update === 1 ? '' : 's'} updated (matched by id or title, content replaced), ` +
-      `${counts.unchanged} unchanged` +
-      (counts.skipped ? `, ${counts.skipped} skipped as duplicates in the file` : '') +
-      '. This syncs like a normal edit.',
-    confirmLabel: 'Import',
-    cancelLabel: 'Cancel',
-  });
-  if (!confirmed) return;
-  const result = applySongImport(library, plan);
-  const upserts = [
-    ...(plan.update || []).map((u) => library.songs.find((s) => sameId(s.id, u.existing?.id))).filter(Boolean),
-    ...(result.added ? library.songs.slice(-result.added) : []),
-  ];
-  markDirty({ op: 'import-songs', payload: { songs: JSON.parse(JSON.stringify(upserts)) } });
-  if (dirty) void saveChanges();
-  saveStatus = `Imported: ${result.added} added, ${result.updated} updated`;
-  render();
-}
-
-async function restoreBackupFromFile() {
-  const data = await pickJsonFile();
-  if (data === null) return;
-  const { ok, library: restored, errors } = validateBackupLibrary(data);
-  if (!ok) {
-    await openModal({
-      title: 'Restore backup',
-      body: h('div', {},
-        h('p', { class: 'modal-message' }, 'That file is not a valid Tarneema backup:'),
-        ...(errors || []).map((e) => h('p', { class: 'hint' }, e))),
-      actions: [{ label: 'OK', kind: 'primary', onClick: (close) => close(true) }],
-    });
-    return;
-  }
-  const confirmed = await confirmDialog({
-    title: 'Restore backup?',
-    message:
-      `This replaces the whole library (${library.songs.length} songs) with the backup ` +
-      `(${restored.songs.length} songs) and syncs it to everyone. ` +
-      `Tip: download a fresh backup first (${backupFilename()}). Playlists on this device are not affected.`,
-    confirmLabel: 'Restore',
-    cancelLabel: 'Cancel',
-    danger: true,
-  });
-  if (!confirmed) return;
-  library = normalizeLibrary(restored);
-  markDirty({ op: 'restore-library', payload: { library: JSON.parse(JSON.stringify(library)) } });
-  if (dirty) void saveChanges();
-  saveStatus = 'Backup restored';
-  render();
-}
-
-// ---------------------------------------------------------------------------
 // Review queue (admin only): step through needs-review songs one at a time
 // ---------------------------------------------------------------------------
 
@@ -2899,12 +2773,13 @@ function render() {
   else if (parts[0] === 'review' && canReview()) view = reviewQueueView();
   else if (parts[0] === 'people' && isRoleAdmin()) {
     view = peopleView({
-      callOp: (op, payload) => account.callLibraryOp(op, payload),
+      account,
       currentUserId: account?.state?.user?.id,
       rerender: () => render(),
     });
   } else if (parts[0] === 'activity' && roleCan(accountRole(), 'reviewQueue')) {
     view = activityView({
+      account,
       callOp: (op, payload) => account.callLibraryOp(op, payload),
       canRevert: isRoleAdmin(),
       onReverted: () => reloadLibraryFromSource(),

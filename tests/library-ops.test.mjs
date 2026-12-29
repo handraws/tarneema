@@ -183,7 +183,8 @@ test('app gates UI by role and routes People/Activity', () => {
   assert.match(app, /op: 'delete-song'/);
   assert.match(app, /op: 'review-tick'/);
   assert.match(read('js/duplicates.js'), /duplicates-resolve/);
-  assert.match(read('js/people.js'), /list-people/);
+  assert.match(read('js/people.js'), /loadPeople/);
+  assert.doesNotMatch(read('js/people.js'), /list-people|audit-list/);
   assert.match(read('js/people.js'), /audit-revert/);
   assert.match(read('sw.js'), /js\/library-ops\.js/);
   assert.match(read('sw.js'), /js\/people\.js/);

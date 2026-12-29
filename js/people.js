@@ -1,10 +1,92 @@
 // People (role management) + Activity (audit log) screens.
-// Admin-only routes (#/people, #/activity); data comes from the
-// library-ops Edge Function, which re-checks the admin role
-// server-side on every call. No toasts — inline status lines only.
+// Data is read directly from PostgREST (profiles / audit_log) under
+// RLS — admin reads all profiles + audit, editors read own audit —
+// so these screens work in staging where no library-ops Edge
+// Function is deployed. Role changes go through the set_role RPC
+// (security definer, admin-checked; supabase/people.sql) with a
+// direct profiles PATCH fallback (RLS + protect trigger enforce
+// admin-only). Revert still uses library-ops (production).
+// No toasts — inline status lines only.
 
 import { h, confirmDialog } from './ui.js';
 import { roleLabel } from './account.js';
+
+
+async function restProfiles(account) {
+  try {
+    return await account.rest(
+      '/rest/v1/profiles?select=id,email,display_name,role,avatar_url,created_at,updated_at&order=created_at.asc');
+  } catch (err) {
+    // avatar_url arrives with live-set.sql; retry without it.
+    if (err.status === 400) {
+      return account.rest(
+        '/rest/v1/profiles?select=id,email,display_name,role,created_at,updated_at&order=created_at.asc');
+    }
+    throw err;
+  }
+}
+
+export async function loadPeople(account) {
+  const [profiles, audit] = await Promise.all([
+    restProfiles(account),
+    account.rest('/rest/v1/audit_log?select=actor_id,action,created_at&order=created_at.desc&limit=1000')
+      .catch(() => []),
+  ]);
+  const counts = new Map();
+  for (const row of audit || []) {
+    if (!row.actor_id) continue;
+    const c = counts.get(row.actor_id) || { added: 0, edited: 0, last: null };
+    if (row.action === 'add-song') c.added += 1;
+    if (row.action === 'edit-song') c.edited += 1;
+    if (!c.last) c.last = row.created_at;
+    counts.set(row.actor_id, c);
+  }
+  return (profiles || []).map((row) => ({
+    id: row.id,
+    email: row.email,
+    displayName: row.display_name,
+    role: row.role,
+    avatarUrl: row.avatar_url || null,
+    joinedAt: row.created_at,
+    lastActiveAt: counts.get(row.id)?.last || row.updated_at,
+    songsAdded: counts.get(row.id)?.added || 0,
+    songsEdited: counts.get(row.id)?.edited || 0,
+  }));
+}
+
+export async function setPersonRole(account, userId, role) {
+  try {
+    await account.rest('/rest/v1/rpc/set_role', {
+      method: 'POST', body: { target_id: userId, new_role: role },
+    });
+  } catch (err) {
+    // RPC not applied yet (older prod): direct PATCH, still guarded
+    // by profiles RLS (admin all) + protect_profile_role trigger.
+    if (err.status !== 404 && err.code !== 'PGRST202') throw err;
+    await account.rest(`/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`, {
+      method: 'PATCH', body: { role },
+      headers: { Prefer: 'return=minimal' },
+    });
+  }
+}
+
+export async function loadActivity(account) {
+  const [entries, profiles] = await Promise.all([
+    account.rest('/rest/v1/audit_log?select=id,actor_id,role_at_time,action,song_id,song_title,before,created_at&order=created_at.desc&limit=100'),
+    restProfiles(account).catch(() => []),
+  ]);
+  const names = new Map((profiles || []).map((row) =>
+    [row.id, row.display_name || row.email || 'Someone']));
+  return (entries || []).map((row) => ({
+    id: row.id,
+    actorName: names.get(row.actor_id) || 'Someone',
+    roleAtTime: row.role_at_time,
+    action: row.action,
+    songTitle: row.song_title,
+    createdAt: row.created_at,
+    revertible: !!row.before,
+  }));
+}
 
 const ASSIGNABLE_ROLES = ['viewer', 'contributor', 'editor'];
 
@@ -27,7 +109,7 @@ function fmtDateTime(value) {
 }
 
 /**
- * People screen. ctx: { callOp(op, payload), rerender(), currentUserId }
+ * People screen. ctx: { account, rerender(), currentUserId }
  * Lists accounts with role pickers (viewer/contributor/editor); the
  * admin row is locked. Search filters by name/email.
  */
@@ -44,7 +126,7 @@ export function peopleView(ctx) {
     h('p', { class: 'hint' },
       'Viewers can view songs. Contributors can add new songs. ' +
       'Editors can add and edit songs and work the review queue. ' +
-      'Only you (Admin) can delete, resolve duplicates, or change roles.'),
+      'Only you (Admin) can delete songs or change roles.'),
     h('div', { class: 'library-controls' }, h('div', { class: 'search-wrap' }, searchInput)),
     statusEl,
     listEl,
@@ -91,7 +173,7 @@ export function peopleView(ctx) {
         }
         statusEl.textContent = 'Saving role…';
         try {
-          await ctx.callOp('set-role', { userId: person.id, role: nextRole });
+          await setPersonRole(ctx.account, person.id, nextRole);
           person.role = nextRole;
           statusEl.textContent =
             `${person.displayName || person.email} is now ${roleLabel(nextRole)}.`;
@@ -123,9 +205,9 @@ export function peopleView(ctx) {
   };
   searchInput.addEventListener('input', renderList);
 
-  ctx.callOp('list-people', {})
-    .then((data) => {
-      people = Array.isArray(data.people) ? data.people : [];
+  loadPeople(ctx.account)
+    .then((rows) => {
+      people = rows;
       statusEl.textContent = `${people.length} account${people.length === 1 ? '' : 's'}`;
       renderList();
     })
@@ -148,10 +230,14 @@ const ACTION_LABELS = {
   'restore-library': 'restored',
   'set-role': 'changed role for',
   'audit-revert': 'reverted a change to',
+  'live-set-create': 'created live set',
+  'live-set-add': 'added to live set',
+  'live-set-remove': 'removed from live set',
+  'live-set-key': 'changed key in live set',
 };
 
 /**
- * Activity screen. ctx: { callOp(op, payload), onReverted() }
+ * Activity screen. ctx: { account, callOp(op, payload), onReverted() }
  * Admin sees everyone; editors see their own (server-filtered).
  * Revert buttons are admin-only (ctx.canRevert).
  */
@@ -169,12 +255,11 @@ export function activityView(ctx) {
   );
 
   const load = () => {
-    ctx.callOp('audit-list', { limit: 100 })
-      .then((data) => {
-        const entries = Array.isArray(data.entries) ? data.entries : [];
+    loadActivity(ctx.account)
+      .then((entries) => {
         statusEl.textContent = entries.length
           ? `${entries.length} recent change${entries.length === 1 ? '' : 's'}`
-          : 'No changes recorded yet.';
+          : 'No changes recorded yet — song edits, role changes and live-set changes will appear here. (Staging starts empty; that is normal.)';
         listEl.replaceChildren(...entries.map((entry) => {
           const verb = ACTION_LABELS[entry.action] || entry.action;
           return h('div', { class: 'song-card activity-card' },

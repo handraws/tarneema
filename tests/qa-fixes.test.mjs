@@ -1240,39 +1240,12 @@ test('37 share: song link build/parse with transpose', async () => {
   assert.equal(share.parseSongShareUrl('#/playlists'), null);
 });
 
-test('37 admin: backup filename, import plan/apply dedupe, restore validation', async () => {
+test('37 admin tools removed: no backup/import/restore UI or exports', async () => {
   const admin = await import('../js/admin-tools.js');
-  assert.equal(admin.backupFilename(new Date(2026, 11, 27)), 'tarneema-library-2026-12-27.json');
-  const existing = [
-    { id: 1, title: 'صالح', status: 'ready', reviewReasons: [], sections: [] },
-    { id: 2, title: 'قدوس', artist: '', language: '', originalKey: '', sourceFile: '', status: 'ready', reviewReasons: [], sections: [] },
-  ];
-  const incoming = [
-    { id: 1, title: 'صالح', status: 'ready', sections: [{ label: 'قرار', lines: [[{ text: 'صالح', chords: ['Am'] }]] }] },
-    { title: 'قُدُّوس', status: 'ready', sections: [] },
-    { title: 'ترنيمة جديدة', status: 'needs-review', reviewReasons: ['check'], sections: [] },
-    { title: 'ترنيمة جديدة', status: 'ready', sections: [] },
-  ];
-  const v = admin.validateImportedSongs({ songs: incoming });
-  assert.equal(v.ok, true);
-  const plan = admin.planSongImport(existing, v.songs);
-  assert.equal(plan.counts.update, 2, 'id match + normalised-title match (diacritics ignored) both update');
-  assert.equal(plan.counts.unchanged, 0);
-  assert.equal(plan.counts.add, 1);
-  assert.equal(plan.counts.skipped, 1, 'duplicate in file skipped');
-  const library = { songs: existing };
-  const before = existing[0];
-  const result = admin.applySongImport(library, plan);
-  assert.deepEqual([result.added, result.updated], [1, 2]);
-  assert.equal(library.songs[0], before, 'update in place, identity kept');
-  assert.equal(library.songs.length, 3);
-  assert.equal(library.songs[2].id, 3, 'fresh numeric id');
-  assert.equal(admin.validateImportedSongs([{ title: '', sections: [] }]).ok, false);
-  assert.equal(admin.validateImportedSongs('nope').ok, false);
-  const backup = admin.validateBackupLibrary({ songs: existing, duplicatesResolved: ['1-2'] });
-  assert.equal(backup.ok, true);
-  assert.deepEqual(backup.library.duplicatesResolved, ['1-2']);
-  assert.equal(admin.validateBackupLibrary({ songs: [{ id: 1, title: 'a', sections: [] }, { id: 1, title: 'b', sections: [] }] }).ok, false, 'duplicate ids rejected');
+  assert.equal(admin.downloadBackup, undefined);
+  assert.equal(admin.validateImportedSongs, undefined);
+  const app = read('js/app.js');
+  assert.doesNotMatch(app, /Admin tools|Backup library|Import songs|Restore backup/);
 });
 
 test('37 admin: review queue advance/tick/mark ready', async () => {
@@ -1346,7 +1319,7 @@ test('37 print: builders, key line, page breaks, CSS contract', async () => {
   assert.match(app, /Review queue \(/);
   assert.match(app, /#\/import-playlist\?d=/);
   assert.match(app, /Save as new playlist/);
-  assert.match(app, /Import songs \(JSON\)/);
+  assert.doesNotMatch(app, /Import songs \(JSON\)/);
   assert.match(app, /parts\[0\] === 'review' && canReview\(\)/, 'review queue editor/admin-gated');
 });
 
