@@ -294,7 +294,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v84', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v85', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -306,7 +306,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v84', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v84'/);
+  assert.match(sw, /CACHE_VERSION = 'v85'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -1273,4 +1273,41 @@ test('members dropdown replaces band list; Viewing row kept', () => {
   assert.match(liveSet, /h\('span', \{ class: 'live-presence-label' \}, 'Viewing'\)/);
   assert.match(css, /\.live-members-summary \{[^}]*min-height: 44px/);
   assert.match(css, /\.live-members-dropdown\[open\] \.live-members-summary::after/);
+});
+
+test('no literal null: direct append/replaceChildren filter conditional children', () => {
+  // Native append/replaceChildren stringify null to "null" text;
+  // only h() skips null children. Members dropdown (viewer, no
+  // owner hint) and Viewing row must filter their child lists.
+  const members = liveSet.slice(
+    liveSet.indexOf('function renderMembers()'),
+    liveSet.indexOf('async function renameDialog()'));
+  assert.match(members, /details\.append\(\.\.\.\[/);
+  assert.match(members, /\]\.filter\(Boolean\)\)/);
+  const presence = liveSet.slice(
+    liveSet.indexOf('function renderPresence()'),
+    liveSet.indexOf('async function sendHeartbeat()'));
+  assert.match(presence, /presenceEl\.replaceChildren\(\.\.\.\[/);
+  assert.match(presence, /\]\.filter\(Boolean\)\)/);
+});
+
+test('Viewing row is icons only; tap shows name tooltip above icon', () => {
+  const presence = liveSet.slice(
+    liveSet.indexOf('function renderPresence()'),
+    liveSet.indexOf('async function sendHeartbeat()'));
+  // No names beside the icons any more.
+  assert.doesNotMatch(presence, /live-presence-names.*join/);
+  assert.doesNotMatch(presence, /\.join\(', '\)/);
+  // Each icon is a button; tapping toggles its name tooltip.
+  assert.match(presence, /class: 'live-viewing-btn'/);
+  assert.match(presence, /class: 'live-viewing-tip', dir: 'auto', role: 'tooltip'/);
+  assert.match(presence, /viewingTipId = open \? null : String\(person\.user_id\)/);
+  assert.match(presence, /event\.stopPropagation\(\)/);
+  // Green live ring retained on the avatar inside the button.
+  assert.match(presence, /live-viewing-\$\{person\.state\}/);
+  assert.match(css, /\.live-viewing-live \{[^}]*#22c55e/);
+  // Tooltip sits above the icon; tap elsewhere dismisses.
+  assert.match(css, /\.live-viewing-tip \{[^}]*bottom: calc\(100% \+ 8px\)/);
+  assert.match(liveSet, /document\.addEventListener\('click', onDocumentClick\)/);
+  assert.match(liveSet, /viewingTipId = null;\n      renderPresence\(\);/);
 });

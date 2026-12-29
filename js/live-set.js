@@ -1622,6 +1622,7 @@ export function liveSetDetailView(ctx, setId) {
   let dragging = false; // a row drag is in flight (defer re-renders)
   let pendingRefetch = false; // refetch asked for mid-drag
   let membersOpen = false; // members dropdown survives re-renders
+  let viewingTipId = null; // tapped Viewing icon showing its name
   let closeRealtime = null;
   let refetchTimer = null;
 
@@ -1671,20 +1672,44 @@ export function liveSetDetailView(ctx, setId) {
       selfLive: viewingLive(),
       now: Date.now() + serverOffsetMs,
     });
-    presenceEl.replaceChildren(
+    // Icons only (Andrew): names appear in a tooltip above the
+    // icon when tapped, never beside the row. NOTE: build the
+    // child list and filter it — passing a conditional null
+    // straight to replaceChildren/append renders literal "null"
+    // text (only the h() helper skips null children).
+    if (viewingTipId &&
+        !entries.some((person) => String(person.user_id) === viewingTipId)) {
+      viewingTipId = null;
+    }
+    presenceEl.replaceChildren(...[
       h('span', { class: 'live-presence-label' }, 'Viewing'),
       entries.length
         ? h('span', { class: 'live-presence-avatars' },
-            ...entries.map((person) => avatarEl(person,
-              `live-avatar live-viewing-avatar live-viewing-${person.state}`)))
+            ...entries.map((person) => {
+              const label =
+                `${personLabel(person)}${person.is_self ? ' (you)' : ''}`;
+              const open = viewingTipId === String(person.user_id);
+              return h('button', {
+                type: 'button',
+                class: 'live-viewing-btn',
+                'aria-label': `Viewing: ${label}${person.state === 'live' ? ', live now' : ''}`,
+                'aria-expanded': open ? 'true' : 'false',
+                onclick: (event) => {
+                  event.stopPropagation();
+                  viewingTipId = open ? null : String(person.user_id);
+                  renderPresence();
+                },
+              },
+                avatarEl(person,
+                  `live-avatar live-viewing-avatar live-viewing-${person.state}`),
+                open
+                  ? h('span', {
+                      class: 'live-viewing-tip', dir: 'auto', role: 'tooltip',
+                    }, label)
+                  : null);
+            }))
         : h('span', { class: 'hint live-presence-names' }, 'No one recently'),
-      entries.length
-        ? h('span', { class: 'hint live-presence-names', dir: 'auto' },
-            entries.map((person) =>
-              `${personLabel(person)}${person.is_self ? ' (you)' : ''}`)
-              .join(', '))
-        : null,
-    );
+    ].filter(Boolean));
   }
 
   async function sendHeartbeat() {
@@ -2005,7 +2030,7 @@ export function liveSetDetailView(ctx, setId) {
     details.addEventListener('toggle', () => {
       membersOpen = details.open;
     });
-    details.append(
+    details.append(...[
       h('summary', { class: 'live-members-summary' },
         `Members in this set (${members.length})`),
       h('div', { class: 'live-member-list' },
@@ -2042,7 +2067,7 @@ export function liveSetDetailView(ctx, setId) {
         ? h('p', { class: 'hint' },
             'Only you can add or remove people. Everyone in the set can edit the songs.')
         : null,
-    );
+    ].filter(Boolean));
     membersEl.replaceChildren(details);
   }
 
@@ -2503,6 +2528,20 @@ export function liveSetDetailView(ctx, setId) {
     }
   };
   document.addEventListener('visibilitychange', onVisibility);
+
+  // Tap anywhere else dismisses the Viewing name tooltip. The
+  // listener removes itself once this view leaves the page.
+  const onDocumentClick = () => {
+    if (!wrap.isConnected) {
+      document.removeEventListener('click', onDocumentClick);
+      return;
+    }
+    if (viewingTipId) {
+      viewingTipId = null;
+      renderPresence();
+    }
+  };
+  document.addEventListener('click', onDocumentClick);
 
   return wrap;
 }

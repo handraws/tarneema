@@ -1507,8 +1507,22 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .live-presence { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; min-height: 2.4rem; }
 .live-presence-label { font-weight: 650; color: var(--muted); font-size: 0.88rem; }
 .live-presence-avatars { display: inline-flex; padding: 3px; }
-.live-presence-avatars .live-avatar { margin-inline-start: -0.45rem; border: 2px solid var(--bg); }
-.live-presence-avatars .live-avatar:first-child { margin-inline-start: 0; }
+.live-viewing-btn {
+  position: relative; flex: none; padding: 0; margin-inline-start: -0.45rem;
+  background: none; border: 0; border-radius: 50%; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.live-viewing-btn:first-child { margin-inline-start: 0; }
+.live-presence-avatars .live-avatar { border: 2px solid var(--bg); display: flex; }
+/* Name tooltip above the tapped Viewing icon. */
+.live-viewing-tip {
+  position: absolute; bottom: calc(100% + 8px); left: 50%;
+  transform: translateX(-50%); z-index: 5;
+  padding: 0.25rem 0.6rem; border-radius: 999px; white-space: nowrap;
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border); font-size: 0.82rem; font-weight: 600;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); pointer-events: none;
+}
 /* Viewing rings: green = heartbeat <25s ago, grey = 25-60s. The
    extra spread keeps the ring clear of the overlapping neighbour. */
 .live-viewing-live { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #22c55e; }
