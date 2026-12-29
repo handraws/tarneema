@@ -212,6 +212,27 @@ function fmtDateTime(value) {
  * protected and your own row is name-only (personMenuState).
  * Search filters by name/email.
  */
+
+export function filterPeople(people, { query = '', access = 'all', sort = 'joined-desc' } = {}) {
+  const q = String(query).trim().toLowerCase();
+  const time = (v) => { const t = Date.parse(v || ''); return Number.isNaN(t) ? 0 : t; };
+  const shown = (people || []).filter((person) =>
+    (access === 'all' || person.role === access) &&
+    (!q || String(person.displayName || '').toLowerCase().includes(q) ||
+      String(person.email || '').toLowerCase().includes(q)));
+  const byName = (a, b) => String(a.displayName || a.email || '')
+    .localeCompare(String(b.displayName || b.email || ''), undefined, { sensitivity: 'base' });
+  const sorters = {
+    'joined-desc': (a, b) => time(b.joinedAt) - time(a.joinedAt) || byName(a, b),
+    'joined-asc': (a, b) => time(a.joinedAt) - time(b.joinedAt) || byName(a, b),
+    'active-desc': (a, b) => time(b.lastActiveAt) - time(a.lastActiveAt) || byName(a, b),
+    'active-asc': (a, b) => time(a.lastActiveAt) - time(b.lastActiveAt) || byName(a, b),
+    'name-asc': byName,
+    'name-desc': (a, b) => byName(b, a),
+  };
+  return shown.sort(sorters[sort] || sorters['joined-desc']);
+}
+
 export function peopleView(ctx) {
   const wrap = h('div', { class: 'view people-view' });
   const statusEl = h('p', { class: 'hint people-status', 'aria-live': 'polite' }, 'Loading people…');
@@ -220,6 +241,19 @@ export function peopleView(ctx) {
     class: 'search-input', type: 'search', placeholder: 'Search name or email…',
     'aria-label': 'Search people by name or email', dir: 'ltr',
   });
+  const accessSelect = h('select', { class: 'filter-select people-filter', 'aria-label': 'Filter by access level' },
+    h('option', { value: 'all' }, 'All access'),
+    h('option', { value: 'viewer' }, 'Viewers'),
+    h('option', { value: 'contributor' }, 'Contributors'),
+    h('option', { value: 'editor' }, 'Editors'),
+    h('option', { value: 'admin' }, 'Admins'));
+  const sortSelect = h('select', { class: 'filter-select people-filter', 'aria-label': 'Sort people' },
+    h('option', { value: 'joined-desc' }, 'Joined: newest'),
+    h('option', { value: 'joined-asc' }, 'Joined: oldest'),
+    h('option', { value: 'active-desc' }, 'Last active: recent'),
+    h('option', { value: 'active-asc' }, 'Last active: oldest'),
+    h('option', { value: 'name-asc' }, 'Name A–Z'),
+    h('option', { value: 'name-desc' }, 'Name Z–A'));
   wrap.append(
     h('h1', { class: 'view-title' }, 'People'),
     h('p', { class: 'hint' },
@@ -228,6 +262,7 @@ export function peopleView(ctx) {
       'Only you (Admin) can delete songs or change roles. ' +
       'Tap ⋮ on a person to change their name or email, or delete them.'),
     h('div', { class: 'library-controls' }, h('div', { class: 'search-wrap' }, searchInput)),
+    h('div', { class: 'people-filters' }, accessSelect, sortSelect),
     statusEl,
     listEl,
   );
@@ -423,11 +458,19 @@ export function peopleView(ctx) {
   };
 
   const renderList = () => {
-    const query = searchInput.value.trim().toLowerCase();
-    const shown = people.filter((person) =>
-      !query ||
-      String(person.displayName || '').toLowerCase().includes(query) ||
-      String(person.email || '').toLowerCase().includes(query));
+    const shown = filterPeople(people, {
+      query: searchInput.value, access: accessSelect.value, sort: sortSelect.value,
+    });
+    if (people.length) {
+      const counts = {};
+      for (const person of people) counts[person.role] = (counts[person.role] || 0) + 1;
+      statusEl.textContent =
+        `Showing ${shown.length} of ${people.length} · ` +
+        ['viewer', 'contributor', 'editor', 'admin']
+          .filter((role) => counts[role])
+          .map((role) => `${counts[role]} ${roleLabel(role).toLowerCase()}${counts[role] === 1 ? '' : 's'}`)
+          .join(' · ');
+    }
     listEl.replaceChildren(...shown.map((person) => {
       const menu = personMenuState(person, ctx.currentUserId);
       const protectedReason = menu.isSelf
@@ -482,10 +525,12 @@ export function peopleView(ctx) {
     }));
     if (!shown.length) {
       listEl.append(h('p', { class: 'empty-note' },
-        people.length ? 'No one matches that search.' : 'No accounts yet.'));
+        people.length ? 'No one matches those filters.' : 'No accounts yet.'));
     }
   };
   searchInput.addEventListener('input', renderList);
+  accessSelect.addEventListener('change', renderList);
+  sortSelect.addEventListener('change', renderList);
 
   loadPeople(ctx.account)
     .then((rows) => {

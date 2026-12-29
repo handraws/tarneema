@@ -129,3 +129,17 @@ test('people card: no inline role select/pill, clean layout classes', () => {
   assert.match(css, /\.people-email \{[^}]*text-overflow: ellipsis/);
   assert.match(css, /\.people-card \{[^}]*flex-wrap: nowrap/);
 });
+
+test('people filters: access, search, sorts', async () => {
+  const { filterPeople } = await import('../js/people.js');
+  const rows = [
+    { displayName: 'Zed', email: 'z@x', role: 'viewer', joinedAt: '2026-01-01', lastActiveAt: '2026-03-01' },
+    { displayName: 'Amy', email: 'a@x', role: 'editor', joinedAt: '2026-02-01', lastActiveAt: '2026-01-15' },
+    { displayName: 'Bob', email: 'b@x', role: 'viewer', joinedAt: '2026-03-01', lastActiveAt: '2026-02-01' },
+  ];
+  assert.deepEqual(filterPeople(rows, { access: 'viewer' }).map(r => r.displayName), ['Bob', 'Zed']);
+  assert.deepEqual(filterPeople(rows, { sort: 'joined-asc' }).map(r => r.displayName), ['Zed', 'Amy', 'Bob']);
+  assert.deepEqual(filterPeople(rows, { sort: 'active-desc' }).map(r => r.displayName), ['Zed', 'Bob', 'Amy']);
+  assert.deepEqual(filterPeople(rows, { sort: 'name-asc' }).map(r => r.displayName), ['Amy', 'Bob', 'Zed']);
+  assert.deepEqual(filterPeople(rows, { query: 'a@x' }).map(r => r.displayName), ['Amy']);
+});
