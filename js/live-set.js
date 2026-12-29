@@ -355,6 +355,62 @@ const SET_SELECT = 'id,name,owner_id,version,created_at,updated_at';
 const ITEM_SELECT =
   'id,set_id,song_id,transpose_offset,position,note,created_by,created_at,updated_at';
 
+/**
+ * True when an add-member failure just means the person is already
+ * in the set: PostgREST surfaces the (set_id, user_id) primary-key
+ * clash as HTTP 409 with Postgres code 23505. That is success for
+ * an idempotent add (e.g. a retry after the first response was
+ * lost), never a failure to report or retry forever.
+ */
+export function isAlreadyMemberError(error) {
+  return Number(error?.status) === 409 || String(error?.code || '') === '23505';
+}
+
+/**
+ * True when a create-set failure is ambiguous — the request may
+ * have landed server-side and only the response was lost (offline
+ * TypeError, status 0, or a 5xx). A definite 4xx (validation, RLS,
+ * auth) means nothing was created, so no recovery lookup is safe
+ * or needed: adopting a same-name set then could pick the wrong one.
+ */
+export function isAmbiguousCreateError(error) {
+  if (error instanceof TypeError) return true;
+  const status = Number(error?.status);
+  return !Number.isFinite(status) || status === 0 || status >= 500;
+}
+
+/**
+ * Find the set a lost create response most likely created: owned by
+ * me, same name (trimmed, case-insensitive), created at/after the
+ * attempt started (60s allowance for device/server clock skew), and
+ * not one I already knew about before the attempt. Latest match
+ * wins. Returns null when nothing qualifies — the caller then
+ * surfaces the original error instead of guessing.
+ */
+export function findRecentOwnSet(sets, {
+  name, ownerId, sinceMs, knownIds = [],
+} = {}) {
+  const wanted = String(name || '').trim().toLowerCase();
+  const owner = String(ownerId || '');
+  if (!wanted || !owner || !Number.isFinite(sinceMs)) return null;
+  const known = new Set(
+    (Array.isArray(knownIds) ? knownIds : []).map(String));
+  let best = null;
+  let bestAt = -Infinity;
+  for (const set of Array.isArray(sets) ? sets : []) {
+    if (!set?.id || known.has(String(set.id))) continue;
+    if (String(set.owner_id || '') !== owner) continue;
+    if (String(set.name || '').trim().toLowerCase() !== wanted) continue;
+    const createdAt = Date.parse(String(set.created_at || ''));
+    if (!Number.isFinite(createdAt) || createdAt < sinceMs - 60000) continue;
+    if (createdAt > bestAt) {
+      best = set;
+      bestAt = createdAt;
+    }
+  }
+  return best;
+}
+
 export function createLiveSetClient(ctx) {
   const rest = (path, opts) => ctx.account.rest(path, opts);
   const eq = (v) => encodeURIComponent(String(v));
@@ -471,12 +527,27 @@ export function createLiveSetClient(ctx) {
     deleteSet(setId) {
       return rest(`/rest/v1/live_sets?id=eq.${eq(setId)}`, { method: 'DELETE' });
     },
-    addMember(setId, userId) {
-      return rest('/rest/v1/live_set_members', {
-        method: 'POST',
-        body: { set_id: setId, user_id: userId },
-        headers: { Prefer: 'return=representation' },
-      });
+    /**
+     * Idempotent add: on-conflict ignore-duplicates on the
+     * (set_id, user_id) primary key, so re-adding someone already
+     * in the set (retry after a lost response, double-tap) is a
+     * no-op success — no 409, no version bump. The 409/23505 catch
+     * is belt-and-braces for any path that still surfaces the clash.
+     * An ignored duplicate returns no row; callers must not expect one.
+     */
+    async addMember(setId, userId) {
+      try {
+        return await rest('/rest/v1/live_set_members?on_conflict=set_id,user_id', {
+          method: 'POST',
+          body: { set_id: setId, user_id: userId },
+          headers: {
+            Prefer: 'resolution=ignore-duplicates,return=representation',
+          },
+        });
+      } catch (error) {
+        if (isAlreadyMemberError(error)) return [];
+        throw error;
+      }
     },
     /**
      * Heartbeat presence: upsert MY row (RLS: insert/update own row
@@ -571,18 +642,50 @@ export async function addLiveSetMembers(client, setId, memberIds) {
       await client.addMember(setId, userId);
       added.push(userId);
     } catch (error) {
-      failed.push({ user_id: userId, error });
+      // Already a member = the add already happened (lost first
+      // response); that is success, not a retryable failure.
+      if (isAlreadyMemberError(error)) added.push(userId);
+      else failed.push({ user_id: userId, error });
     }
   }
   return { added, failed };
 }
 
-/** Create a set, then add the picked members (see above). */
-export async function createLiveSetWithMembers(client, name, memberIds) {
-  const set = await client.createSet(name);
-  if (!set?.id) throw new Error('The live set was not created.');
+/**
+ * Create a set, then add the picked members (see above).
+ *
+ * Duplicate-create guard: if the create response is lost
+ * (ambiguous failure, or a response with no set id), the set may
+ * already exist server-side and a blind retry would create a
+ * second one. `recoverCreatedSet(error)` then gets one chance to
+ * find that set (reload the list, match a recent own set with the
+ * same name — see findRecentOwnSet); if it returns a set, members
+ * are added to THAT set and `recovered` is true. A definite 4xx
+ * never triggers recovery, and no match rethrows the original error.
+ */
+export async function createLiveSetWithMembers(
+  client, name, memberIds, { recoverCreatedSet } = {},
+) {
+  let set = null;
+  let recovered = false;
+  try {
+    set = await client.createSet(name);
+  } catch (error) {
+    if (!recoverCreatedSet || !isAmbiguousCreateError(error)) throw error;
+    set = await recoverCreatedSet(error).catch(() => null);
+    if (!set?.id) throw error;
+    recovered = true;
+  }
+  if (!set?.id) {
+    // A create that "succeeded" without an id is just as ambiguous.
+    if (recoverCreatedSet) {
+      set = await recoverCreatedSet(null).catch(() => null);
+      recovered = Boolean(set?.id);
+    }
+    if (!set?.id) throw new Error('The live set was not created.');
+  }
   const { added, failed } = await addLiveSetMembers(client, set.id, memberIds);
-  return { set, added, failed };
+  return { set, added, failed, recovered };
 }
 
 // ---------------------------------------------------------------------------
@@ -1005,6 +1108,10 @@ export function liveSetsView(ctx) {
   // Latest band list from load(), in memory only (never cached) —
   // the create dialog's member picker seeds from it, then refreshes.
   let latestBand = [];
+  // Sets load() last showed. The create dialog snapshots their ids
+  // before creating, so a lost create response can be matched to a
+  // NEW same-name set instead of creating a duplicate on retry.
+  let latestSets = [];
 
   async function openCreateDialog() {
     const nameInput = h('input', {
@@ -1073,6 +1180,12 @@ export function liveSetsView(ctx) {
     const setControlsDisabled = (disabled) => {
       nameInput.disabled = disabled || Boolean(createdSet);
       for (const box of checkboxes.values()) box.disabled = disabled || Boolean(createdSet);
+      // Create AND Cancel are disabled while a create/add is in
+      // flight: no double-submit, and no closing the dialog out
+      // from under a request whose result still has to land here.
+      const buttons = body.closest('.modal')
+        ?.querySelectorAll('.modal-actions .btn') || [];
+      for (const button of buttons) button.disabled = disabled;
     };
 
     const body = h('div', { class: 'live-create-dialog' },
@@ -1089,10 +1202,16 @@ export function liveSetsView(ctx) {
     await openModal({
       title: 'New live set',
       body,
+      // Non-dismissible: Escape/backdrop must not silently drop
+      // this dialog once a set may exist (createdSet, or a create
+      // still in flight) — that path skipped the created notice +
+      // list reload. The explicit Cancel button is the way out.
+      dismissible: false,
       actions: [
         {
           label: 'Cancel', kind: 'ghost',
           onClick: (close) => {
+            if (busy) return false;
             if (createdSet) {
               statusEl.textContent =
                 `Created “${createdSet.name || 'live set'}” — add members from inside the set.`;
@@ -1116,11 +1235,38 @@ export function liveSetsView(ctx) {
             errorEl.textContent = createdSet ? 'Adding members…' : 'Creating…';
             try {
               let failed;
+              let recoveredNote = '';
               if (!createdSet) {
+                // Snapshot what existed before this attempt: if the
+                // create response is lost, recovery reloads the
+                // list and adopts a new same-name set of mine
+                // rather than letting a retry create a duplicate.
+                const attemptStartedAt = Date.now();
+                const knownIds = latestSets.map((set) => set.id);
                 const result = await createLiveSetWithMembers(
-                  client, name, checkedIds());
+                  client, name, checkedIds(), {
+                    recoverCreatedSet: async () => {
+                      const sets = await client.listSets();
+                      if (!accountStillMine()) return null;
+                      latestSets = Array.isArray(sets) ? sets : [];
+                      // Surface whatever now exists in the list
+                      // behind the dialog, match or not.
+                      load({ quiet: true });
+                      return findRecentOwnSet(latestSets, {
+                        name,
+                        ownerId: myId,
+                        sinceMs: attemptStartedAt,
+                        knownIds,
+                      });
+                    },
+                  });
                 createdSet = result.set;
                 failed = result.failed;
+                if (result.recovered) {
+                  recoveredNote =
+                    `“${createdSet.name || name}” was already created — ` +
+                    'using that set instead of making a duplicate. ';
+                }
               } else {
                 failed = (await addLiveSetMembers(
                   client, createdSet.id, pendingIds)).failed;
@@ -1131,7 +1277,7 @@ export function liveSetsView(ctx) {
               }
               if (failed.length) {
                 pendingIds = failed.map((f) => f.user_id);
-                errorEl.textContent =
+                errorEl.textContent = recoveredNote +
                   `Set created, but ${failed.length} member${failed.length === 1 ? '' : 's'} ` +
                   'could not be added. Tap Retry to try again, or Cancel and add them from inside the set.';
                 const primary = body.closest('.modal')?.querySelector('.btn-primary');
@@ -1143,6 +1289,15 @@ export function liveSetsView(ctx) {
               return false;
             } catch (err) {
               errorEl.textContent = errorText(err, 'Could not create live set');
+              if (!createdSet && isAmbiguousCreateError(err)) {
+                // Recovery already looked and found no match (or the
+                // lookup itself failed): refresh the list behind
+                // the dialog and say so, so a retry is a choice,
+                // not a blind duplicate.
+                load({ quiet: true });
+                errorEl.textContent +=
+                  ' The list has been refreshed — check it before retrying, in case the set was created.';
+              }
               return false;
             } finally {
               busy = false;
@@ -1214,6 +1369,7 @@ export function liveSetsView(ctx) {
         client.listBand().catch(() => []),
       ]);
       if (!stillCurrent()) return;
+      latestSets = Array.isArray(sets) ? sets : [];
       if (Array.isArray(band) && band.length) latestBand = band;
       // Cache the sets under THIS account's key only; the band list
       // (names + emails) stays in memory and is never cached.
@@ -1233,6 +1389,7 @@ export function liveSetsView(ctx) {
       if (!stillCurrent()) return;
       const cached = cacheRead(liveListCacheKey(myId));
       const cachedSets = cacheableLiveList(cached?.sets);
+      latestSets = cachedSets;
       if (cachedSets.length) {
         statusEl.textContent =
           `Offline — showing your last saved list from ${fmtWhen(cached.savedAt)} (read-only).`;

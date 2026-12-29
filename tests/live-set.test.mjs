@@ -15,6 +15,9 @@ import {
   mergeViewing,
   addLiveSetMembers,
   createLiveSetWithMembers,
+  isAlreadyMemberError,
+  isAmbiguousCreateError,
+  findRecentOwnSet,
   createRequestSequencer,
   createLiveSetClient,
   liveListCacheKey,
@@ -285,7 +288,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v80', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v81', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -297,7 +300,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v80', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v80'/);
+  assert.match(sw, /CACHE_VERSION = 'v81'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -647,6 +650,148 @@ test('createLiveSetWithMembers creates first, then adds; failures collected', as
     /not created/);
 });
 
+test('addMember is idempotent: ignore-duplicates + 409/23505 = success', async () => {
+  const calls = [];
+  const ok = createLiveSetClient({
+    account: {
+      rest: async (path, opts) => { calls.push([path, opts]); return []; },
+    },
+  });
+  // Already-member (ignored duplicate) resolves with no row.
+  assert.deepEqual(await ok.addMember('s1', 'u1'), []);
+  assert.equal(calls[0][0],
+    '/rest/v1/live_set_members?on_conflict=set_id,user_id');
+  assert.equal(calls[0][1].method, 'POST');
+  assert.deepEqual(calls[0][1].body, { set_id: 's1', user_id: 'u1' });
+  assert.match(calls[0][1].headers.Prefer,
+    /resolution=ignore-duplicates,return=representation/);
+
+  const conflict = (status, code) => createLiveSetClient({
+    account: {
+      rest: async () => {
+        const err = new Error('duplicate key');
+        err.status = status;
+        err.code = code;
+        throw err;
+      },
+    },
+  });
+  assert.deepEqual(await conflict(409, '23505').addMember('s1', 'u1'), []);
+  assert.deepEqual(await conflict(409, null).addMember('s1', 'u1'), []);
+  assert.deepEqual(await conflict(400, '23505').addMember('s1', 'u1'), []);
+  await assert.rejects(conflict(403, '42501').addMember('s1', 'u1'),
+    /duplicate key/);
+  assert.equal(isAlreadyMemberError({ status: 409 }), true);
+  assert.equal(isAlreadyMemberError({ code: '23505' }), true);
+  assert.equal(isAlreadyMemberError({ status: 403, code: '42501' }), false);
+  assert.equal(isAlreadyMemberError(null), false);
+
+  // The batch helper also treats already-member as added, so a
+  // retry after a lost add response never reports a false failure.
+  const batch = await addLiveSetMembers({
+    addMember: async (setId, userId) => {
+      if (userId === 'already') {
+        const err = new Error('duplicate key');
+        err.status = 409;
+        err.code = '23505';
+        throw err;
+      }
+      if (userId === 'bad') throw new Error('nope');
+      return [];
+    },
+  }, 's1', ['u1', 'already', 'bad']);
+  assert.deepEqual(batch.added, ['u1', 'already']);
+  assert.deepEqual(batch.failed.map((f) => f.user_id), ['bad']);
+});
+
+test('findRecentOwnSet matches only a new, recent, own, same-name set', () => {
+  const sinceMs = Date.parse('2026-12-30T00:00:00.000Z');
+  const at = (offsetMs) => new Date(sinceMs + offsetMs).toISOString();
+  const sets = [
+    { id: 'known', name: 'Sunday', owner_id: 'me', created_at: at(5000) },
+    { id: 'theirs', name: 'Sunday', owner_id: 'other', created_at: at(5000) },
+    { id: 'old', name: 'Sunday', owner_id: 'me', created_at: at(-3600000) },
+    { id: 'other-name', name: 'Friday', owner_id: 'me', created_at: at(5000) },
+    { id: 'match', name: ' sunday ', owner_id: 'me', created_at: at(2000) },
+    { id: 'later', name: 'Sunday', owner_id: 'me', created_at: at(9000) },
+  ];
+  const found = findRecentOwnSet(sets, {
+    name: 'Sunday', ownerId: 'me', sinceMs, knownIds: ['known'],
+  });
+  assert.equal(found.id, 'later'); // latest qualifying match wins
+  assert.equal(findRecentOwnSet(sets, {
+    name: 'Sunday', ownerId: 'me', sinceMs, knownIds: ['known', 'later', 'match'],
+  }), null);
+  // 60s clock-skew allowance, but no further.
+  assert.equal(findRecentOwnSet(
+    [{ id: 'skew', name: 'Sunday', owner_id: 'me', created_at: at(-30000) }],
+    { name: 'Sunday', ownerId: 'me', sinceMs }).id, 'skew');
+  assert.equal(findRecentOwnSet(null,
+    { name: 'Sunday', ownerId: 'me', sinceMs }), null);
+  assert.equal(findRecentOwnSet(sets,
+    { name: '', ownerId: 'me', sinceMs }), null);
+});
+
+test('create recovery: lost response adopts existing set, never duplicates', async () => {
+  assert.equal(isAmbiguousCreateError(new TypeError('Failed to fetch')), true);
+  assert.equal(isAmbiguousCreateError({ status: 0 }), true);
+  assert.equal(isAmbiguousCreateError({ status: 503 }), true);
+  assert.equal(isAmbiguousCreateError({ status: 400 }), false);
+  assert.equal(isAmbiguousCreateError({ status: 401 }), false);
+
+  let creates = 0;
+  const addedTo = [];
+  const client = {
+    createSet: async () => { creates += 1; throw new TypeError('lost'); },
+    addMember: async (setId, userId) => { addedTo.push(`${setId}:${userId}`); },
+  };
+  const result = await createLiveSetWithMembers(client, 'Sunday', ['u1'], {
+    recoverCreatedSet: async () => ({ id: 'existing', name: 'Sunday' }),
+  });
+  assert.equal(creates, 1); // no second create
+  assert.equal(result.set.id, 'existing');
+  assert.equal(result.recovered, true);
+  assert.deepEqual(addedTo, ['existing:u1']);
+  assert.deepEqual(result.added, ['u1']);
+
+  // No match found: original error surfaces, nothing adopted.
+  await assert.rejects(
+    createLiveSetWithMembers(client, 'Sunday', [], {
+      recoverCreatedSet: async () => null,
+    }),
+    /lost/);
+  // Recovery lookup itself failing also surfaces the original error.
+  await assert.rejects(
+    createLiveSetWithMembers(client, 'Sunday', [], {
+      recoverCreatedSet: async () => { throw new Error('list failed'); },
+    }),
+    /lost/);
+  // Definite 4xx: recovery must not run (nothing was created).
+  let recoveries = 0;
+  await assert.rejects(
+    createLiveSetWithMembers({
+      createSet: async () => {
+        const err = new Error('bad name');
+        err.status = 400;
+        throw err;
+      },
+      addMember: async () => {},
+    }, 'Sunday', [], {
+      recoverCreatedSet: async () => { recoveries += 1; return { id: 'x' }; },
+    }),
+    /bad name/);
+  assert.equal(recoveries, 0);
+  // Id-less "success" is ambiguous too and recovers the same way.
+  const idless = await createLiveSetWithMembers({
+    createSet: async () => null,
+    addMember: async () => {},
+  }, 'Sunday', [], {
+    recoverCreatedSet: async () => ({ id: 'existing', name: 'Sunday' }),
+  });
+  assert.equal(idless.set.id, 'existing');
+  assert.equal(idless.recovered, true);
+});
+
 test('list view: New live set opens a modal picker, no inline input', () => {
   assert.doesNotMatch(liveSet, /live-create-input/);
   assert.doesNotMatch(css, /live-create-input/);
@@ -663,7 +808,16 @@ test('list view: New live set opens a modal picker, no inline input', () => {
   assert.match(liveSet, /label: 'Cancel', kind: 'ghost'/);
   assert.match(liveSet, /label: 'Create', kind: 'primary'/);
   // Create then add selected; a retry never creates a second set.
-  assert.match(liveSet, /createLiveSetWithMembers\(\s+client, name, checkedIds\(\)\)/);
+  assert.match(liveSet, /createLiveSetWithMembers\(\s+client, name, checkedIds\(\), \{/);
+  // Non-dismissible create modal: Escape/backdrop cannot drop it
+  // once a set may exist; explicit Cancel (busy-guarded) is the exit.
+  assert.match(liveSet, /title: 'New live set',\s+body,\s+(?:\/\/[^\n]*\n\s+)+dismissible: false,/);
+  assert.match(liveSet, /label: 'Cancel', kind: 'ghost',\s+onClick: \(close\) => \{\s+if \(busy\) return false;/);
+  // Create/Cancel disabled while pending; lost-response recovery
+  // reloads the list and matches a recent own set.
+  assert.match(liveSet, /querySelectorAll\('\.modal-actions \.btn'\)/);
+  assert.match(liveSet, /recoverCreatedSet: async \(\) => \{/);
+  assert.match(liveSet, /findRecentOwnSet\(latestSets, \{/);
   assert.match(liveSet, /addLiveSetMembers\(\s+client, createdSet\.id, pendingIds\)/);
   assert.match(liveSet, /Retry adding/);
   assert.match(css, /\.live-member-pick \{/);
