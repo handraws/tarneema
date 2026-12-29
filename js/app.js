@@ -84,11 +84,11 @@ import {
   markSongReady,
 } from './admin-tools.js';
 import { printSong, printPlaylist } from './print.js';
-import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagingHostname } from './account.js';
+import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagingHostname, needsDisplayName, validateProfileInput } from './account.js';
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
-import { liveSetsView, liveSetDetailView, purgeLiveSetCaches } from './live-set.js';
+import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl } from './live-set.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -127,6 +127,13 @@ let pendingOps = []; // role-based ops queued for the Edge Function
 let account = null; // Supabase account client; null until config loads,
                     // disabled (no UI, no network) unless config.json
                     // carries supabaseUrl + supabaseAnonKey
+let profileDialogState = null; // { userId, required, close } while the
+                    // profile dialog (sidebar or required-name prompt)
+                    // is open — one at a time, tied to one account, so
+                    // sign-out/account change can close it and the
+                    // prompt can never stack or loop
+let profilePromptTimer = null; // deferred required-name prompt while
+                    // another modal (e.g. sign-in) is still open
 
 const libraryState = { query: '', keys: [], keysOpen: false, status: '', limit: 200 };
 const songView = { key: '', transpose: 0, viewMenuOpen: false };
@@ -648,7 +655,18 @@ async function loadAll() {
       if (!nextUserId && currentRoute().parts[0] === 'live') {
         location.hash = '#/';
       }
+      // A profile dialog belongs to the account that opened it:
+      // sign-out / account change closes it rather than letting it
+      // save (or keep prompting) as the previous person. The
+      // required prompt's own Sign out button lands here too.
+      if (profileDialogState && profileDialogState.userId !== nextUserId) {
+        profileDialogState.close?.('account-changed');
+      }
       render();
+      // Signed in (fresh sign-in or session restore) with no display
+      // name on the profile: prompt for one, non-dismissibly. No-op
+      // for guests, unavailable, and anyone who already has a name.
+      maybePromptForProfileName();
       // Signed in: pull/push playlists; signed out: back to local-only.
       playlistSync.accountChanged();
       // Signed in (or role landed) with queued ops: replay them.
@@ -981,6 +999,203 @@ async function signInDialog() {
   clearInterval(cooldownTimer);
 }
 
+/**
+ * Profile dialog: display name (required — the band sees it in Live
+ * Set presence/member lists) + optional photo URL, with the
+ * initial-letter avatar as fallback/preview. Two entries:
+ * - sidebar Account -> Profile (dismissible, Cancel), and
+ * - required prompt on sign-in/session restore when the profile has
+ *   no name yet (non-dismissible: no Escape/backdrop/Cancel; Save or
+ *   Sign out are the only ways out).
+ * One dialog at a time, bound to the account that opened it: the
+ * account-change handler closes it on sign-out/account switch, and
+ * save re-checks the account before and after the PATCH, so it can
+ * never write one person's name onto another's profile.
+ */
+async function profileDialog({ required = false } = {}) {
+  if (!account?.enabled || profileDialogState) return null;
+  const userId = account.userId() ? String(account.userId()) : null;
+  if (!userId) return null; // guests never see this
+  const { user, profile } = account.state;
+  const email = profile?.email || user?.email || '';
+  const nameInput = h('input', {
+    class: 'field-input', type: 'text', dir: 'auto', required: true,
+    autocomplete: 'name', maxlength: '100',
+    value: profile?.display_name
+      || user?.user_metadata?.full_name || user?.user_metadata?.name || '',
+    placeholder: 'Your name (shown to the band)',
+    'aria-label': 'Display name (required)',
+  });
+  const avatarInput = h('input', {
+    class: 'field-input', type: 'url', dir: 'ltr',
+    value: profile?.avatar_url || '',
+    placeholder: 'Photo URL (https://…) — optional',
+    'aria-label': 'Photo URL (optional)',
+  });
+  const preview = h('span', { class: 'profile-dialog-preview' });
+  const renderPreview = () => {
+    preview.replaceChildren(avatarEl({
+      display_name: nameInput.value,
+      email,
+      avatar_url: avatarInput.value.trim(),
+    }, 'live-avatar live-avatar-large'));
+  };
+  nameInput.addEventListener('input', renderPreview);
+  avatarInput.addEventListener('input', renderPreview);
+  renderPreview();
+  const statusEl = h('p', {
+    class: 'form-error account-status', role: 'alert', 'aria-live': 'polite',
+  });
+  const body = h('div', { class: 'profile-dialog' },
+    h('p', { class: 'modal-message' },
+      required
+        ? 'Add your name so the band knows who is who in Live Set. ' +
+          'A photo is optional — without one, your initials are shown.'
+        : 'Your name and photo are shown to the band in Live Set. ' +
+          'Without a photo, your initials are shown.'),
+    h('div', { class: 'profile-dialog-row' },
+      preview,
+      h('div', { class: 'profile-dialog-fields' },
+        field('Name (required)', nameInput),
+        field('Photo URL (optional)', avatarInput),
+      ),
+    ),
+    statusEl,
+  );
+  let busy = false;
+  const accountStillMine = () =>
+    account.userId() && String(account.userId()) === userId;
+  const save = async (close) => {
+    if (busy) return false;
+    const check = validateProfileInput({
+      displayName: nameInput.value,
+      avatarUrl: avatarInput.value,
+    });
+    if (!check.ok) {
+      statusEl.textContent = check.message;
+      (check.message.startsWith('Photo') ? avatarInput : nameInput).focus();
+      return false;
+    }
+    if (!accountStillMine()) return false;
+    // avatar_url arrives with supabase/live-set.sql; before that SQL
+    // lands the loaded profile has no such key, and PATCHing the
+    // column would fail the whole save. Omit it when unknown and
+    // empty; a photo the user actually entered still goes (and any
+    // server error is shown, keeping the dialog open).
+    const patch = { display_name: check.displayName };
+    if ((profile && 'avatar_url' in profile) || check.avatarUrl) {
+      patch.avatar_url = check.avatarUrl || null;
+    }
+    busy = true;
+    statusEl.textContent = 'Saving…';
+    try {
+      const rows = await account.rest(
+        `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
+        {
+          method: 'PATCH',
+          body: patch,
+          headers: { Prefer: 'return=representation' },
+        },
+      );
+      if (!accountStillMine()) return false; // switched mid-save
+      if (!Array.isArray(rows) || !rows.length) {
+        statusEl.textContent =
+          'Your profile could not be found on the server — ' +
+          'try again, or sign out and back in.';
+        return false;
+      }
+      // Local state first (stops the required prompt reappearing),
+      // then close and refresh the sidebar name/avatar.
+      account.setProfileLocal({ id: userId, email, ...patch });
+      close('saved');
+      renderHeader();
+      return false;
+    } catch (err) {
+      if (!accountStillMine()) return false;
+      statusEl.textContent = err instanceof TypeError || !navigator.onLine
+        ? 'Could not save — check your connection and try again.'
+        : `Could not save profile: ${err?.message || 'unknown error'}`;
+      return false;
+    } finally {
+      busy = false;
+    }
+  };
+  const signOut = async (close) => {
+    if (busy) return false;
+    busy = true;
+    try {
+      // onChange closes this dialog (account changed to guest) and
+      // re-renders; the close below is then a no-op.
+      await account.signOut();
+      close('signed-out');
+    } finally {
+      busy = false;
+    }
+    return false;
+  };
+  for (const input of [nameInput, avatarInput]) {
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        body.closest('.modal')?.querySelector('.btn-primary')?.click();
+      }
+    });
+  }
+  profileDialogState = { userId, required, close: null };
+  let result = null;
+  try {
+    result = await openModal({
+      title: required ? 'Add your name' : 'Profile',
+      body,
+      dismissible: !required,
+      actions: required
+        ? [
+            { label: 'Sign out', kind: 'ghost', onClick: signOut },
+            { label: 'Save profile', kind: 'primary', onClick: save },
+          ]
+        : [
+            { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+            { label: 'Save profile', kind: 'primary', onClick: save },
+          ],
+      onOpen: (close) => {
+        if (profileDialogState?.userId === userId) {
+          profileDialogState.close = close;
+        }
+      },
+    });
+  } finally {
+    if (profileDialogState?.userId === userId) profileDialogState = null;
+  }
+  // Closed because the account changed under it: the new account may
+  // itself need the required prompt (the onChange call was skipped
+  // while this dialog was still registered). Save/sign-out never
+  // re-prompt — the name is set, or there is no account any more.
+  if (result === 'account-changed') maybePromptForProfileName();
+  return result;
+}
+
+/**
+ * Required-name prompt gate, called on every account change
+ * (sign-in and session restore alike). needsDisplayName() is the
+ * whole policy: signed-in + loaded profile + blank name. Deferred
+ * while another modal is open (the sign-in dialog is still up when
+ * its verify adopts the session) and re-checked from scratch when
+ * the timer fires, so an account switch in between prompts — or
+ * doesn't — for whoever is signed in then, never the old account.
+ */
+function maybePromptForProfileName() {
+  if (!account?.enabled || profileDialogState || profilePromptTimer) return;
+  if (!needsDisplayName(account.state)) return;
+  if (isModalOpen()) {
+    profilePromptTimer = setTimeout(() => {
+      profilePromptTimer = null;
+      maybePromptForProfileName();
+    }, 400);
+    return;
+  }
+  void profileDialog({ required: true });
+}
+
 function accountSection() {
   if (!account?.enabled) return null;
   const { status, user, profile } = account.state;
@@ -995,6 +1210,8 @@ function accountSection() {
     const email = profile?.email || user?.email || '';
     return wrap([
       h('div', { class: 'account-user' },
+        // Photo if set, initial-letter avatar otherwise.
+        avatarEl({ display_name: name, email, avatar_url: profile?.avatar_url }),
         h('span', { class: 'account-name' }, name || email),
         h('span', { class: 'badge badge-role' }, roleLabel(account.role)),
       ),
@@ -1005,6 +1222,14 @@ function accountSection() {
           ? h('p', { class: 'hint account-sync-status' },
               `Playlists: ${syncStatusLabel(playlistSync.status)}`)
           : null,
+      h('button', {
+        type: 'button', class: 'btn sidebar-tool-btn',
+        onclick: () => {
+          sidebarOpen = false;
+          renderHeader();
+          void profileDialog();
+        },
+      }, 'Profile'),
       h('button', {
         type: 'button', class: 'btn sidebar-tool-btn',
         onclick: async () => { await account.signOut(); renderHeader(); },

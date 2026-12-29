@@ -259,6 +259,20 @@ create trigger live_sets_protect
 -- Create a set and its owner membership atomically (a set whose owner
 -- is not a member would be a bootstrap trap). Also backfills the
 -- caller's profile row if the signup trigger somehow missed it.
+--
+-- RETURNS TABLE makes id/name/owner_id/version/created_at/updated_at
+-- PL/pgSQL OUT variables, which collide with the same-named columns
+-- in ON CONFLICT (id) and RETURNING * below ("column reference id is
+-- ambiguous" at call time). The output names are the API contract
+-- (the client reads id/name/owner_id/version/...), so they cannot be
+-- renamed without a DROP FUNCTION + client change. Instead
+-- #variable_conflict use_column resolves every ambiguous reference
+-- to the column: this body never reads an OUT variable (the result
+-- is produced by RETURN QUERY from a qualified select), and every
+-- local/parameter is v_*/p_* prefixed, so use_column cannot capture
+-- an intended variable reference. Same pattern in
+-- list_band_profiles() below, whose column refs are also all
+-- table-qualified (p.*).
 create or replace function public.create_live_set(p_name text)
 returns table (
   id uuid,
@@ -272,6 +286,7 @@ language plpgsql
 security definer
 set search_path = public
 as $$
+#variable_conflict use_column
 declare
   v_uid uuid := auth.uid();
   v_name text := btrim(coalesce(p_name, ''));
@@ -387,7 +402,11 @@ $$;
 -- aside), so listing band members needs this narrow definer RPC:
 -- id/email/display_name/avatar_url only — never role. Any signed-in
 -- user may list (the band is a closed group; membership itself is
--- still owner-managed per set).
+-- still owner-managed per set). RETURNS TABLE id/email/display_name/
+-- avatar_url are PL/pgSQL OUT variables (and the client's field
+-- names, so no renaming); every column reference below is qualified
+-- (p.*) and #variable_conflict use_column covers anything left
+-- ambiguous — this body never reads an OUT variable.
 create or replace function public.list_band_profiles()
 returns table (
   id uuid,
@@ -400,6 +419,7 @@ stable
 security definer
 set search_path = public
 as $$
+#variable_conflict use_column
 begin
   if auth.uid() is null then
     raise exception 'not_signed_in' using errcode = '42501';

@@ -141,6 +141,50 @@ export function sessionFresh(session, nowSeconds = Date.now() / 1000) {
   );
 }
 
+/**
+ * True only when a signed-in user's loaded profile has no display
+ * name yet — the one case app.js must prompt for a name (the band
+ * sees names/avatars in Live Set presence and member lists).
+ * Guests/disabled never prompt, and neither does 'unavailable' or a
+ * missing profile row: the name is simply unknown then, and
+ * prompting could trap the user behind a save that cannot land
+ * (offline, or no profile row to PATCH). Existing users with a
+ * name (even with surrounding spaces trimmed) are never prompted.
+ */
+export function needsDisplayName(state) {
+  return Boolean(
+    state &&
+      state.status === 'signed-in' &&
+      state.profile &&
+      !String(state.profile.display_name || '').trim(),
+  );
+}
+
+/**
+ * Profile form validation (sidebar Profile dialog + the required
+ * name prompt share it): name is required, photo URL is optional
+ * and must be http(s) when given (mirrors the avatar_url check
+ * constraint in supabase/live-set.sql). Returns the trimmed values
+ * to save, or a friendly message.
+ */
+export function validateProfileInput({ displayName, avatarUrl } = {}) {
+  const name = String(displayName || '').trim();
+  if (!name) {
+    return { ok: false, message: 'Enter your name — the band will see it.' };
+  }
+  if (name.length > 100) {
+    return { ok: false, message: 'That name is too long (100 characters max).' };
+  }
+  const avatar = String(avatarUrl || '').trim();
+  if (avatar && !(/^https?:\/\/\S+$/.test(avatar) && avatar.length <= 2048)) {
+    return {
+      ok: false,
+      message: 'Photo URL must start with https:// (or be empty).',
+    };
+  }
+  return { ok: true, displayName: name, avatarUrl: avatar };
+}
+
 export function parseStoredSession(raw) {
   if (!raw) return null;
   try {
@@ -313,12 +357,21 @@ export function createAccountClient(config, deps = {}) {
       return session.access_token || null;
     },
     /** Merge a profile edit into local state without notifying
-     *  listeners (a notify re-renders the whole route; the Live Set
-     *  view already shows the saved values). Sidebar catches up on
-     *  its next render. */
+     *  listeners (a notify re-renders the whole route; the profile
+     *  dialog re-renders the header/sidebar itself). Also what stops
+     *  the required-name prompt reappearing after a save:
+     *  needsDisplayName(state) sees the new name immediately. */
     setProfileLocal(patch) {
-      if (state.profile && patch && typeof patch === 'object') {
+      if (!patch || typeof patch !== 'object') return;
+      if (state.profile) {
         state = { ...state, profile: { ...state.profile, ...patch } };
+      } else if (patch.id && state.user?.id
+          && String(patch.id) === String(state.user.id)) {
+        // Profile row was not loaded (unavailable at sign-in) but a
+        // save just landed server-side: adopt the saved fields for
+        // THIS user so the sidebar shows the name without a reload.
+        // Role stays absent (= viewer) until a real profile fetch.
+        state = { ...state, profile: { ...patch } };
       }
     },
 

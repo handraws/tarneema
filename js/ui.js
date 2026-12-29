@@ -123,7 +123,10 @@ function installModalViewportListeners() {
  * Modal dialog. `body` is a DOM node; `actions` is
  * [{ label, kind: 'primary'|'danger'|'ghost', onClick(close) }].
  * Returning false from onClick keeps the dialog open (validation).
- * Resolves via close(result). Escape / backdrop click cancels.
+ * Resolves via close(result). Escape / backdrop click cancels —
+ * unless dismissible is false, in which case neither does and the
+ * dialog can only leave through one of its actions (sign-in, the
+ * required profile-name prompt).
  */
 export function openModal({ title, body, actions = [], onOpen, dismissible = true }) {
   const root = document.getElementById('modal-root');
@@ -150,7 +153,9 @@ export function openModal({ title, body, actions = [], onOpen, dismissible = tru
     const onKey = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        close(null);
+        // Non-dismissible dialogs (required name prompt, sign-in)
+        // must not be escapable — actions are the only way out.
+        if (dismissible) close(null);
       }
     };
     document.addEventListener('keydown', onKey, true);

@@ -9,7 +9,6 @@ import {
   movedIds,
   presenceEntries,
   applyPresenceDiff,
-  isValidAvatarUrl,
   createRequestSequencer,
   createLiveSetClient,
   liveListCacheKey,
@@ -118,13 +117,6 @@ test('applyPresenceDiff joins and leaves by phx_ref', () => {
   assert.deepEqual(Object.keys(state), ['u2']);
 });
 
-test('isValidAvatarUrl allows empty or http(s) only', () => {
-  assert.equal(isValidAvatarUrl(''), true);
-  assert.equal(isValidAvatarUrl('https://example.com/a.png'), true);
-  assert.equal(isValidAvatarUrl('javascript:alert(1)'), false);
-  assert.equal(isValidAvatarUrl('data:image/png;base64,x'), false);
-});
-
 // ---------------------------------------------------------------------------
 // SQL: schema, RLS, RPCs, realtime publication, presence authorization
 // ---------------------------------------------------------------------------
@@ -197,6 +189,36 @@ test('sql: RPCs — atomic create, version-checked reorder, band picker', () => 
   assert.doesNotMatch(picker, /p\.role/);
 });
 
+test('sql: RETURNS TABLE outputs cannot collide with columns (ambiguous id)', () => {
+  // Regression: create_live_set's OUT variables (id/name/...) made
+  // ON CONFLICT (id) / RETURNING * ambiguous at call time. Output
+  // names are the client contract, so the fix is the directive, not
+  // renaming (renaming would also need DROP FUNCTION — create or
+  // replace cannot change a return type).
+  for (const fn of ['create_live_set(p_name text)', 'list_band_profiles()']) {
+    const start = sql.indexOf(`function public.${fn}`);
+    assert.ok(start >= 0, fn);
+    const body = sql.slice(start, sql.indexOf('$$;', start));
+    assert.match(body, /as \$\$\n#variable_conflict use_column\n/, fn);
+  }
+  // Exactly the two RETURNS TABLE functions carry the directive.
+  assert.equal([...sql.matchAll(/^#variable_conflict use_column$/gm)].length, 2);
+  assert.equal([...sql.matchAll(/returns table \(/g)].length, 2);
+  // Output field names unchanged (client reads rows[0].id etc.).
+  assert.match(sql, /returns table \(\s+id uuid,\s+name text,\s+owner_id uuid,\s+version bigint,\s+created_at timestamptz,\s+updated_at timestamptz\s+\)/);
+  assert.match(sql, /returns table \(\s+id uuid,\s+email text,\s+display_name text,\s+avatar_url text\s+\)/);
+  assert.match(liveSet, /return Array\.isArray\(rows\) \? rows\[0\] : rows;/);
+  // The colliding statements are still there, now column-resolved;
+  // every other reference in both bodies is qualified or v_*/p_*.
+  assert.match(sql, /on conflict \(id\) do nothing;/);
+  assert.match(sql, /returning \* into v_set;/);
+  assert.match(sql, /where s\.id = v_set\.id;/);
+  const picker = sql.slice(sql.indexOf('function public.list_band_profiles()'),
+    sql.indexOf('Row Level Security'));
+  assert.match(picker, /order by p\.display_name nulls last, p\.email nulls last;/);
+  assert.doesNotMatch(picker, /(?<![\w.])display_name(?![\w])\s*(,|from|where)/);
+});
+
 test('sql: grants — authenticated CRUD, anon nothing, service_role all', () => {
   assert.match(sql, /revoke all on public\.live_sets, public\.live_set_members,\s+public\.live_set_items from public, anon/);
   assert.match(sql, /grant select, insert, update, delete\s+on public\.live_sets, public\.live_set_members, public\.live_set_items\s+to authenticated/);
@@ -229,9 +251,13 @@ test('client: REST via account, reorder carries expected version', () => {
   assert.match(liveSet, /p_expected_version: expectedVersion/);
   assert.match(liveSet, /rpc\/list_band_profiles/);
   assert.match(liveSet, /searchSongs\(ctx\.library\?\.songs/);
-  // Profile edit patches only the caller's own profile row.
-  assert.match(liveSet, /\/rest\/v1\/profiles\?id=eq\./);
-  assert.match(liveSet, /My profile/);
+  // Profile editing moved to the sidebar Account section (app.js);
+  // the Live Set list page no longer carries a profile section and
+  // this module never patches profiles.
+  assert.doesNotMatch(liveSet, /profileSection|My profile|saveProfile/);
+  assert.doesNotMatch(liveSet, /\/rest\/v1\/profiles/);
+  // Avatar (photo or initials) is shared with the sidebar/dialog.
+  assert.match(liveSet, /export function avatarEl\(/);
 });
 
 test('client: offline snapshot is read-only and never uploaded', () => {
@@ -252,7 +278,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v77', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v78', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -264,7 +290,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v77', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v77'/);
+  assert.match(sw, /CACHE_VERSION = 'v78'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -379,7 +405,7 @@ test('purgeLiveSetCaches: keep one account, or purge all on sign-out', () => {
 });
 
 test('app: purge + navigate off live view on sign-out/account change', () => {
-  assert.match(app, /import \{ liveSetsView, liveSetDetailView, purgeLiveSetCaches \}/);
+  assert.match(app, /import \{ liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl \}/);
   // Previous user -> null/other purges all; null -> user keeps only
   // that user's scoped keys; confirmed guest purges all. All before
   // render() so the next view cannot read the old account's copy.

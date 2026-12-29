@@ -154,11 +154,6 @@ export function applyPresenceDiff(state, diff) {
   return next;
 }
 
-export function isValidAvatarUrl(value) {
-  const v = String(value || '').trim();
-  return !v || (/^https?:\/\/\S+$/.test(v) && v.length <= 2048);
-}
-
 /**
  * Latest-request-wins sequencing, keyed (e.g. 'list', 'set:<id>').
  * begin() returns a token; only the most recent token for a key
@@ -371,13 +366,6 @@ export function createLiveSetClient(ctx) {
         },
       });
     },
-    saveProfile(userId, patch) {
-      return rest(`/rest/v1/profiles?id=eq.${eq(userId)}`, {
-        method: 'PATCH',
-        body: patch,
-        headers: { Prefer: 'return=representation' },
-      });
-    },
   };
 }
 
@@ -509,7 +497,9 @@ function cacheClear(key) {
 // Small shared UI pieces
 // ---------------------------------------------------------------------------
 
-function avatarEl(person, className = 'live-avatar') {
+// Exported for app.js: the sidebar account row and the profile
+// dialog show the same photo-or-initials avatar as presence/members.
+export function avatarEl(person, className = 'live-avatar') {
   const name = person?.display_name || person?.name || '';
   const email = person?.email || '';
   const url = String(person?.avatar_url || '').trim();
@@ -781,80 +771,9 @@ function connectLiveRealtime(ctx, { setId, self, onChange, onPresence, onStatus 
 }
 
 // ---------------------------------------------------------------------------
-// List view (#/live) + My profile
+// List view (#/live). Profile editing lives in the sidebar Account
+// section (app.js profile dialog), not on this page.
 // ---------------------------------------------------------------------------
-
-function profileSection(ctx, client, statusEl) {
-  const ownerId = String(ctx.account.userId() || '');
-  const profile = ctx.account.state.profile || {};
-  const user = ctx.account.state.user || {};
-  const nameInput = h('input', {
-    class: 'field-input', type: 'text', dir: 'auto',
-    value: profile.display_name || user.user_metadata?.full_name || '',
-    placeholder: 'Your name (shown to the band)',
-    'aria-label': 'Display name',
-  });
-  const avatarInput = h('input', {
-    class: 'field-input', type: 'url', dir: 'ltr',
-    value: profile.avatar_url || '',
-    placeholder: 'Photo URL (https://…) — optional',
-    'aria-label': 'Avatar photo URL',
-  });
-  const preview = h('span', { class: 'live-profile-preview' });
-  const renderPreview = () => {
-    preview.replaceChildren(avatarEl({
-      display_name: nameInput.value,
-      email: profile.email || user.email || '',
-      avatar_url: avatarInput.value.trim(),
-    }, 'live-avatar live-avatar-large'));
-  };
-  nameInput.addEventListener('input', renderPreview);
-  avatarInput.addEventListener('input', renderPreview);
-  renderPreview();
-
-  const saveBtn = h('button', {
-    type: 'button', class: 'btn btn-small',
-    onclick: async () => {
-      const displayName = nameInput.value.trim();
-      const avatarUrl = avatarInput.value.trim();
-      if (!isValidAvatarUrl(avatarUrl)) {
-        statusEl.textContent = 'Photo URL must start with https:// (or be empty).';
-        return;
-      }
-      saveBtn.disabled = true;
-      statusEl.textContent = 'Saving profile…';
-      try {
-        const patch = {
-          display_name: displayName || null,
-          avatar_url: avatarUrl || null,
-        };
-        // Never patch a profile as a different account than the one
-        // this section was rendered for.
-        if (String(ctx.account.userId() || '') !== ownerId) return;
-        await client.saveProfile(ownerId, patch);
-        if (String(ctx.account.userId() || '') !== ownerId) return;
-        ctx.account.setProfileLocal?.(patch);
-        statusEl.textContent = 'Profile saved ✓';
-      } catch (err) {
-        statusEl.textContent = errorText(err, 'Could not save profile');
-      } finally {
-        saveBtn.disabled = false;
-      }
-    },
-  }, 'Save profile');
-
-  return h('section', { class: 'live-profile', 'aria-label': 'My profile' },
-    h('h2', { class: 'live-section-title' }, 'My profile'),
-    h('div', { class: 'live-profile-row' },
-      preview,
-      h('div', { class: 'live-profile-fields' },
-        field('Name', nameInput),
-        field('Photo URL', avatarInput),
-      ),
-    ),
-    h('div', { class: 'live-profile-actions' }, saveBtn),
-  );
-}
 
 export function liveSetsView(ctx) {
   const client = createLiveSetClient(ctx);
@@ -913,7 +832,6 @@ export function liveSetsView(ctx) {
     h('div', { class: 'live-create-row' }, nameInput, createBtn),
     statusEl,
     listEl,
-    profileSection(ctx, client, statusEl),
   );
 
   const renderList = (sets, band, readOnly) => {
@@ -966,8 +884,8 @@ export function liveSetsView(ctx) {
         savedAt: new Date().toISOString(),
         sets: cacheableLiveList(sets),
       });
-      // Quiet polls only refresh the list — never clobber a profile /
-      // create status message the user is reading.
+      // Quiet polls only refresh the list — never clobber a create
+      // status message the user is reading.
       if (!quiet) {
         statusEl.textContent = sets.length
           ? `${sets.length} live set${sets.length === 1 ? '' : 's'}`
@@ -993,7 +911,7 @@ export function liveSetsView(ctx) {
   }
   load();
   // Keep the list fresh (e.g. someone adds you to a set) without
-  // touching the create/profile inputs above it.
+  // touching the create input above it.
   whileMounted(wrap, 5000, () => {
     if (document.visibilityState === 'visible' && navigator.onLine) load({ quiet: true });
   });
