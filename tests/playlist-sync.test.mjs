@@ -267,3 +267,15 @@ test('sync before local mirror loads never tombstones playlists', async () => {
   assert.equal(res.reason, 'not-ready');
   assert.equal(server.playlists.get(row.id).deleted_at, null);
 });
+
+test('duplicate/malformed local items cannot block sync (desktop regression)', async () => {
+  const { localPlaylistToItemRows } = await import('../js/playlist-sync.js');
+  const { rows } = localPlaylistToItemRows({ name: 'X', items: [
+    { songId: 1, transpose: 0 }, { songId: 1, transpose: 2 },
+    { songId: null }, { type: 'note', id: 'n1', text: '  ' },
+    { type: 'note', id: 'n2', text: 'hi' }, { type: 'note', id: 'n2', text: 'hi' },
+  ] }, '11111111-1111-4111-8111-111111111111', {});
+  assert.equal(rows.length, 2);
+  assert.equal(new Set(rows.map((r) => r.id)).size, 2);
+  assert.deepEqual(rows.map((r) => r.position), [0, 1]);
+});

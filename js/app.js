@@ -2119,7 +2119,7 @@ function accountSection() {
         ? h('p', { class: 'hint' }, 'Sync unavailable right now — songs and local playlists still work.')
         : playlistSync && syncStatusLabel(playlistSync.status)
           ? h('p', { class: 'hint account-sync-status' },
-              `Playlists: ${syncStatusLabel(playlistSync.status)}`)
+              `Playlists: ${syncStatusLabel(playlistSync.status)}${playlistSync.status === 'error' && playlistSync.lastError ? ` (${playlistSync.lastError.status || ''} ${playlistSync.lastError.message || ''})`.trimEnd() : ''}`)
           : null,
       h('button', {
         type: 'button', class: 'btn sidebar-tool-btn',
