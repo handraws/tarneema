@@ -792,6 +792,7 @@ export function renderSongEditor(librarySong, ctx) {
               const next = await chordDialog('Edit chord', chord);
               if (next) {
                 segAt(selected.s, selected.l, selected.seg).chords[selected.c] = next;
+                selected = null; // Save chord auto-deselects (Andrew)
                 changed();
               }
             },
@@ -856,8 +857,9 @@ export function renderSongEditor(librarySong, ctx) {
       const chord = segAt(s, l, seg)?.chords[c];
       if (chord === undefined) return;
       const next = await chordDialog('Edit chord', chord);
-      if (next && next !== chord) {
+      if (next) {
         segAt(s, l, seg).chords[c] = next;
+        selected = null; // Save chord auto-deselects (Andrew)
         changed();
       }
       return;

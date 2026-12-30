@@ -295,7 +295,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v95', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v96', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -307,7 +307,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v95', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v95'/);
+  assert.match(sw, /CACHE_VERSION = 'v96'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
