@@ -30,6 +30,12 @@
 //   Same-name playlists created deliberately later are allowed.
 // - Playlists mapped to a different account on this device are never
 //   uploaded to the new account; they stay local-only.
+// - A mapping tagged to this account whose uuid actually belongs to
+//   another account's row (stale mirror from an account switch) is
+//   invisible in the owner-filtered pull, so the push upsert hits
+//   RLS 403. That playlist is remapped to a fresh uuid owned by the
+//   current account (items regenerated too) and pushed again —
+//   never deleted, and the other account's row is never touched.
 
 import { normalizeTranspose } from './music.js';
 import { isPlaylistNote, normalizeLocalPlaylists } from './store.js';
@@ -93,8 +99,8 @@ export function remotePlaylistToLocal(row, itemRows) {
 }
 
 /** Local playlist -> playlist_items rows with stable item uuids. */
-export function localPlaylistToItemRows(playlist, playlistUuid, itemMap, uuidFn = makeUuid) {
-  const map = { ...(itemMap || {}) };
+export function localPlaylistToItemRows(playlist, playlistUuid, itemMap, uuidFn = makeUuid, opts = {}) {
+  const map = opts.forceNewItemIds ? {} : { ...(itemMap || {}) };
   // Desktop/local mirrors can contain duplicate songs/notes or
   // malformed items (older imports, guest edits). Duplicate keys
   // reuse one item uuid, and a single upsert batch containing the
@@ -117,7 +123,9 @@ export function localPlaylistToItemRows(playlist, playlistUuid, itemMap, uuidFn 
   });
   const rows = cleanItems.map((item, position) => {
     const key = playlistItemKey(item);
-    if (!isUuid(map[key])) map[key] = isPlaylistNote(item) && isUuid(item.id) ? item.id : uuidFn();
+    if (!isUuid(map[key])) {
+      map[key] = !opts.forceNewItemIds && isPlaylistNote(item) && isUuid(item.id) ? item.id : uuidFn();
+    }
     return isPlaylistNote(item)
       ? {
           id: map[key], playlist_id: playlistUuid, position, kind: 'note',
@@ -165,6 +173,12 @@ export function syncStatusLabel(status) {
     case 'synced': return 'Synced';
     default: return '';
   }
+}
+
+/** RLS rejection from PostgREST (owner mismatch on an upsert). */
+export function isPlaylistRlsError(err) {
+  return err?.status === 403
+    && (err?.code === '42501' || /row-level security/i.test(String(err?.message || '')));
 }
 
 /**
@@ -236,20 +250,36 @@ export function createPlaylistSync(deps) {
     timer = setTimeout(() => { void syncNow(); }, ms);
   }
 
-  async function pushPlaylist(uid, playlist, uuid) {
+  async function pushPlaylist(uid, playlist, uuid, opts = {}) {
     await deps.account.rest('/rest/v1/playlists?on_conflict=id', {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: [{ id: uuid, owner_id: uid, name: String(playlist.name ?? '').trim() || 'Untitled playlist', deleted_at: null }],
     });
-    const { rows, itemMap } = localPlaylistToItemRows(playlist, uuid, state.itemMap[uuid], uuidFn);
+    let { rows, itemMap } = localPlaylistToItemRows(
+      playlist, uuid, state.itemMap[uuid], uuidFn, opts);
     state.itemMap[uuid] = itemMap;
     if (rows.length) {
-      await deps.account.rest('/rest/v1/playlist_items?on_conflict=id', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-        body: rows,
-      });
+      try {
+        await deps.account.rest('/rest/v1/playlist_items?on_conflict=id', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+          body: rows,
+        });
+      } catch (err) {
+        // Item uuids can also belong to another account's rows
+        // (note ids carried in the local mirror). Regenerate every
+        // item id and retry once under the same playlist uuid.
+        if (!isPlaylistRlsError(err) || opts.forceNewItemIds) throw err;
+        ({ rows, itemMap } = localPlaylistToItemRows(
+          playlist, uuid, null, uuidFn, { forceNewItemIds: true }));
+        state.itemMap[uuid] = itemMap;
+        await deps.account.rest('/rest/v1/playlist_items?on_conflict=id', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+          body: rows,
+        });
+      }
     }
     // Tombstone rows for items removed on this device (or left over
     // from a replace): everything for this playlist not in the live set.
@@ -446,12 +476,45 @@ export function createPlaylistSync(deps) {
 
       // -- Apply pushes/deletes, then the merged local mirror -------------
       for (const uuid of deletes) {
-        await pushDelete(uuid);
+        try {
+          await pushDelete(uuid);
+        } catch (err) {
+          // Not ours to delete (owner mismatch): skip it, never
+          // force it, and don't let it block every other push.
+          if (!isPlaylistRlsError(err)) throw err;
+        }
         delete state.base[uuid];
         delete state.localTimes[uuid];
         delete state.itemMap[uuid];
       }
-      for (const [playlist, uuid] of pushes) await pushPlaylist(uid, playlist, uuid);
+      for (let i = 0; i < pushes.length; i += 1) {
+        const [playlist, uuid] = pushes[i];
+        try {
+          await pushPlaylist(uid, playlist, uuid);
+        } catch (err) {
+          if (!isPlaylistRlsError(err)) throw err;
+          // Owner mismatch: this uuid is another account's row.
+          // Remap the local playlist to a fresh uuid owned by the
+          // current account, preserving its items, and push again.
+          // The other account's row and the local copy both stay.
+          const newUuid = uuidFn();
+          const entry = state.map[playlist.id];
+          if (entry?.userId === uid && entry.uuid === uuid) entry.uuid = newUuid;
+          if (resultByUuid.has(uuid)) {
+            resultByUuid.set(newUuid, resultByUuid.get(uuid));
+            resultByUuid.delete(uuid);
+          }
+          delete state.base[uuid];
+          if (state.localTimes[uuid]) {
+            state.localTimes[newUuid] = state.localTimes[uuid];
+            delete state.localTimes[uuid];
+          }
+          delete state.itemMap[uuid];
+          pushes[i] = [playlist, newUuid];
+          saveState();
+          await pushPlaylist(uid, playlist, newUuid, { forceNewItemIds: true });
+        }
+      }
 
       // Preserve this device's order; remote-only playlists append in
       // remote updated order. Other-account local playlists stay put.
