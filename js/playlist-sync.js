@@ -95,7 +95,27 @@ export function remotePlaylistToLocal(row, itemRows) {
 /** Local playlist -> playlist_items rows with stable item uuids. */
 export function localPlaylistToItemRows(playlist, playlistUuid, itemMap, uuidFn = makeUuid) {
   const map = { ...(itemMap || {}) };
-  const rows = (playlist.items || []).map((item, position) => {
+  // Desktop/local mirrors can contain duplicate songs/notes or
+  // malformed items (older imports, guest edits). Duplicate keys
+  // reuse one item uuid, and a single upsert batch containing the
+  // same id twice is rejected by Postgres ("cannot affect row a
+  // second time") — one bad local playlist then blocks ALL sync
+  // on that device with a generic error. Keep first occurrence,
+  // drop items that cannot satisfy table checks.
+  const seenKeys = new Set();
+  const cleanItems = (playlist.items || []).filter((item) => {
+    if (!item || typeof item !== 'object') return false;
+    if (isPlaylistNote(item)) {
+      if (!String(item.text ?? '').trim()) return false;
+    } else if (item.songId === null || item.songId === undefined || String(item.songId) === '') {
+      return false;
+    }
+    const key = playlistItemKey(item);
+    if (seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    return true;
+  });
+  const rows = cleanItems.map((item, position) => {
     const key = playlistItemKey(item);
     if (!isUuid(map[key])) map[key] = isPlaylistNote(item) && isUuid(item.id) ? item.id : uuidFn();
     return isPlaylistNote(item)
@@ -111,7 +131,7 @@ export function localPlaylistToItemRows(playlist, playlistUuid, itemMap, uuidFn 
         };
   });
   // Forget mappings for items that no longer exist.
-  const live = new Set((playlist.items || []).map(playlistItemKey));
+  const live = new Set(cleanItems.map(playlistItemKey));
   for (const key of Object.keys(map)) if (!live.has(key)) delete map[key];
   return { rows, itemMap: map };
 }
@@ -164,6 +184,7 @@ export function createPlaylistSync(deps) {
   let rerun = false;
   let timer = null;
   let applyingRemote = false;
+  let lastError = null;
 
   function saveState() {
     try { storage.setItem(PLAYLIST_SYNC_KEY, JSON.stringify(state)); } catch { /* mirror still safe */ }
@@ -219,7 +240,7 @@ export function createPlaylistSync(deps) {
     await deps.account.rest('/rest/v1/playlists?on_conflict=id', {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: [{ id: uuid, owner_id: uid, name: playlist.name, deleted_at: null }],
+      body: [{ id: uuid, owner_id: uid, name: String(playlist.name ?? '').trim() || 'Untitled playlist', deleted_at: null }],
     });
     const { rows, itemMap } = localPlaylistToItemRows(playlist, uuid, state.itemMap[uuid], uuidFn);
     state.itemMap[uuid] = itemMap;
@@ -484,11 +505,16 @@ export function createPlaylistSync(deps) {
         try { await deps.setLocal(ordered); } finally { applyingRemote = false; }
       }
       state.pending = false;
+      lastError = null;
       state.lastSyncAt = new Date(now()).toISOString();
       saveState();
       setStatus('synced');
       return { ok: true, pushed: pushes.length, deleted: deletes.length };
     } catch (err) {
+      lastError = err;
+      // Surface the real reason (console + sidebar detail): a
+      // generic "unavailable" hid a device-local data problem.
+      try { console.warn('Playlist sync failed:', err?.status || '', err?.code || '', err?.message || err); } catch {}
       state.pending = true;
       saveState();
       setStatus(!isOnline() || err instanceof TypeError ? 'offline' : 'error');
@@ -509,6 +535,7 @@ export function createPlaylistSync(deps) {
     },
     get status() { return status; },
     get pending() { return state.pending; },
+    get lastError() { return lastError; },
     notifyLocalChange,
     syncNow,
     /** Call on sign-in / sign-out / account state changes. */

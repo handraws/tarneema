@@ -84,7 +84,7 @@ import {
   createCropState, moveCrop, zoomCropAt, pinchCrop, resizeCropViewport,
   cropScale, cropSourceRect, uploadAvatarObject,
 } from './avatar.js';
-import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
+import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp, isNetworkSaveError, saveRetryDelayMs } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
 import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker, readLiveSongContext, createLiveSetClient, saveLiveSetKey, updateLiveSongContextTranspose } from './live-set.js';
@@ -131,6 +131,25 @@ const visibleSaveStatus = () =>
 let saveError = ''; // last save failure reason; shown in a bar under the
                     // header (header status text is hidden on phones,
                     // which once left a silent stuck Save button)
+// Transient network failure while saving (fetch TypeError, server
+// healthy — e.g. a momentary connection drop mid-review): the queued
+// ops retry automatically with backoff instead of sitting queued
+// until a manual Retry tap / reconnect. saveRetryPending marks that
+// the queue is waiting on the network (not on a role/conflict the
+// user must resolve); the attempt counter bounds the timer retries,
+// after which an online/visibility return or Retry tap re-arms it.
+let saveRetryTimer = null;
+let saveRetryAttempt = 0;
+let saveRetryPending = false;
+function clearSaveRetryTimer() {
+  clearTimeout(saveRetryTimer);
+  saveRetryTimer = null;
+}
+function resetSaveRetry() {
+  clearSaveRetryTimer();
+  saveRetryAttempt = 0;
+  saveRetryPending = false;
+}
 let loadError = '';
 let editingSongId = null;
 let closeStage = null;
@@ -413,6 +432,11 @@ function applyViewPrefs(node) {
 function queueLibraryOp(op, payload) {
   pendingOps = [...pendingOps, makeOp(op, payload)];
   saveOpsQueue(pendingOps);
+  // Fresh work gets the full retry schedule again if its save hits a
+  // transient network failure; a pending timer for the older queue
+  // is superseded by the save this edit is about to trigger.
+  clearSaveRetryTimer();
+  saveRetryAttempt = 0;
 }
 
 function markDirty(opEntry = null) {
@@ -421,6 +445,7 @@ function markDirty(opEntry = null) {
   dirty = true;
   if (!navigator.onLine) {
     // Offline edits queue and replay automatically on reconnect.
+    saveRetryPending = true;
     setSaveStatus('Offline — edits queued, will sync when the connection returns');
     saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
   } else {
@@ -691,7 +716,7 @@ async function loadAll() {
         // save/queue status, editor and review position reset.
         // (Queued ops themselves stay on-device; syncQueued below
         // regenerates an accurate status for the new account.)
-        setSaveStatus(''); saveError = '';
+        setSaveStatus(''); saveError = ''; resetSaveRetry();
         editingSongId = null; reviewCurrentId = null; reviewReturn = false;
         // The draft itself too: a new account must never inherit
         // (or commit) the previous person's unsaved edits, and a
@@ -773,6 +798,7 @@ async function loadAll() {
       'if you are offline, open the app once while online so it can cache the library.';
   }
   if (pendingOps.length) dirty = true;
+  if (pendingOps.length && queue?.syncPending) saveRetryPending = true;
   if (dirty && !pendingOps.length) {
     // A pre-role-editing snapshot with no queued operations cannot be
     // published (there is no whole-library save path any more). Keep it
@@ -1186,6 +1212,9 @@ async function saveChanges() {
     return;
   }
   clearTimeout(autoSaveTimer);
+  // This attempt supersedes any scheduled auto-retry; the attempt
+  // counter survives so repeated failures keep backing off.
+  clearSaveRetryTimer();
   syncPlaylistMirrors();
   if (!canSave()) {
     // No queued operations: nothing to publish. A dirty flag here is a
@@ -1205,11 +1234,13 @@ async function saveChanges() {
     dirty = true; // queued, not saved yet — Save stays available
     await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
     await saveOpsQueue(pendingOps);
+    saveRetryPending = true; // online/visibility return retries it
     setSaveStatus('Offline — edits queued, will sync when the connection returns');
     renderHeader();
     return;
   }
   saving = true;
+  const saveAccountId = account?.userId() ? String(account.userId()) : null;
   setSaveStatus('Saving…');
   renderHeader();
   try {
@@ -1277,6 +1308,7 @@ async function saveChanges() {
       await clearOpsQueue();
       await clearQueue();
       dirty = saveAgain;
+      resetSaveRetry(); // landed: no timer, no stale queued status
       lastOwnSaveAt = Date.now();
       idbSetLibrary(library);
       saveError = '';
@@ -1286,19 +1318,39 @@ async function saveChanges() {
       // (or nobody is signed in): keep everything on-device, say so
       // plainly. Signing in with a sufficient role replays them.
       dirty = true;
+      resetSaveRetry(); // waiting on sign-in/role, not the network
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
       saveError = 'Your account role does not allow that change — it is kept on this device.'; setSaveStatus(saveError);
     }
   } catch (err) {
     dirty = true;
     await saveOpsQueue(pendingOps);
-    if (err instanceof TypeError || !navigator.onLine) {
-      await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-      saveError = 'Could not reach the server — queued, will sync when online'; setSaveStatus(saveError);
+    await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
+    const accountNow = account?.userId() ? String(account.userId()) : null;
+    if (!pendingOps.length || accountNow !== saveAccountId) {
+      // Queue discarded, or account switched, while the failure was
+      // being persisted: ops stay queued on-device, but this attempt
+      // must not set retry state/status for another account. The
+      // sign-in sync replays them under the new account as before.
+      resetSaveRetry();
+    } else if (isNetworkSaveError(err)) {
+      // Transient fetch failure: ops stay queued in order (partial
+      // progress already removed above) and retry automatically
+      // with backoff. The server ops are idempotent, so replaying
+      // an op whose response was lost cannot duplicate it.
+      saveRetryPending = true;
+      const scheduled = scheduleSaveRetry();
+      saveError = scheduled
+        ? 'Could not reach the server — queued, retrying automatically…'
+        : !navigator.onLine
+          ? 'Could not reach the server — queued, will retry when the connection returns'
+          : 'Could not reach the server — queued, tap Retry save to try again';
+      setSaveStatus(saveError);
     } else {
+      // HTTP failure (4xx role/conflict/limit, 5xx): never auto-retry
+      // on a timer — the user resolves it / taps Retry save.
+      resetSaveRetry();
       saveError = opErrorMessage(err); setSaveStatus(saveError);
-      // Keep the snapshot so edits survive reload while Save retries.
-      await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
     }
   } finally {
     saving = false;
@@ -1319,6 +1371,50 @@ async function syncQueued() {
   // loaded from it, or edited since), so save it rather than rewinding.
   dirty = true;
   await saveChanges();
+}
+
+/**
+ * Schedule the next automatic retry of the queued ops after a
+ * transient network failure (2s / 5s / 15s backoff). Returns false
+ * when the schedule is exhausted or there is nothing network-queued
+ * to retry — the queue then waits for an online/visibility return
+ * (retryQueuedSaveNow) or a manual Retry save, still in order.
+ */
+function scheduleSaveRetry() {
+  if (saveRetryTimer) return true; // a retry is already scheduled
+  if (!saveRetryPending || !pendingOps.length || !navigator.onLine) return false;
+  const delay = saveRetryDelayMs(saveRetryAttempt);
+  if (delay === null) return false;
+  saveRetryAttempt += 1;
+  saveRetryTimer = setTimeout(() => {
+    saveRetryTimer = null;
+    if (!saveRetryPending || !pendingOps.length) return;
+    // Went offline during the backoff: don't burn the attempt on a
+    // fetch that cannot leave the device — the online event retries.
+    // Say so instead of leaving a stale 'retrying automatically…'.
+    if (!navigator.onLine) {
+      saveRetryAttempt = Math.max(0, saveRetryAttempt - 1);
+      saveError = 'Offline — edits queued, will sync when the connection returns';
+      setSaveStatus(saveError);
+      renderHeader();
+      return;
+    }
+    void saveChanges();
+  }, delay);
+  return true;
+}
+
+/**
+ * Connection is back / app returned to the foreground with a
+ * network-queued save: retry now with a fresh backoff schedule.
+ * No-op unless the queue is actually waiting on the network, so
+ * role/conflict queues are never hammered by tab switches.
+ */
+function retryQueuedSaveNow() {
+  if (!saveRetryPending || !pendingOps.length || !navigator.onLine) return;
+  clearSaveRetryTimer();
+  saveRetryAttempt = 0;
+  void syncQueued();
 }
 
 // ---------------------------------------------------------------------------
@@ -2023,7 +2119,7 @@ function accountSection() {
         ? h('p', { class: 'hint' }, 'Sync unavailable right now — songs and local playlists still work.')
         : playlistSync && syncStatusLabel(playlistSync.status)
           ? h('p', { class: 'hint account-sync-status' },
-              `Playlists: ${syncStatusLabel(playlistSync.status)}`)
+              `Playlists: ${syncStatusLabel(playlistSync.status)}${playlistSync.status === 'error' && playlistSync.lastError ? ` (${playlistSync.lastError.status || ''} ${playlistSync.lastError.message || ''})`.trimEnd() : ''}`)
           : null,
       h('button', {
         type: 'button', class: 'btn sidebar-tool-btn',
@@ -2085,6 +2181,7 @@ async function discardQueuedChanges() {
   });
   if (!ok) return;
   pendingOps = [];
+  resetSaveRetry();
   await clearOpsQueue();
   await clearQueue();
   dirty = false;
@@ -3786,8 +3883,17 @@ window.addEventListener('hashchange', async () => {
 });
 window.addEventListener('online', () => { refreshLibraryIfChanged();
   renderHeader();
-  syncQueued();
+  // A network-queued save retries immediately on reconnect with a
+  // fresh backoff schedule; any other queued ops sync as before.
+  if (saveRetryPending) retryQueuedSaveNow();
+  else syncQueued();
   playlistSync?.poke();
+});
+// Returning to the app is the other moment a transient failure may
+// have healed (connection swapped, server reachable again): retry a
+// network-queued save straight away instead of waiting out backoff.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') retryQueuedSaveNow();
 });
 window.addEventListener('offline', renderHeader);
 window.addEventListener('pageshow', () => {

@@ -96,6 +96,39 @@ export async function replayOps(queue, send) {
   return { sent, remaining: [], error: null };
 }
 
+/**
+ * Auto-retry schedule for a transient network failure while saving.
+ * A fetch that never reaches the server (or whose response is lost)
+ * rejects with a TypeError and no HTTP status; the Edge Function ops
+ * are idempotent server-side (add/edit/delete/review-tick/mark-ready/
+ * duplicates-resolve no-op when the change already landed; import
+ * re-matches by id/title and restore re-applies the same library, so
+ * neither duplicates songs), so replaying the same queued ops in the
+ * same order after a short backoff is safe. HTTP failures carry a
+ * numeric status and are never auto-retried here — a 4xx (403 role,
+ * 409 conflict/duplicate, 429 limit) needs the user, not a timer,
+ * and a 5xx may be a post-commit server fault, so it stays manual.
+ */
+export const SAVE_RETRY_DELAYS_MS = [2000, 5000, 15000];
+
+/** True only for a network-shaped failure: TypeError, no HTTP status. */
+export function isNetworkSaveError(error) {
+  return error instanceof TypeError &&
+    !(typeof error.status === 'number' && error.status > 0);
+}
+
+/**
+ * Delay before auto-retry number `attempt` (0-based), or null when
+ * the schedule is exhausted — the queue then waits for the next
+ * online/visibility return or a manual Retry save tap.
+ */
+export function saveRetryDelayMs(attempt) {
+  return Number.isInteger(attempt) && attempt >= 0 &&
+    attempt < SAVE_RETRY_DELAYS_MS.length
+    ? SAVE_RETRY_DELAYS_MS[attempt]
+    : null;
+}
+
 /** Friendly save-status line for a failed op replay. */
 export function opErrorMessage(error) {
   if (!error) return '';
@@ -108,8 +141,8 @@ export function opErrorMessage(error) {
   if (error.status === 429) {
     return 'Daily limit reached for your role — changes are kept on this device.';
   }
-  if (error instanceof TypeError) {
-    return 'Could not reach the server — edits queued, will sync when online';
+  if (isNetworkSaveError(error)) {
+    return 'Could not reach the server — edits queued, retrying automatically';
   }
   return `Save failed: ${error.message}`;
 }
