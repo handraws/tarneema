@@ -1244,7 +1244,11 @@ async function saveChanges() {
           });
           if (checks.length) ownSaveChecks = checks;
         }
-        pendingOps = [...remaining, ...held];
+        // Remove only ops that actually landed; ops queued WHILE this
+        // save was in flight must survive (they were being dropped).
+        const remainingIds = new Set(remaining.map((e) => e.id));
+        const doneIds = new Set(replayable.filter((e) => !remainingIds.has(e.id)).map((e) => e.id));
+        pendingOps = pendingOps.filter((e) => !doneIds.has(e.id));
         await saveOpsQueue(pendingOps);
         if (error) {
           // Duplicate title on add: the contributor already confirmed

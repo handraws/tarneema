@@ -415,8 +415,16 @@ async function fetchLibrary(): Promise<{ library: Json; sha: string }> {
   if (meta.content) {
     const binary = atob(String(meta.content).replace(/\n/g, ""));
     text = new TextDecoder().decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
-  } else if (meta.download_url) {
-    const rawRes = await fetch(meta.download_url, { headers: ghHeaders() });
+  } else if (meta.sha) {
+    // Pin content to the blob SHA from the metadata. meta.download_url
+    // points at raw.githubusercontent.com/<branch>/..., whose CDN can
+    // serve the PREVIOUS commit for a while after a save; applying an
+    // op to that stale library and PUTting with the fresh sha silently
+    // reverted the previous edit (2026-12-30 lost-edits incident).
+    const rawRes = await fetch(
+      `https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/git/blobs/${meta.sha}`,
+      { headers: { ...ghHeaders(), Accept: "application/vnd.github.raw+json" } },
+    );
     if (!rawRes.ok) throw new OpError(502, "github-read", "Downloading library from GitHub failed.");
     text = await rawRes.text();
   } else {
