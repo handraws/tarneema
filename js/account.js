@@ -119,6 +119,12 @@ export function can(role, action) {
 }
 
 export const canAdd = (role) => can(role, 'addSong');
+/** Queue/save status is editor-workflow state: viewers and guests
+ *  never see it (it may be stale from a previous account). */
+export const canSeeSaveStatus = (role) => can(role, 'addSong');
+/** One-off confirmations expire; waiting/error states persist. */
+export const isTransientSaveStatus = (text) =>
+  /^(Saved ✓|Queued changes discarded)/.test(text || '');
 export const canEdit = (role) => can(role, 'editSong');
 export const isAdminRole = (role) => can(role, 'manageRoles');
 
@@ -139,6 +145,50 @@ export function sessionFresh(session, nowSeconds = Date.now() / 1000) {
       session.refresh_token &&
       Number(session.expires_at) > nowSeconds + 30,
   );
+}
+
+/**
+ * True only when a signed-in user's loaded profile has no display
+ * name yet — the one case app.js must prompt for a name (the band
+ * sees names/avatars in Live Set presence and member lists).
+ * Guests/disabled never prompt, and neither does 'unavailable' or a
+ * missing profile row: the name is simply unknown then, and
+ * prompting could trap the user behind a save that cannot land
+ * (offline, or no profile row to PATCH). Existing users with a
+ * name (even with surrounding spaces trimmed) are never prompted.
+ */
+export function needsDisplayName(state) {
+  return Boolean(
+    state &&
+      state.status === 'signed-in' &&
+      state.profile &&
+      !String(state.profile.display_name || '').trim(),
+  );
+}
+
+/**
+ * Profile form validation (sidebar Profile dialog + the required
+ * name prompt share it): name is required; avatarUrl is the public
+ * URL of an uploaded photo (mirrors the avatar_url check
+ * constraint in supabase/live-set.sql). Returns the trimmed values
+ * to save, or a friendly message.
+ */
+export function validateProfileInput({ displayName, avatarUrl } = {}) {
+  const name = String(displayName || '').trim();
+  if (!name) {
+    return { ok: false, message: 'Enter your name — the band will see it.' };
+  }
+  if (name.length > 100) {
+    return { ok: false, message: 'That name is too long (100 characters max).' };
+  }
+  const avatar = String(avatarUrl || '').trim();
+  if (avatar && !(/^https?:\/\/\S+$/.test(avatar) && avatar.length <= 2048)) {
+    return {
+      ok: false,
+      message: 'That photo could not be saved.',
+    };
+  }
+  return { ok: true, displayName: name, avatarUrl: avatar };
 }
 
 export function parseStoredSession(raw) {
@@ -234,11 +284,23 @@ export function createAccountClient(config, deps = {}) {
   }
 
   async function fetchProfile(session) {
-    const rows = await authFetch(
-      `/rest/v1/profiles?id=eq.${encodeURIComponent(session.user?.id || '')}&select=id,email,display_name,role`,
-      { token: session.access_token },
-    );
-    return Array.isArray(rows) && rows[0] ? rows[0] : null;
+    const id = encodeURIComponent(session.user?.id || '');
+    try {
+      const rows = await authFetch(
+        `/rest/v1/profiles?id=eq.${id}&select=id,email,display_name,role,avatar_url`,
+        { token: session.access_token },
+      );
+      return Array.isArray(rows) && rows[0] ? rows[0] : null;
+    } catch {
+      // avatar_url arrives with supabase/live-set.sql; before that SQL
+      // is applied the column does not exist, and sign-in must keep
+      // working exactly as before (profile without an avatar).
+      const rows = await authFetch(
+        `/rest/v1/profiles?id=eq.${id}&select=id,email,display_name,role`,
+        { token: session.access_token },
+      );
+      return Array.isArray(rows) && rows[0] ? rows[0] : null;
+    }
   }
 
   async function adoptSession(session) {
@@ -256,7 +318,17 @@ export function createAccountClient(config, deps = {}) {
     return state;
   }
 
+  let refreshInFlight = null;
   async function refreshSession(session) {
+    // Single-flight: parallel rest() calls with a stale token
+    // must share ONE refresh — Supabase rotates refresh tokens
+    // and reuse can revoke the whole session family.
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = doRefreshSession(session)
+      .finally(() => { refreshInFlight = null; });
+    return refreshInFlight;
+  }
+  async function doRefreshSession(session) {
     const data = await authFetch('/auth/v1/token?grant_type=refresh_token', {
       method: 'POST',
       body: { refresh_token: session.refresh_token },
@@ -280,6 +352,44 @@ export function createAccountClient(config, deps = {}) {
     get state() { return state; },
     get role() { return state.profile ? normalizeRole(state.profile.role) : null; },
     userId() { return state.user?.id || state.profile?.id || null; },
+    // Live Set realtime (raw Phoenix WebSocket in live-set.js) needs
+    // the project URL + publishable key to build its socket URL.
+    get supabaseUrl() { return base; },
+    get anonKey() { return anonKey; },
+    /** Fresh access token for the realtime join, refreshing if stale.
+     *  Resolves null when signed out / accounts disabled. */
+    async accessToken() {
+      if (!enabled) return null;
+      let session = loadSession();
+      if (!session) return null;
+      if (!sessionFresh(session)) {
+        try {
+          session = await refreshSession(session);
+          storeSession(session);
+        } catch {
+          return session.access_token || null;
+        }
+      }
+      return session.access_token || null;
+    },
+    /** Merge a profile edit into local state without notifying
+     *  listeners (a notify re-renders the whole route; the profile
+     *  dialog re-renders the header/sidebar itself). Also what stops
+     *  the required-name prompt reappearing after a save:
+     *  needsDisplayName(state) sees the new name immediately. */
+    setProfileLocal(patch) {
+      if (!patch || typeof patch !== 'object') return;
+      if (state.profile) {
+        state = { ...state, profile: { ...state.profile, ...patch } };
+      } else if (patch.id && state.user?.id
+          && String(patch.id) === String(state.user.id)) {
+        // Profile row was not loaded (unavailable at sign-in) but a
+        // save just landed server-side: adopt the saved fields for
+        // THIS user so the sidebar shows the name without a reload.
+        // Role stays absent (= viewer) until a real profile fetch.
+        state = { ...state, profile: { ...patch } };
+      }
+    },
 
     /**
      * Authenticated PostgREST call (playlist sync). Refreshes a stale

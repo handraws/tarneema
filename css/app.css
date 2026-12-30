@@ -78,7 +78,7 @@ button { font: inherit; color: inherit; }
   color: var(--muted);
   font-weight: 600;
 }
-.nav-link.active { background: var(--surface-2); color: var(--text); }
+.nav-link.active { background: #232838; color: #fff; }
 .header-spacer { flex: 1; }
 /* Staging-only marker (*.pages.dev): never rendered in production. */
 .staging-badge {
@@ -686,7 +686,7 @@ a.song-card:hover { border-color: var(--accent); }
 .key-filter-chip {
   min-width: 3em; min-height: 38px; padding: 0.3rem 0.7rem;
   border-radius: 999px; border: 1px solid var(--border);
-  background: var(--surface-2); color: var(--text);
+  background: #232838; color: #fff;
   font-weight: 650; cursor: pointer; direction: ltr;
 }
 .key-filter-chip.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
@@ -1298,7 +1298,7 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 }
 .dup-group-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; }
 .badge-confidence-high { background: var(--warn-bg); color: var(--warn-text); }
-.badge-confidence-medium { background: var(--surface-2); color: var(--text); }
+.badge-confidence-medium { background: #232838; color: #fff; }
 .badge-confidence-low { background: var(--surface-2); color: var(--muted); }
 .badge-confidence-decided, .badge-decided { background: var(--surface-2); color: var(--muted); }
 .badge-recommended { background: var(--accent); color: var(--accent-text); align-self: flex-start; }
@@ -1471,6 +1471,128 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .account-code-input { font-size: 1.6rem; letter-spacing: 0.35em; text-align: center; }
 
 /* People + Activity (admin) */
-.people-card, .activity-card { align-items: center; gap: 0.6rem; flex-wrap: wrap; }
-.people-role-select { min-height: 44px; }
+".activity-card { align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.people-card { align-items: center; gap: 0.75rem; flex-wrap: nowrap; }
+.people-avatar { flex: none; }
+.people-main { min-width: 0; }
+.people-name-row { display: flex; align-items: baseline; gap: 0.5rem; min-width: 0; }
+.people-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.people-role { flex: none; color: var(--accent); font-size: 0.82rem; font-weight: 650; }
+.people-you { flex: none; color: var(--muted); font-size: 0.82rem; }
+.people-email { display: block; color: var(--muted); font-size: 0.9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.people-meta { display: block; color: var(--muted); font-size: 0.85rem; line-height: 1.45; overflow-wrap: break-word; }
+.people-card .overflow-menu { flex: none; margin-inline-start: auto; }
 .people-status { margin: 0.5rem 0; }
+.people-filters { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.5rem; }
+.people-filter { flex: 1 1 10rem; min-height: 44px; }
+.people-card .overflow-menu-toggle { width: 44px; height: 44px; padding: 0; }
+.people-dialog { display: flex; flex-direction: column; gap: 0.7rem; }
+.people-dialog-error { color: var(--danger); margin: 0; min-height: 1em; }
+.overflow-menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Profile dialog (sidebar Account -> Profile, required-name prompt) */
+.profile-dialog { display: flex; flex-direction: column; gap: 0.7rem; }
+.profile-dialog-row { display: flex; gap: 0.9rem; align-items: flex-start; flex-wrap: wrap; }
+.profile-dialog-fields { flex: 1 1 16rem; display: flex; flex-direction: column; gap: 0.6rem; }
+
+/* Live Set (band-shared set list) */
+.live-create-row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.8rem 0 0.4rem; }
+.live-create-row .btn { min-height: 44px; }
+.live-create-dialog { display: flex; flex-direction: column; gap: 0.7rem; }
+.live-create-error { min-height: 1.2em; }
+.live-member-picker { display: flex; flex-direction: column; gap: 0.4rem; }
+.live-picker-hint { margin: 0; }
+.live-member-pick {
+  display: flex; align-items: center; gap: 0.65rem; cursor: pointer;
+  min-height: 48px; padding: 0.45rem 0.6rem;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.live-member-pick:hover { border-color: var(--accent); }
+.live-member-pick:has(.live-member-checkbox:checked) { border-color: var(--accent); }
+.live-member-checkbox { width: 1.3rem; height: 1.3rem; flex: none; accent-color: var(--accent); }
+.live-member-pick-text { display: flex; flex-direction: column; min-width: 0; }
+.live-member-pick-email { overflow-wrap: anywhere; }
+.live-status { margin: 0.5rem 0; min-height: 1.2em; }
+.live-section-title { font-size: 1.05rem; margin: 1.4rem 0 0.6rem; }
+.live-title { margin-bottom: 0.4rem; overflow-wrap: anywhere; }
+.live-actions { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; margin: 0.6rem 0 0.9rem; }
+.live-actions .btn { min-height: 44px; }
+.live-actions .overflow-menu-toggle { width: 44px; height: 44px; padding: 0; }
+.live-presence { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; min-height: 2.4rem; }
+.live-presence-label { font-weight: 650; color: var(--muted); font-size: 0.88rem; }
+.live-presence-avatars { display: inline-flex; padding: 3px; }
+.live-viewing-btn {
+  position: relative; flex: none; padding: 0; margin-inline-start: -0.45rem;
+  width: 2.25rem; height: 2.25rem; display: inline-flex;
+  align-items: center; justify-content: center; overflow: visible;
+  appearance: none; -webkit-appearance: none;
+  background: transparent; background-color: transparent;
+  border: 0; border-radius: 50%; box-shadow: none; cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.live-viewing-btn:first-child { margin-inline-start: 0; }
+.live-presence-avatars .live-avatar { border: 2px solid var(--bg); display: flex; }
+/* Name tooltip above the tapped Viewing icon. */
+.live-viewing-tip {
+  position: absolute; bottom: calc(100% + 8px); left: 50%;
+  transform: translateX(-50%); z-index: 20;
+  padding: 0.25rem 0.6rem; border-radius: 999px; white-space: nowrap;
+  background: #232838; color: #fff;
+  border: 1px solid var(--border); font-size: 0.82rem; font-weight: 600;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); pointer-events: none;
+}
+/* Viewing rings: green = heartbeat <25s ago, grey = 25-60s. The
+   extra spread keeps the ring clear of the overlapping neighbour. */
+.live-viewing-live { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #22c55e; }
+.live-viewing-recent { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #9ca3af; opacity: 0.65; }
+.live-viewing-recent .live-avatar-img { filter: grayscale(70%); }
+.live-avatar {
+  position: relative; flex: none; overflow: hidden;
+  width: 2.25rem; height: 2.25rem; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--surface-2); color: var(--accent);
+  border: 1px solid var(--border);
+  font-weight: 700; font-size: 0.85rem;
+}
+.live-avatar-large { width: 3.5rem; height: 3.5rem; font-size: 1.25rem; }
+.live-avatar-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.live-member-list { display: flex; flex-direction: column; gap: 0.45rem; }
+.live-member-row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.live-member-name { font-weight: 600; overflow-wrap: anywhere; }
+/* Members dropdown: collapsed by default, Viewing row stays visible. */
+.live-members-dropdown { margin-top: 1.2rem; }
+.live-members-summary {
+  display: flex; align-items: center; gap: 0.4rem;
+  min-height: 44px; padding: 0.3rem 0.2rem; cursor: pointer;
+  font-weight: 650; font-size: 1.02rem; list-style: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.live-members-summary::-webkit-details-marker { display: none; }
+.live-members-summary::after {
+  content: '›'; flex: none; color: var(--accent);
+  font-size: 1.3rem; font-weight: 700; line-height: 1;
+  transition: transform 140ms ease;
+}
+.live-members-dropdown[open] .live-members-summary::after {
+  transform: rotate(90deg);
+}
+.live-members-dropdown .live-member-list { margin-top: 0.4rem; }
+/* Live rows are private playlist rows (see .playlist-item); the
+   only extra is the song note as an amber strip under the row,
+   wrapping to its own full-width line inside the same card. */
+.live-item { flex-wrap: wrap; }
+.live-note-btn {
+  flex: 1 1 100%; order: 5;
+  background: linear-gradient(150deg,
+    color-mix(in srgb, var(--accent) 24%, var(--surface)) 0%,
+    color-mix(in srgb, var(--accent) 12%, var(--surface)) 100%);
+  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--border));
+  border-inline-start: 4px solid var(--accent);
+}
+.live-note-btn:disabled { opacity: 0.65; cursor: default; }
+.playlist-drag-handle:disabled { opacity: 0.45; cursor: default; }
+.picker-live-status { margin: 0.35rem 0 0; min-height: 1.2em; }
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.profile-photo-actions{display:flex;gap:.5rem;flex-wrap:wrap}
+.picker-item:disabled{opacity:.45;cursor:default}

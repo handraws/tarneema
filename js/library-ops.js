@@ -20,6 +20,8 @@ export const OP_MIN_ROLE = {
   'import-songs': 'admin',
   'restore-library': 'admin',
   'set-role': 'admin',
+  'delete-user': 'admin',
+  'change-email': 'admin',
   'list-people': 'admin',
   'audit-list': 'editor', // editors see own entries; admin sees all
   'audit-revert': 'admin',
@@ -48,6 +50,11 @@ export function makeOp(op, payload = {}, now = Date.now()) {
   };
 }
 
+// People admin ops are immediate-only: never queue them offline for
+// a later replay (a queued delete/email change landing days later
+// would be a nasty surprise). They are also not library ops.
+export const NON_QUEUEABLE_OPS = new Set(['delete-user', 'change-email']);
+
 /** Sanitise a persisted ops queue (array of makeOp entries). */
 export function normalizeOpsQueue(data) {
   if (!Array.isArray(data)) return [];
@@ -57,6 +64,7 @@ export function normalizeOpsQueue(data) {
       typeof entry === 'object' &&
       typeof entry.op === 'string' &&
       opMinRole(entry.op) &&
+      !NON_QUEUEABLE_OPS.has(entry.op) &&
       entry.payload &&
       typeof entry.payload === 'object',
   ).map((entry) => ({

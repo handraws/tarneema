@@ -83,8 +83,15 @@ export function fuzzyTitleScore(queryTokens, titleTokens) {
 const lyricsCache = new WeakMap();
 
 function songLyrics(song) {
+  // Editor commits mutate the song in place, so identity alone
+  // goes stale: fingerprint by section/line counts + title.
+  const fingerprint = `${song.title || ''}|${(song.sections || [])
+    .map((sec) => (sec.lines || []).length).join(',')}|${
+    (song.sections || []).reduce((n, sec) => n + (sec.lines || [])
+      .reduce((m, line) => m + (line || []).reduce(
+        (k, seg) => k + String(seg.text || '').length, 0), 0), 0)}`;
   let cached = lyricsCache.get(song);
-  if (cached) return cached;
+  if (cached && cached.fingerprint === fingerprint) return cached;
   const lines = [];
   for (const section of song.sections || []) {
     for (const line of section.lines || []) {
@@ -95,7 +102,7 @@ function songLyrics(song) {
   // Whole-song lyric tokens, so a multi-word query whose words are split
   // across lines ("Lord" / "I lift Your name…") still matches.
   const tokenSet = new Set(lines.flatMap((line) => tokens(line.norm)));
-  cached = { lines, tokenSet };
+  cached = { lines, tokenSet, fingerprint };
   lyricsCache.set(song, cached);
   return cached;
 }

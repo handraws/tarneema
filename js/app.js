@@ -8,6 +8,8 @@
 //   #/review                (editor/admin — needs-review queue)
 //   #/people                (admin only — role management)
 //   #/activity              (editor own / admin all — audit log)
+//   #/live                  (signed-in — Live Sets the band edits together)
+//   #/live/:id              (one live set; members only, RLS-enforced)
 //   #/import-playlist?d=…   (shared playlist link — save as new playlist)
 
 import { h, openModal, confirmDialog, field, overflowMenu, isModalOpen } from './ui.js';
@@ -69,12 +71,6 @@ import {
   showShareLinkDialog,
 } from './share.js';
 import {
-  backupFilename,
-  downloadBackup,
-  validateImportedSongs,
-  planSongImport,
-  applySongImport,
-  validateBackupLibrary,
   reviewQueueSongs,
   reviewQueueState,
   advanceReviewQueue,
@@ -82,10 +78,11 @@ import {
   markSongReady,
 } from './admin-tools.js';
 import { printSong, printPlaylist } from './print.js';
-import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagingHostname } from './account.js';
+import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagingHostname, needsDisplayName, validateProfileInput, canSeeSaveStatus, isTransientSaveStatus } from './account.js';
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
+import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker, readLiveSongContext, createLiveSetClient, saveLiveSetKey, updateLiveSongContextTranspose } from './live-set.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -104,6 +101,18 @@ let dirty = false; // queued role-based edits not yet saved
 let saving = false;
 let saveAgain = false; // save requested while a save was already in flight
 let saveStatus = ''; // inline status text in the header — no toasts, ever
+let saveStatusKind = 'save'; // 'save' (contributor+ only) | 'general'
+let saveStatusTimer = null;
+function setSaveStatus(text, kind = 'save') {
+  saveStatus = text; saveStatusKind = kind;
+  clearTimeout(saveStatusTimer);
+  if (isTransientSaveStatus(text)) {
+    saveStatusTimer = setTimeout(() => { saveStatus = ''; renderHeader(); }, 8000);
+  }
+}
+const visibleSaveStatus = () =>
+  saveStatus && (saveStatusKind !== 'save' || canSeeSaveStatus(accountRole()))
+    ? saveStatus : '';
 let saveError = ''; // last save failure reason; shown in a bar under the
                     // header (header status text is hidden on phones,
                     // which once left a silent stuck Save button)
@@ -124,6 +133,13 @@ let pendingOps = []; // role-based ops queued for the Edge Function
 let account = null; // Supabase account client; null until config loads,
                     // disabled (no UI, no network) unless config.json
                     // carries supabaseUrl + supabaseAnonKey
+let profileDialogState = null; // { userId, required, close } while the
+                    // profile dialog (sidebar or required-name prompt)
+                    // is open — one at a time, tied to one account, so
+                    // sign-out/account change can close it and the
+                    // prompt can never stack or loop
+let profilePromptTimer = null; // deferred required-name prompt while
+                    // another modal (e.g. sign-in) is still open
 
 const libraryState = { query: '', keys: [], keysOpen: false, status: '', limit: 200 };
 const songView = { key: '', transpose: 0, viewMenuOpen: false };
@@ -149,6 +165,9 @@ function clearListScroll() {
 }
 
 const accountRole = () => account?.role || null;
+// Signed in (including 'unavailable' with a kept session, so the
+// read-only offline Live Set copy stays reachable). Guests: no user.
+const isSignedIn = () => Boolean(account?.userId());
 // Role-based permissions are the only editing gate: signed-out users and
 // viewers are never offered edit controls, and the Edge Function
 // re-checks the role server-side for every queued operation.
@@ -172,7 +191,10 @@ const songById = (id) => {
   const pending = pendingNewSong();
   return pending && sameId(pending.id, id) ? pending : undefined;
 };
-const localPlaylistById = (id) => localPlaylists.find((p) => sameId(p.id, id));
+const localPlaylistById = (id) => localPlaylists.find((p) =>
+  sameId(p.id, id) && (playlistSync?.isVisible(p.id) ?? true));
+const visibleLocalPlaylists = () => localPlaylists.filter(
+  (p) => playlistSync?.isVisible(p.id) ?? true);
 
 /** Inline stroke icon (currentColor), shared style for icon-only buttons. */
 function strokeIcon(className, paths) {
@@ -287,7 +309,7 @@ async function persistLocalPlaylists() {
   // reconnect — they differ from the last-synced base).
   playlistSync?.notifyLocalChange();
   if (!ok) {
-    saveStatus = 'Warning: could not save my playlists on this device';
+    setSaveStatus('Warning: could not save my playlists on this device', 'general');
     renderHeader();
   }
   return ok;
@@ -382,10 +404,10 @@ function markDirty(opEntry = null) {
   dirty = true;
   if (!navigator.onLine) {
     // Offline edits queue and replay automatically on reconnect.
-    saveStatus = 'Offline — edits queued, will sync when the connection returns';
+    setSaveStatus('Offline — edits queued, will sync when the connection returns');
     saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
   } else {
-    saveStatus = 'Unsaved changes — saving shortly…';
+    setSaveStatus('Unsaved changes — saving shortly…');
     // Draft snapshot so edits survive a reload before the auto-save fires.
     saveQueue({ library, syncPending: false, queuedAt: new Date().toISOString() });
     scheduleAutoSave();
@@ -438,6 +460,15 @@ const ctx = {
   get library() {
     return library;
   },
+  get account() {
+    return account;
+  },
+  // Add-to-playlist picker Live Sets section: only when signed in
+  // (null signed out, so no section and nothing fetched). A fresh
+  // provider per dialog binds to the account that opened it.
+  get liveSetPicker() {
+    return account?.userId() ? createLiveSetPicker({ account }) : null;
+  },
   get dirty() {
     return dirty;
   },
@@ -454,6 +485,9 @@ const ctx = {
   },
   get localPlaylists() {
     return localPlaylists;
+  },
+  get visibleLocalPlaylists() {
+    return visibleLocalPlaylists();
   },
   persistLocalPlaylists,
   rerender: () => render(),
@@ -524,6 +558,7 @@ const ctx = {
     editingSongId = null;
     resetEditorSelection();
     if (pendingDelete && song) {
+      reviewReturn = false;
       if (!isNew) {
         library.songs = library.songs.filter((x) => !sameId(x.id, song.id));
         markDirty({ op: 'delete-song', payload: { songId: song.id } });
@@ -589,6 +624,18 @@ async function loadAll() {
   // client (handles ?code= sign-in callback, restores session) in the
   // background and re-render the header/sidebar when its state lands.
   account = createAccountClient(config);
+  // Last account userId seen by the change handler below; lets it
+  // tell a session restore (null -> user: keep that user's scoped
+  // Live Set offline cache, purge everyone else's + legacy keys)
+  // apart from sign-out / account change (user -> null/other:
+  // purge ALL Live Set caches).
+  let lastAccountUserId = null;
+  if (!account.enabled) {
+    // Live Set can never render without accounts; its offline
+    // caches (including legacy unscoped ones) have no business
+    // staying on the device.
+    purgeLiveSetCaches();
+  }
   if (account.enabled) {
     playlistSync = createPlaylistSync({
       account,
@@ -602,7 +649,61 @@ async function loadAll() {
       onStatus: () => renderHeader(),
     });
     account.onChange(() => {
+      const nextUserId = account.userId() ? String(account.userId()) : null;
+      const prevUserId = lastAccountUserId;
+      lastAccountUserId = nextUserId;
+      // Live Set offline-cache privacy, BEFORE any re-render so the
+      // next view cannot read the previous account's copy:
+      // - sign-out or account change (prev user -> null/other):
+      //   purge every live cache and invalidate in-flight fetches.
+      // - session restore / sign-in (null -> user): keep only this
+      //   user's scoped keys; purge legacy + other accounts' keys.
+      // - confirmed guest (null -> null, e.g. dead refresh token):
+      //   purge everything — nobody is signed in to own a copy.
+      if (prevUserId !== nextUserId) {
+        // Per-account UI state never carries across people: stale
+        // save/queue status, editor and review position reset.
+        // (Queued ops themselves stay on-device; syncQueued below
+        // regenerates an accurate status for the new account.)
+        setSaveStatus(''); saveError = '';
+        editingSongId = null; reviewCurrentId = null; reviewReturn = false;
+        // The draft itself too: a new account must never inherit
+        // (or commit) the previous person's unsaved edits, and a
+        // pending new-song draft must not render for them.
+        discardEditorDraft();
+        try {
+          sessionStorage.removeItem('tarneema.liveSongCtx');
+          sessionStorage.removeItem('tarneema.returnOrigin');
+        } catch { /* private mode */ }
+        const gated = ['live', 'people', 'activity', 'review'];
+        if (gated.includes(currentRoute().parts[0])) location.hash = '#/';
+      }
+      if (prevUserId && prevUserId !== nextUserId) {
+        purgeLiveSetCaches();
+      } else if (nextUserId) {
+        purgeLiveSetCaches({ keepUserId: nextUserId });
+      } else {
+        purgeLiveSetCaches();
+      }
+      // Signed out while looking at a live set/list: leave the live
+      // view immediately (render() below also gates the route, but
+      // the hash must not keep pointing at the previous account's
+      // set for the next person who signs in on this device).
+      if (!nextUserId && currentRoute().parts[0] === 'live') {
+        location.hash = '#/';
+      }
+      // A profile dialog belongs to the account that opened it:
+      // sign-out / account change closes it rather than letting it
+      // save (or keep prompting) as the previous person. The
+      // required prompt's own Sign out button lands here too.
+      if (profileDialogState && profileDialogState.userId !== nextUserId) {
+        profileDialogState.close?.('account-changed');
+      }
       render();
+      // Signed in (fresh sign-in or session restore) with no display
+      // name on the profile: prompt for one, non-dismissibly. No-op
+      // for guests, unavailable, and anyone who already has a name.
+      maybePromptForProfileName();
       // Signed in: pull/push playlists; signed out: back to local-only.
       playlistSync.accountChanged();
       // Signed in (or role landed) with queued ops: replay them.
@@ -632,9 +733,9 @@ async function loadAll() {
   if (queue && queue.library) {
     library = normalizeLibrary(queue.library);
     dirty = true;
-    saveStatus = queue.syncPending
+    setSaveStatus(queue.syncPending
       ? 'Offline edits waiting to sync'
-      : 'Unsaved changes restored';
+      : 'Unsaved changes restored');
   } else if (fetched) {
     library = fetched;
   } else {
@@ -649,8 +750,8 @@ async function loadAll() {
     // published (there is no whole-library save path any more). Keep it
     // visible with Discard as the way out rather than silently dropping
     // or silently keeping it forever.
-    saveError = saveStatus =
-      'Unsaved changes from an older version cannot be published — Discard to reload the published library.';
+    saveError = 'Unsaved changes from an older version cannot be published — Discard to reload the published library.';
+    setSaveStatus(saveError);
   }
   render();
   if (navigator.onLine && canSave()) syncQueued();
@@ -711,7 +812,7 @@ async function saveChanges() {
     if (dirty) {
       dirty = false;
       saveError = '';
-      if (!saveStatus.startsWith('Saved')) saveStatus = '';
+      if (!saveStatus.startsWith('Saved')) setSaveStatus('');
       void clearQueue();
       renderHeader();
     }
@@ -722,12 +823,12 @@ async function saveChanges() {
     dirty = true; // queued, not saved yet — Save stays available
     await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
     await saveOpsQueue(pendingOps);
-    saveStatus = 'Offline — edits queued, will sync when the connection returns';
+    setSaveStatus('Offline — edits queued, will sync when the connection returns');
     renderHeader();
     return;
   }
   saving = true;
-  saveStatus = 'Saving…';
+  setSaveStatus('Saving…');
   renderHeader();
   try {
     // Replay queued operations through the Edge Function, which
@@ -774,23 +875,23 @@ async function saveChanges() {
       dirty = saveAgain;
       idbSetLibrary(library);
       saveError = '';
-      saveStatus = `Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+      setSaveStatus(`Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
     } else {
       // Queued ops exist but this account's role cannot perform them
       // (or nobody is signed in): keep everything on-device, say so
       // plainly. Signing in with a sufficient role replays them.
       dirty = true;
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-      saveError = saveStatus = 'Your account role does not allow that change — it is kept on this device.';
+      saveError = 'Your account role does not allow that change — it is kept on this device.'; setSaveStatus(saveError);
     }
   } catch (err) {
     dirty = true;
     await saveOpsQueue(pendingOps);
     if (err instanceof TypeError || !navigator.onLine) {
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
-      saveError = saveStatus = 'Could not reach the server — queued, will sync when online';
+      saveError = 'Could not reach the server — queued, will sync when online'; setSaveStatus(saveError);
     } else {
-      saveError = saveStatus = opErrorMessage(err);
+      saveError = opErrorMessage(err); setSaveStatus(saveError);
       // Keep the snapshot so edits survive reload while Save retries.
       await saveQueue({ library, syncPending: true, queuedAt: new Date().toISOString() });
     }
@@ -935,6 +1036,273 @@ async function signInDialog() {
   clearInterval(cooldownTimer);
 }
 
+
+/** Centre-crop + resize a chosen picture to a 256px JPEG blob. */
+async function resizeAvatar(file) {
+  const bitmap = await createImageBitmap(file);
+  const side = Math.min(bitmap.width, bitmap.height);
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  canvas.getContext('2d').drawImage(bitmap,
+    (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side,
+    0, 0, 256, 256);
+  bitmap.close?.();
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('encode'))),
+      'image/jpeg', 0.85));
+}
+
+/** Upload to avatars/<user-id>/avatar.jpg; returns its public URL. */
+async function uploadAvatar(account, userId, blob) {
+  const token = await account.accessToken();
+  const path = `${encodeURIComponent(userId)}/avatar.jpg`;
+  const res = await fetch(
+    `${account.supabaseUrl}/storage/v1/object/avatars/${path}`,
+    {
+      method: 'POST',
+      headers: {
+        apikey: account.anonKey,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'image/jpeg',
+        'x-upsert': 'true',
+      },
+      body: blob,
+    });
+  if (!res.ok) throw new Error(`photo upload failed (${res.status})`);
+  return `${account.supabaseUrl}/storage/v1/object/public/avatars/${path}` +
+    `?v=${Date.now()}`;
+}
+
+/**
+ * Profile dialog: display name (required — the band sees it in Live
+ * Set presence/member lists) + optional uploaded photo, with the
+ * initial-letter avatar as fallback/preview. Two entries:
+ * - sidebar Account -> Profile (dismissible, Cancel), and
+ * - required prompt on sign-in/session restore when the profile has
+ *   no name yet (non-dismissible: no Escape/backdrop/Cancel; Save or
+ *   Sign out are the only ways out).
+ * One dialog at a time, bound to the account that opened it: the
+ * account-change handler closes it on sign-out/account switch, and
+ * save re-checks the account before and after the PATCH, so it can
+ * never write one person's name onto another's profile.
+ */
+async function profileDialog({ required = false } = {}) {
+  if (!account?.enabled || profileDialogState) return null;
+  const userId = account.userId() ? String(account.userId()) : null;
+  if (!userId) return null; // guests never see this
+  const { user, profile } = account.state;
+  const email = profile?.email || user?.email || '';
+  const nameInput = h('input', {
+    class: 'field-input', type: 'text', dir: 'auto', required: true,
+    autocomplete: 'name', maxlength: '100',
+    value: profile?.display_name
+      || user?.user_metadata?.full_name || user?.user_metadata?.name || '',
+    placeholder: 'Your name (shown to the band)',
+    'aria-label': 'Display name (required)',
+  });
+  // Photo: upload/take picture only (no URL field — nobody has one).
+  // Resized/compressed client-side, stored in the avatars bucket at
+  // <user-id>/avatar.jpg; avatar_url holds its public URL. No photo
+  // -> first-letter initial everywhere.
+  let avatarUrl = profile?.avatar_url || '';
+  let pendingPhoto = null; // Blob awaiting upload on Save
+  let removePhoto = false;
+  const photoInput = h('input', {
+    type: 'file', accept: 'image/*', class: 'visually-hidden',
+    'aria-label': 'Upload or take a profile picture',
+  });
+  const preview = h('span', { class: 'profile-dialog-preview' });
+  const renderPreview = () => {
+    preview.replaceChildren(avatarEl({
+      display_name: nameInput.value,
+      email,
+      avatar_url: removePhoto ? '' : avatarUrl,
+    }, 'live-avatar live-avatar-large'));
+  };
+  nameInput.addEventListener('input', renderPreview);
+  const photoBtn = h('button', {
+    type: 'button', class: 'btn btn-ghost',
+    onclick: () => photoInput.click(),
+  }, avatarUrl ? 'Change photo' : 'Upload / take picture');
+  const removeBtn = h('button', {
+    type: 'button', class: 'btn btn-ghost',
+    onclick: () => {
+      pendingPhoto = null; removePhoto = true; avatarUrl = '';
+      removeBtn.hidden = true; photoBtn.textContent = 'Upload / take picture';
+      renderPreview();
+    },
+  }, 'Remove photo');
+  removeBtn.hidden = !avatarUrl;
+  photoInput.addEventListener('change', async () => {
+    const file = photoInput.files?.[0];
+    photoInput.value = '';
+    if (!file) return;
+    try {
+      pendingPhoto = await resizeAvatar(file);
+      removePhoto = false;
+      avatarUrl = URL.createObjectURL(pendingPhoto);
+      removeBtn.hidden = false;
+      photoBtn.textContent = 'Change photo';
+      renderPreview();
+    } catch {
+      statusEl.textContent = 'That picture could not be read — try another.';
+    }
+  });
+  renderPreview();
+  const statusEl = h('p', {
+    class: 'form-error account-status', role: 'alert', 'aria-live': 'polite',
+  });
+  const body = h('div', { class: 'profile-dialog' },
+    h('p', { class: 'modal-message' },
+      required
+        ? 'Add your name so the band knows who is who in Live Set. ' +
+          'A photo is optional — without one, your initials are shown.'
+        : 'Your name and photo are shown to the band in Live Set. ' +
+          'Without a photo, your initials are shown.'),
+    h('div', { class: 'profile-dialog-row' },
+      preview,
+      h('div', { class: 'profile-dialog-fields' },
+        field('Name (required)', nameInput),
+        h('div', { class: 'profile-photo-actions' }, photoBtn, removeBtn, photoInput),
+      ),
+    ),
+    statusEl,
+  );
+  let busy = false;
+  const accountStillMine = () =>
+    account.userId() && String(account.userId()) === userId;
+  const save = async (close) => {
+    if (busy) return false;
+    const check = validateProfileInput({ displayName: nameInput.value });
+    if (!check.ok) {
+      statusEl.textContent = check.message;
+      nameInput.focus();
+      return false;
+    }
+    if (!accountStillMine()) return false;
+    // avatar_url arrives with supabase/live-set.sql; before that SQL
+    // lands the loaded profile has no such key, and PATCHing the
+    // column would fail the whole save. Omit it when unknown and
+    // empty; a photo the user actually entered still goes (and any
+    // server error is shown, keeping the dialog open).
+    const patch = { display_name: check.displayName };
+    busy = true;
+    statusEl.textContent = 'Saving…';
+    try {
+      if (pendingPhoto) {
+        patch.avatar_url = await uploadAvatar(account, userId, pendingPhoto);
+      } else if (removePhoto) {
+        patch.avatar_url = null;
+      } else if (profile && 'avatar_url' in profile) {
+        patch.avatar_url = avatarUrl || null;
+      }
+      const rows = await account.rest(
+        `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}`,
+        {
+          method: 'PATCH',
+          body: patch,
+          headers: { Prefer: 'return=representation' },
+        },
+      );
+      if (!accountStillMine()) return false; // switched mid-save
+      if (!Array.isArray(rows) || !rows.length) {
+        statusEl.textContent =
+          'Your profile could not be found on the server — ' +
+          'try again, or sign out and back in.';
+        return false;
+      }
+      // Local state first (stops the required prompt reappearing),
+      // then close and refresh the sidebar name/avatar.
+      account.setProfileLocal({ id: userId, email, ...patch });
+      close('saved');
+      renderHeader();
+      return false;
+    } catch (err) {
+      if (!accountStillMine()) return false;
+      statusEl.textContent = err instanceof TypeError || !navigator.onLine
+        ? 'Could not save — check your connection and try again.'
+        : `Could not save profile: ${err?.message || 'unknown error'}`;
+      return false;
+    } finally {
+      busy = false;
+    }
+  };
+  const signOut = async (close) => {
+    if (busy) return false;
+    busy = true;
+    try {
+      // onChange closes this dialog (account changed to guest) and
+      // re-renders; the close below is then a no-op.
+      await account.signOut();
+      close('signed-out');
+    } finally {
+      busy = false;
+    }
+    return false;
+  };
+  for (const input of [nameInput]) {
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        body.closest('.modal')?.querySelector('.btn-primary')?.click();
+      }
+    });
+  }
+  profileDialogState = { userId, required, close: null };
+  let result = null;
+  try {
+    result = await openModal({
+      title: required ? 'Add your name' : 'Profile',
+      body,
+      dismissible: !required,
+      actions: required
+        ? [
+            { label: 'Sign out', kind: 'ghost', onClick: signOut },
+            { label: 'Save profile', kind: 'primary', onClick: save },
+          ]
+        : [
+            { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
+            { label: 'Save profile', kind: 'primary', onClick: save },
+          ],
+      onOpen: (close) => {
+        if (profileDialogState?.userId === userId) {
+          profileDialogState.close = close;
+        }
+      },
+    });
+  } finally {
+    if (profileDialogState?.userId === userId) profileDialogState = null;
+  }
+  // Closed because the account changed under it: the new account may
+  // itself need the required prompt (the onChange call was skipped
+  // while this dialog was still registered). Save/sign-out never
+  // re-prompt — the name is set, or there is no account any more.
+  if (result === 'account-changed') maybePromptForProfileName();
+  return result;
+}
+
+/**
+ * Required-name prompt gate, called on every account change
+ * (sign-in and session restore alike). needsDisplayName() is the
+ * whole policy: signed-in + loaded profile + blank name. Deferred
+ * while another modal is open (the sign-in dialog is still up when
+ * its verify adopts the session) and re-checked from scratch when
+ * the timer fires, so an account switch in between prompts — or
+ * doesn't — for whoever is signed in then, never the old account.
+ */
+function maybePromptForProfileName() {
+  if (!account?.enabled || profileDialogState || profilePromptTimer) return;
+  if (!needsDisplayName(account.state)) return;
+  if (isModalOpen()) {
+    profilePromptTimer = setTimeout(() => {
+      profilePromptTimer = null;
+      maybePromptForProfileName();
+    }, 400);
+    return;
+  }
+  void profileDialog({ required: true });
+}
+
 function accountSection() {
   if (!account?.enabled) return null;
   const { status, user, profile } = account.state;
@@ -949,6 +1317,8 @@ function accountSection() {
     const email = profile?.email || user?.email || '';
     return wrap([
       h('div', { class: 'account-user' },
+        // Photo if set, initial-letter avatar otherwise.
+        avatarEl({ display_name: name, email, avatar_url: profile?.avatar_url }),
         h('span', { class: 'account-name' }, name || email),
         h('span', { class: 'badge badge-role' }, roleLabel(account.role)),
       ),
@@ -959,6 +1329,14 @@ function accountSection() {
           ? h('p', { class: 'hint account-sync-status' },
               `Playlists: ${syncStatusLabel(playlistSync.status)}`)
           : null,
+      h('button', {
+        type: 'button', class: 'btn sidebar-tool-btn',
+        onclick: () => {
+          sidebarOpen = false;
+          renderHeader();
+          void profileDialog();
+        },
+      }, 'Profile'),
       h('button', {
         type: 'button', class: 'btn sidebar-tool-btn',
         onclick: async () => { await account.signOut(); renderHeader(); },
@@ -983,7 +1361,9 @@ function accountSection() {
 function currentRoute() {
   const hash = location.hash.replace(/^#/, '') || '/';
   const [path, queryString] = hash.split('?');
-  const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+  const parts = path.split('/').filter(Boolean).map((part) => {
+    try { return decodeURIComponent(part); } catch { return part; }
+  });
   return { parts, params: new URLSearchParams(queryString || '') };
 }
 
@@ -1013,7 +1393,7 @@ async function discardQueuedChanges() {
   await clearQueue();
   dirty = false;
   saveError = '';
-  saveStatus = 'Queued changes discarded';
+  setSaveStatus('Queued changes discarded');
   await reloadLibraryFromSource();
 }
 
@@ -1070,7 +1450,9 @@ function renderHeader() {
           ? 'people'
           : parts[0] === 'activity'
             ? 'activity'
-            : 'library';
+            : parts[0] === 'live'
+              ? 'live'
+              : 'library';
   const admin = canAdminTools();
   const closeSidebar = () => {
     if (!sidebarOpen) return;
@@ -1149,7 +1531,7 @@ function renderHeader() {
             'Offline',
           )
         : null,
-      saveStatus ? h('span', { class: 'save-status', 'aria-live': 'polite' }, saveStatus) : null,
+      visibleSaveStatus() ? h('span', { class: 'save-status', 'aria-live': 'polite' }, visibleSaveStatus()) : null,
       canSave() && dirty && !editingSongId
         ? h(
             'button',
@@ -1202,6 +1584,9 @@ function renderHeader() {
               { class: 'sidebar-nav', 'aria-label': 'Main' },
               navItem('#/', 'Library', section === 'library'),
               navItem('#/playlists', 'Playlists', section === 'playlists'),
+              isSignedIn()
+                ? navItem('#/live', 'Live Set', section === 'live')
+                : null,
               canReview()
                 ? navItem(
                     '#/review',
@@ -1281,30 +1666,9 @@ function renderHeader() {
                   h('span', { class: 'toggle-state' }, showChords() ? 'On' : 'Off'),
                 ),
               ),
-              saveStatus ? h('p', { class: 'hint sidebar-status', 'aria-live': 'polite' }, saveStatus) : null,
+              visibleSaveStatus() ? h('p', { class: 'hint sidebar-status', 'aria-live': 'polite' }, visibleSaveStatus()) : null,
               !navigator.onLine ? h('p', { class: 'hint' }, 'Offline — library available from cache.') : null,
             ),
-            admin
-              ? h(
-                  'div',
-                  { class: 'sidebar-settings sidebar-admin-tools' },
-                  h('h2', { class: 'sidebar-heading' }, 'Admin tools'),
-                  h('button', {
-                    type: 'button', class: 'btn sidebar-tool-btn',
-                    onclick: () => { closeSidebar(); downloadBackup(library); saveStatus = 'Backup downloaded'; renderHeader(); },
-                  }, '⬇ Backup library'),
-                  h('button', {
-                    type: 'button', class: 'btn sidebar-tool-btn',
-                    onclick: () => { closeSidebar(); importSongsFromFile(); },
-                  }, 'Import songs (JSON)'),
-                  h('button', {
-                    type: 'button', class: 'btn sidebar-tool-btn',
-                    onclick: () => { closeSidebar(); restoreBackupFromFile(); },
-                  }, 'Restore backup'),
-                  h('p', { class: 'hint' },
-                    'Import loads a songs JSON file (e.g. prepared from new Drive sheets). Ask Muse to check Drive for new sheets.'),
-                )
-              : null,
             accountSection(),
           )
         : null,
@@ -1688,6 +2052,60 @@ function viewMenu(songContainer) {
   );
 }
 
+// General return origin: last non-song window (library/search, live
+// set, playlist, review queue…). Song→song never overwrites it.
+const RETURN_ORIGIN_KEY = 'tarneema.returnOrigin';
+function rememberReturnOrigin(parts) {
+  if (parts[0] === 'song' || parts[0] === 'note') return;
+  // Only windows that actually render for this account: a gated
+  // route (people/activity/review/live while signed out or under-
+  // roled) falls back to the library, so remembering it would
+  // label the back button "People" while landing on the library.
+  // Unknown/malformed routes render the library too.
+  const known = ['', 'playlists', 'playlist', 'live', 'review',
+    'people', 'activity', 'import-playlist'];
+  const gatedOut =
+    !known.includes(parts[0] || '') ||
+    (parts[0] === 'review' && !canReview()) ||
+    (parts[0] === 'people' && !isRoleAdmin()) ||
+    (parts[0] === 'activity' && !roleCan(accountRole(), 'reviewQueue')) ||
+    (parts[0] === 'live' && !isSignedIn());
+  if (gatedOut) {
+    // This window renders as the library; reset the origin so a
+    // stale "People"/"Live set" label cannot survive onto songs
+    // opened from the fallback library.
+    try {
+      sessionStorage.setItem(RETURN_ORIGIN_KEY,
+        JSON.stringify({ hash: '#/', label: 'Library' }));
+    } catch { /* private mode */ }
+    return;
+  }
+  let label = 'Library';
+  if (parts[0] === 'playlist' && parts[1]) label = localPlaylistById(parts[1])?.name || 'Playlist';
+  else if (parts[0] === 'playlists') label = 'Playlists';
+  else if (parts[0] === 'live' && parts[1]) label = readLiveSongContext(parts[1])?.name || 'Live set';
+  else if (parts[0] === 'live') label = 'Live Sets';
+  else if (parts[0] === 'review') label = 'Review queue';
+  else if (parts[0] === 'people') label = 'People';
+  else if (parts[0] === 'activity') label = 'Activity';
+  else if (parts[0] === 'import-playlist') label = 'Shared playlist';
+  try {
+    sessionStorage.setItem(RETURN_ORIGIN_KEY,
+      JSON.stringify({ hash: location.hash || '#/', label }));
+  } catch { /* private mode */ }
+}
+function readReturnOrigin() {
+  try {
+    const o = JSON.parse(sessionStorage.getItem(RETURN_ORIGIN_KEY) || 'null');
+    if (!o || typeof o.hash !== 'string' || !o.hash.startsWith('#/') ||
+        o.hash.startsWith('#/song/') || o.hash.startsWith('#/note')) return null;
+    const head = o.hash.slice(2).split(/[/?]/)[0];
+    if (!['', 'playlists', 'playlist', 'live', 'review', 'people',
+      'activity', 'import-playlist'].includes(head)) return null;
+    return { hash: o.hash, label: o.label || 'Library' };
+  } catch { return null; }
+}
+
 function songViewEl(id, params) {
   const song = songById(id);
   const wrap = h('div', { class: 'view song-view' });
@@ -1710,6 +2128,21 @@ function songViewEl(id, params) {
   if (playlist && index < 0) playlist = null;
   const item = playlist ? playlist.items[index] : null;
   if (item) item.transpose = normalizeTranspose(item.transpose);
+  // Live-set context (?ls=&i=): back returns to the set, Prev/Next
+  // walk the set. Context (name/order/keys) is remembered in
+  // sessionStorage when the song is tapped in the set; a deep link
+  // without it still backs to the set, just without Prev/Next.
+  const liveSetId = !playlist && isSignedIn() ? params.get('ls') : null;
+  const liveSongCtx = liveSetId ? readLiveSongContext(liveSetId) : null;
+  let liveIndex = -1;
+  if (liveSongCtx) {
+    const claimed = parseRouteIndex(params.get('i'));
+    liveIndex = claimed !== null && liveSongCtx.items[claimed] &&
+      sameId(liveSongCtx.items[claimed].songId, id)
+      ? claimed
+      : liveSongCtx.items.findIndex((entry) => sameId(entry.songId, id));
+  }
+  const liveItem = liveIndex >= 0 ? liveSongCtx.items[liveIndex] : null;
 
   // Canonicalise the URL (replaceState: no hashchange, no extra history
   // entry) when pl/i/t were stale or invalid, so copying/refreshing the
@@ -1723,11 +2156,14 @@ function songViewEl(id, params) {
   if (playlist) {
     canonicalParams.set('pl', playlist.id);
     canonicalParams.set('i', String(index));
+  } else if (liveSetId) {
+    canonicalParams.set('ls', liveSetId);
+    if (liveIndex >= 0) canonicalParams.set('i', String(liveIndex));
   }
   const canonicalQuery = canonicalParams.toString();
   const canonicalHash =
     `#/song/${encodeURIComponent(id)}${canonicalQuery ? `?${canonicalQuery}` : ''}`;
-  if (location.hash !== canonicalHash && (params.has('pl') || params.has('i') || params.has('t'))) {
+  if (location.hash !== canonicalHash && (params.has('pl') || params.has('ls') || params.has('i') || params.has('t'))) {
     history.replaceState(null, '', canonicalHash);
     lastHash = canonicalHash;
   }
@@ -1735,14 +2171,14 @@ function songViewEl(id, params) {
   // Include the playlist item's transpose: if the playing key was changed
   // in the playlist since this song was last opened, reopening must pick
   // up the new key instead of reusing the cached transpose.
-  const routeKey = `${id}|${playlist ? `${playlistScope}:${playlist.id}` : ''}|${index}|${item ? item.transpose : ''}`;
+  const routeKey = `${id}|${playlist ? `${playlistScope}:${playlist.id}` : liveSetId ? `live:${liveSetId}` : ''}|${playlist ? index : liveIndex}|${item ? item.transpose : liveItem ? liveItem.transpose : ''}`;
   if (songView.key !== routeKey) {
     songView.key = routeKey;
     songView.viewMenuOpen = false;
     resetEditorSelection();
     // t must be an integer (wrapped to -6..+6); junk falls back to the
     // playlist playing key, then the original key.
-    songView.transpose = parseTranspose(rawT, item ? item.transpose : 0);
+    songView.transpose = parseTranspose(rawT, item ? item.transpose : liveItem ? liveItem.transpose : 0);
   }
   const editing = editingSongId === id &&
     (canEditSongs() || (canAddSongs() && pendingNewSong() && sameId(pendingNewSong().id, id)));
@@ -1750,6 +2186,16 @@ function songViewEl(id, params) {
 
   const prevIndex = playlist ? adjacentPlaylistItemIndex(playlist.items, index, -1) : -1;
   const nextIndex = playlist ? adjacentPlaylistItemIndex(playlist.items, index, 1) : -1;
+  const livePrev = liveIndex > 0 ? liveIndex - 1 : -1;
+  const liveNext = liveSongCtx && liveIndex >= 0 && liveIndex < liveSongCtx.items.length - 1
+    ? liveIndex + 1 : -1;
+  const goLive = (target, stage = false) => {
+    if (!liveSongCtx || target < 0) return;
+    if (closeStage) { closeStage(); closeStage = null; }
+    stageReopen = stage;
+    const entry = liveSongCtx.items[target];
+    location.hash = `#/song/${encodeURIComponent(entry.songId)}?ls=${encodeURIComponent(liveSetId)}&i=${target}&t=${normalizeTranspose(entry.transpose)}`;
+  };
   const songNumber = playlist ? playlistSongNumber(playlist.items, index) : 0;
   const totalSongs = playlist ? playlistSongCount(playlist.items) : 0;
 
@@ -1773,7 +2219,14 @@ function songViewEl(id, params) {
             onPrev: () => goToPlaylistItem(playlist, prevIndex, { stage: true }),
             onNext: () => goToPlaylistItem(playlist, nextIndex, { stage: true }),
           }
-        : null,
+        : liveSongCtx
+          ? {
+              hasPrev: livePrev >= 0,
+              hasNext: liveNext >= 0,
+              onPrev: () => goLive(livePrev, true),
+              onNext: () => goLive(liveNext, true),
+            }
+          : null,
     });
   };
 
@@ -1786,9 +2239,14 @@ function songViewEl(id, params) {
         'a',
         {
           class: 'btn btn-small btn-ghost back-link',
-          href: playlist ? `#/playlist/${encodeURIComponent(playlist.id)}` : '#/',
+          href: playlist
+            ? `#/playlist/${encodeURIComponent(playlist.id)}`
+            : liveSetId ? `#/live/${encodeURIComponent(liveSetId)}`
+            : readReturnOrigin()?.hash || '#/',
         },
-        playlist ? `‹ ${playlist.name}` : '‹ Library',
+        playlist ? `‹ ${playlist.name}`
+          : liveSetId ? `‹ ${liveSongCtx?.name || 'Live set'}`
+          : `‹ ${readReturnOrigin()?.label || 'Library'}`,
       ),
     ),
     h('h1', { class: 'song-title', dir }, song.title || '(untitled)'),
@@ -1948,6 +2406,64 @@ function songViewEl(id, params) {
     wrap.append(bar);
   }
 
+  if (liveSongCtx && liveIndex >= 0 && !editing) {
+    const navBtn = (target, main, cls) => h('button', {
+      type: 'button',
+      class: `btn playlist-nav-btn ${cls}`,
+      disabled: target < 0,
+      onclick: () => goLive(target),
+    }, h('span', {}, main),
+    target >= 0
+      ? h('span', { class: 'playlist-nav-label', dir: 'auto' },
+          songById(liveSongCtx.items[target].songId)?.title || '(untitled)')
+      : null);
+    const liveBar = h('div', { class: 'playlist-nav' },
+      navBtn(livePrev, '‹ Prev', 'playlist-nav-prev'),
+      h('span', { class: 'playlist-position', dir: 'auto' },
+        `${liveIndex + 1} of ${liveSongCtx.items.length}`),
+      navBtn(liveNext, 'Next ›', 'playlist-nav-next'));
+    // Save-key parity with private playlists: transposing on the
+    // song page offers to save the key back to the live set, so
+    // the whole band sees it (any member may edit the set).
+    if (showChords() && liveItem &&
+        songView.transpose !== normalizeTranspose(liveItem.transpose)) {
+      const saveBtn = h('button', {
+        type: 'button',
+        class: 'btn btn-small playlist-save-key live-save-key',
+        onclick: async () => {
+          if (saveBtn.disabled) return;
+          const savedTranspose = normalizeTranspose(songView.transpose);
+          saveBtn.disabled = true;
+          saveBtn.textContent = 'Saving key…';
+          try {
+            await saveLiveSetKey(
+              createLiveSetClient({ account }), liveSetId, id,
+              savedTranspose);
+            updateLiveSongContextTranspose(
+              liveSetId, id, savedTranspose);
+            // The URL still carries t=<old key>; without this the
+            // re-render re-initialises transpose from the stale t=
+            // and the song snaps back to the old key.
+            const fixed = `#/song/${encodeURIComponent(id)}` +
+              `?ls=${encodeURIComponent(liveSetId)}&i=${liveIndex}` +
+              `&t=${savedTranspose}`;
+            if (currentSongId() !== null && sameId(currentSongId(), id)) {
+              history.replaceState(null, '', fixed);
+              lastHash = fixed;
+              songView.transpose = savedTranspose;
+              render();
+            }
+          } catch {
+            saveBtn.disabled = false;
+            saveBtn.textContent = "Couldn't save key — tap to retry";
+          }
+        },
+      }, `Save key ${currentKeyOf(song, songView.transpose)} to live set`);
+      liveBar.append(saveBtn);
+    }
+    wrap.append(liveBar);
+  }
+
   if (editing) {
     songContainer.append(renderSongEditor(song, ctx));
   } else {
@@ -2096,12 +2612,12 @@ function playlistsView() {
       ),
     ),
   );
-  if (!localPlaylists.length) {
+  if (!visibleLocalPlaylists().length) {
     wrap.append(h('p', { class: 'empty-note playlists-empty' },
       'No playlists yet — create one, or use the playlist button on any song.'));
   } else {
     const list = h('div', { class: 'song-list' });
-    for (const playlist of localPlaylists) list.append(playlistCard(playlist));
+    for (const playlist of visibleLocalPlaylists()) list.append(playlistCard(playlist));
     wrap.append(list);
   }
   return wrap;
@@ -2132,11 +2648,14 @@ function playlistView(id) {
   );
   // One tidy row: Add song / Add note, then Share + Print icon buttons.
   const sharePlaylist = () => {
-    const { url, tooLong } = playlistShareUrl(location.href, playlist);
+    const { url, tooLong, tooLarge } = playlistShareUrl(location.href, playlist);
     showShareLinkDialog({
       title: 'Share playlist',
       url,
-      tooLong,
+      tooLong: tooLong || tooLarge,
+      message: tooLarge
+        ? 'This playlist is too large to share by link. Split it into smaller playlists.'
+        : undefined,
       message: `Anyone opening this link can save “${playlist.name}” (${playlistSongCount(playlist.items)} songs) as a new playlist on their device.`,
     });
   };
@@ -2213,105 +2732,6 @@ function playlistView(id) {
   return wrap;
 }
 
-
-// ---------------------------------------------------------------------------
-// Admin tools: backup / import / restore (sidebar, admin only)
-// ---------------------------------------------------------------------------
-
-function pickJsonFile() {
-  return new Promise((resolve) => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'application/json,.json';
-    input.addEventListener('change', async () => {
-      const file = input.files && input.files[0];
-      if (!file) return resolve(null);
-      try {
-        resolve(JSON.parse(await file.text()));
-      } catch {
-        await openModal({
-          title: 'Could not read file',
-          body: h('p', { class: 'modal-message' }, 'That file is not valid JSON.'),
-          actions: [{ label: 'OK', kind: 'primary', onClick: (close) => close(true) }],
-        });
-        resolve(null);
-      }
-    });
-    input.click();
-  });
-}
-
-async function importSongsFromFile() {
-  const data = await pickJsonFile();
-  if (data === null) return;
-  const { ok, songs, errors } = validateImportedSongs(data);
-  if (!ok || !songs.length) {
-    await openModal({
-      title: 'Import songs (JSON)',
-      body: h('div', {},
-        h('p', { class: 'modal-message' },
-          ok ? 'No songs found in that file.' : 'That file could not be imported:'),
-        ...(errors || []).map((e) => h('p', { class: 'hint' }, e))),
-      actions: [{ label: 'OK', kind: 'primary', onClick: (close) => close(true) }],
-    });
-    return;
-  }
-  const plan = planSongImport(library.songs, songs);
-  const { counts } = plan;
-  const confirmed = await confirmDialog({
-    title: 'Import songs?',
-    message:
-      `${counts.add} new song${counts.add === 1 ? '' : 's'} will be added, ` +
-      `${counts.update} existing song${counts.update === 1 ? '' : 's'} updated (matched by id or title, content replaced), ` +
-      `${counts.unchanged} unchanged` +
-      (counts.skipped ? `, ${counts.skipped} skipped as duplicates in the file` : '') +
-      '. This syncs like a normal edit.',
-    confirmLabel: 'Import',
-    cancelLabel: 'Cancel',
-  });
-  if (!confirmed) return;
-  const result = applySongImport(library, plan);
-  const upserts = [
-    ...(plan.update || []).map((u) => library.songs.find((s) => sameId(s.id, u.existing?.id))).filter(Boolean),
-    ...(result.added ? library.songs.slice(-result.added) : []),
-  ];
-  markDirty({ op: 'import-songs', payload: { songs: JSON.parse(JSON.stringify(upserts)) } });
-  if (dirty) void saveChanges();
-  saveStatus = `Imported: ${result.added} added, ${result.updated} updated`;
-  render();
-}
-
-async function restoreBackupFromFile() {
-  const data = await pickJsonFile();
-  if (data === null) return;
-  const { ok, library: restored, errors } = validateBackupLibrary(data);
-  if (!ok) {
-    await openModal({
-      title: 'Restore backup',
-      body: h('div', {},
-        h('p', { class: 'modal-message' }, 'That file is not a valid Tarneema backup:'),
-        ...(errors || []).map((e) => h('p', { class: 'hint' }, e))),
-      actions: [{ label: 'OK', kind: 'primary', onClick: (close) => close(true) }],
-    });
-    return;
-  }
-  const confirmed = await confirmDialog({
-    title: 'Restore backup?',
-    message:
-      `This replaces the whole library (${library.songs.length} songs) with the backup ` +
-      `(${restored.songs.length} songs) and syncs it to everyone. ` +
-      `Tip: download a fresh backup first (${backupFilename()}). Playlists on this device are not affected.`,
-    confirmLabel: 'Restore',
-    cancelLabel: 'Cancel',
-    danger: true,
-  });
-  if (!confirmed) return;
-  library = normalizeLibrary(restored);
-  markDirty({ op: 'restore-library', payload: { library: JSON.parse(JSON.stringify(library)) } });
-  if (dirty) void saveChanges();
-  saveStatus = 'Backup restored';
-  render();
-}
 
 // ---------------------------------------------------------------------------
 // Review queue (admin only): step through needs-review songs one at a time
@@ -2538,6 +2958,7 @@ function render() {
       }
     }
   }
+  rememberReturnOrigin(parts);
   const main = document.getElementById('app');
   let view;
   if (parts[0] === 'song' && parts[1]) view = songViewEl(parts[1], params);
@@ -2547,16 +2968,31 @@ function render() {
   else if (parts[0] === 'review' && canReview()) view = reviewQueueView();
   else if (parts[0] === 'people' && isRoleAdmin()) {
     view = peopleView({
+      account,
       callOp: (op, payload) => account.callLibraryOp(op, payload),
       currentUserId: account?.state?.user?.id,
       rerender: () => render(),
     });
   } else if (parts[0] === 'activity' && roleCan(accountRole(), 'reviewQueue')) {
     view = activityView({
+      account,
       callOp: (op, payload) => account.callLibraryOp(op, payload),
       canRevert: isRoleAdmin(),
       onReverted: () => reloadLibraryFromSource(),
     });
+  }
+  else if (parts[0] === 'live' && isSignedIn()) {
+    // Live Set gets its own narrow ctx: account REST/realtime, the
+    // library for titles/search, chord visibility, navigation. It
+    // never receives playlist state or playlist-sync (isolation).
+    const liveCtx = {
+      account,
+      library,
+      showChords: showChords(),
+      navigate: ctx.navigate,
+      openSong: ctx.openSong,
+    };
+    view = parts[1] ? liveSetDetailView(liveCtx, parts[1]) : liveSetsView(liveCtx);
   }
   else if (parts[0] === 'import-playlist') view = importPlaylistView(params);
   else view = libraryView();
@@ -2584,6 +3020,13 @@ function render() {
 // put back while asking; cancelling leaves an extra history entry, so a
 // second Back asks again rather than silently discarding).
 let lastHash = location.hash;
+// Exact song-route match (song 12 must not match #/song/123).
+function isHashForSong(hash, songId) {
+  const m = /^#\/song\/([^/?]+)/.exec(hash || '');
+  if (!m) return false;
+  try { return sameId(decodeURIComponent(m[1]), songId); }
+  catch { return sameId(m[1], songId); }
+}
 let guardBypassHash = null;
 let discardPromptOpen = false;
 window.addEventListener('hashchange', async () => {
@@ -2595,7 +3038,7 @@ window.addEventListener('hashchange', async () => {
     editingSongId &&
     hasUnsavedEditorChanges() &&
     targetHash !== lastHash &&
-    !targetHash.startsWith(`#/song/${encodeURIComponent(editingSongId)}`)
+    !isHashForSong(targetHash, editingSongId)
   ) {
     if (discardPromptOpen) {
       // Already asking: stay on the song page.
@@ -2614,6 +3057,7 @@ window.addEventListener('hashchange', async () => {
     if (!discard) return; // Keep editing: draft and editor untouched
     discardEditorDraft();
     editingSongId = null;
+    reviewReturn = false;
     guardBypassHash = targetHash;
     lastHash = targetHash;
     if (location.hash === targetHash) render();
@@ -2623,9 +3067,10 @@ window.addEventListener('hashchange', async () => {
     lastHash = targetHash;
     // Navigating away from the edited song with a clean draft (or to the
     // same song) ends the session silently.
-    if (editingSongId && !targetHash.startsWith(`#/song/${encodeURIComponent(editingSongId)}`)) {
+    if (editingSongId && !isHashForSong(targetHash, editingSongId)) {
       discardEditorDraft();
       editingSongId = null;
+      reviewReturn = false;
     }
   }
   sidebarOpen = false;
@@ -2677,7 +3122,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     // happens on the next navigation once the draft is resolved.
     if (hasUnsavedEditorChanges()) {
       updateReloadPending = true;
-      saveStatus = 'Update ready — it will apply when you finish editing';
+      setSaveStatus('Update ready — it will apply when you finish editing', 'general');
       renderHeader();
       return;
     }

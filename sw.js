@@ -19,7 +19,7 @@
 //   an update finishes installing); install also skipWaiting()s, and
 //   activate claims clients, so updates apply without a manual reload.
 
-const CACHE_VERSION = 'v75';
+const CACHE_VERSION = 'v91';
 const CACHE = `tarneema-${CACHE_VERSION}`;
 
 const SHELL = [
@@ -42,6 +42,7 @@ const SHELL = [
   'js/library-ops.js',
   'js/people.js',
   'js/playlist-sync.js',
+  'js/live-set.js',
   'manifest.webmanifest',
   'config.json',
   'icons/icon.svg',
@@ -58,9 +59,15 @@ self.addEventListener('install', (event) => {
       // cache never contains HTTP-cached copies of the old shell.
       // data/library.json is best-effort so a deploy without the data
       // file yet still installs.
-      await Promise.all(
-        SHELL.map((url) => cache.add(new Request(url, { cache: 'no-store' }))),
-      );
+      // Icons are CI-generated; a missing one must not kill the
+      // whole install/offline shell.
+      await Promise.all(SHELL.map(async (url) => {
+        try {
+          await cache.add(new Request(url, { cache: 'no-store' }));
+        } catch (err) {
+          if (!url.endsWith('.png')) throw err;
+        }
+      }));
       try {
         await cache.add(new Request('data/library.json', { cache: 'no-store' }));
       } catch {

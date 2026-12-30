@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   accountsEnabled, can, canAdd, canEdit, isAdminRole, normalizeRole,
   roleLabel, sessionFresh, parseStoredSession, createAccountClient,
+  needsDisplayName, validateProfileInput,
 } from '../js/account.js';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -194,4 +195,140 @@ test('email code: wrong/expired + bad input friendly, no session', async () => {
   const app = read('js/app.js');
   assert.match(app, /autocomplete: 'one-time-code'/);
   assert.match(app, /Resend code/);
+});
+
+// ---------------------------------------------------------------------------
+// Profile: required name prompt policy + form validation + wiring
+// ---------------------------------------------------------------------------
+
+test('needsDisplayName: only signed-in with a loaded, nameless profile', () => {
+  const signedIn = (profile) => ({ status: 'signed-in', user: { id: 'u1' }, profile });
+  // The prompt cases: profile loaded, name missing/blank.
+  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: null })), true);
+  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: '' })), true);
+  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: '   ' })), true);
+  assert.equal(needsDisplayName(signedIn({ id: 'u1' })), true);
+  // Existing users with a name are never prompted.
+  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: 'Andrew' })), false);
+  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: ' Andrew ' })), false);
+  // Guests/disabled never; unavailable or missing profile = unknown,
+  // never prompt (a save might not be able to land).
+  assert.equal(needsDisplayName({ status: 'guest', user: null, profile: null }), false);
+  assert.equal(needsDisplayName({ status: 'disabled', user: null, profile: null }), false);
+  assert.equal(needsDisplayName({ status: 'unavailable', user: { id: 'u1' }, profile: null }), false);
+  assert.equal(needsDisplayName(signedIn(null)), false);
+  assert.equal(needsDisplayName(null), false);
+  assert.equal(needsDisplayName(undefined), false);
+});
+
+test('validateProfileInput: name required, photo optional http(s)', () => {
+  assert.deepEqual(
+    validateProfileInput({ displayName: ' Andrew ', avatarUrl: '' }),
+    { ok: true, displayName: 'Andrew', avatarUrl: '' });
+  assert.deepEqual(
+    validateProfileInput({ displayName: 'Sara', avatarUrl: ' https://x/y.png ' }),
+    { ok: true, displayName: 'Sara', avatarUrl: 'https://x/y.png' });
+  assert.equal(validateProfileInput({ displayName: '', avatarUrl: '' }).ok, false);
+  assert.equal(validateProfileInput({ displayName: '   ' }).ok, false);
+  assert.equal(validateProfileInput({}).ok, false);
+  assert.equal(validateProfileInput().ok, false);
+  assert.match(validateProfileInput({ displayName: '' }).message, /Enter your name/);
+  assert.equal(validateProfileInput({ displayName: 'x'.repeat(101) }).ok, false);
+  assert.equal(validateProfileInput({ displayName: 'x'.repeat(100) }).ok, true);
+  for (const bad of ['javascript:alert(1)', 'data:image/png;base64,x',
+    'ftp://x/y.png', 'example.com/y.png', 'https://x/y z.png']) {
+    const res = validateProfileInput({ displayName: 'Sara', avatarUrl: bad });
+    assert.equal(res.ok, false, bad);
+    assert.match(res.message, /photo/);
+  }
+});
+
+test('profile wiring: sidebar Profile, required prompt, no modal loops', () => {
+  const app = read('js/app.js');
+  const ui = read('js/ui.js');
+  const liveSet = read('js/live-set.js');
+  // Sidebar Account section (signed-in branch) offers Profile with a
+  // photo-or-initials avatar; guests get Sign in instead.
+  const section = app.slice(app.indexOf('function accountSection()'),
+    app.indexOf('function renderSaveBar()'));
+  assert.match(section, /avatarEl\(\{ display_name: name, email, avatar_url: profile\?\.avatar_url \}\)/);
+  assert.match(section, /void profileDialog\(\);/);
+  assert.match(section, /\}, 'Profile'\),/);
+  assert.match(section, /\}, 'Sign out'\),/);
+  assert.doesNotMatch(liveSet, /profileSection/);
+  // Required variant: non-dismissible, Save or Sign out only.
+  const dialog = app.slice(app.indexOf('async function profileDialog'),
+    app.indexOf('function accountSection()'));
+  assert.match(dialog, /dismissible: !required,/);
+  assert.match(dialog, /\{ label: 'Sign out', kind: 'ghost', onClick: signOut \}/);
+  assert.match(dialog, /\{ label: 'Cancel', kind: 'ghost'/);
+  assert.match(dialog, /validateProfileInput\(\{/);
+  assert.match(dialog, /field\('Name \(required\)', nameInput\)/);
+  assert.match(dialog, /Upload \/ take picture/);
+  assert.doesNotMatch(dialog, /Photo URL/);
+  // Save patches only the opener's own profile row, re-checks the
+  // account after the PATCH, and merges locally so the prompt
+  // cannot reappear.
+  assert.match(dialog, /\/rest\/v1\/profiles\?id=eq\.\$\{encodeURIComponent\(userId\)\}/);
+  assert.match(dialog, /method: 'PATCH'/);
+  assert.match(dialog, /if \(!accountStillMine\(\)\) return false; \/\/ switched mid-save/);
+  assert.match(dialog, /account\.setProfileLocal\(\{ id: userId, email, \.\.\.patch \}\);/);
+  // One dialog at a time; account change closes it; only an
+  // account-changed close may re-prompt (for the new account).
+  assert.match(dialog, /if \(!account\?\.enabled \|\| profileDialogState\) return null;/);
+  assert.match(dialog, /if \(result === 'account-changed'\) maybePromptForProfileName\(\);/);
+  const handler = app.slice(app.indexOf('account.onChange'), app.indexOf('account.init'));
+  assert.match(handler, /profileDialogState\.userId !== nextUserId/);
+  assert.match(handler, /profileDialogState\.close\?\.\('account-changed'\);/);
+  // Prompt gate runs on every account change (sign-in + restore),
+  // defers while another modal (sign-in) is open, re-checks fresh.
+  assert.match(handler, /maybePromptForProfileName\(\);/);
+  const gate = app.slice(app.indexOf('function maybePromptForProfileName()'),
+    app.indexOf('function accountSection()'));
+  assert.match(gate, /if \(!needsDisplayName\(account\.state\)\) return;/);
+  assert.match(gate, /if \(isModalOpen\(\)\) \{/);
+  assert.match(gate, /profilePromptTimer = setTimeout/);
+  assert.match(gate, /void profileDialog\(\{ required: true \}\);/);
+  // Non-dismissible really means it: Escape is gated too, not just
+  // the backdrop.
+  assert.match(ui, /if \(dismissible\) close\(null\);/);
+  assert.match(ui, /if \(dismissible && e\.target === backdrop\) close\(null\);/);
+});
+
+test('setProfileLocal: merges, adopts own saved profile, ignores others', async () => {
+  const session = {
+    access_token: 'a', refresh_token: 'r',
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    user: { id: 'u1', email: 'a@example.com' },
+  };
+  // Profile fetch fails -> unavailable, profile null.
+  const client = createAccountClient(config, {
+    fetchFn: async () => { throw new TypeError('fetch failed'); },
+    storage: fakeStorage({ 'tarneema.account.session': JSON.stringify(session) }),
+    locationLike: loc,
+  });
+  await client.init();
+  assert.equal(client.state.profile, null);
+  // Another account's patch never lands locally.
+  client.setProfileLocal({ id: 'someone-else', display_name: 'Nope' });
+  assert.equal(client.state.profile, null);
+  // Own saved fields adopt (name shows without a reload).
+  client.setProfileLocal({ id: 'u1', email: 'a@example.com', display_name: 'Andrew' });
+  assert.equal(client.state.profile.display_name, 'Andrew');
+  assert.equal(client.role, 'viewer'); // no role invented
+  // Subsequent edits merge over it.
+  client.setProfileLocal({ display_name: 'Andrew T' });
+  assert.equal(client.state.profile.display_name, 'Andrew T');
+  assert.equal(client.state.profile.email, 'a@example.com');
+});
+
+test('save/queue status hidden from viewer and guest, shown contributor+', async () => {
+  const { canSeeSaveStatus, isTransientSaveStatus } = await import('../js/account.js');
+  assert.equal(canSeeSaveStatus(null), false);
+  assert.equal(canSeeSaveStatus('viewer'), false);
+  for (const r of ['contributor', 'editor', 'admin']) assert.equal(canSeeSaveStatus(r), true);
+  assert.equal(isTransientSaveStatus('Queued changes discarded'), true);
+  assert.equal(isTransientSaveStatus('Saved ✓ 3:04 pm'), true);
+  assert.equal(isTransientSaveStatus('Offline — edits queued, will sync when the connection returns'), false);
+  assert.equal(isTransientSaveStatus(''), false);
 });

@@ -541,7 +541,8 @@ export function renderSongEditor(librarySong, ctx) {
   };
   const doUndo = () => {
     // Only while this song's editor is actually on screen.
-    if (!location.hash.startsWith(`#/song/${encodeURIComponent(song.id)}`)) return;
+    const hashSong = /^#\/song\/([^/?]+)/.exec(location.hash);
+    if (!hashSong || String(decodeURIComponent(hashSong[1])) !== String(song.id)) return;
     const y = window.scrollY;
     if (session.pendingDelete) {
       // Undoing a pending deletion just cancels it.
@@ -1562,8 +1563,9 @@ export async function playlistNoteDialog(playlist, ctx, existing = null) {
   });
 }
 
-/** Note icon (sticky note with folded corner), inline SVG. */
-function noteIcon() {
+/** Note icon (sticky note with folded corner), inline SVG.
+ *  Exported so live-set note rows show the identical icon. */
+export function playlistNoteIcon() {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('class', 'playlist-note-icon');
@@ -1598,7 +1600,7 @@ export function playlistNoteButton(playlist, index, ctx) {
       title: 'Tap to edit note',
       onclick: () => playlistNoteDialog(playlist, ctx, item),
     },
-    noteIcon(),
+    playlistNoteIcon(),
     h('span', { class: 'playlist-note-text', dir: 'auto' }, item.text || ''),
   );
 }
@@ -1732,17 +1734,28 @@ export function clampDragOffset(dy, centres, from, overshoot = 0) {
 }
 
 /**
- * Dots handle: hold and drag (touch/mouse/pen) to reorder a playlist
- * song. Only the handle starts a drag, so the title link and the
+ * Dots handle: hold and drag (touch/mouse/pen) to reorder a row.
+ * Only the handle starts a drag, so the title link and the
  * key/remove controls are never triggered by it. ArrowUp/ArrowDown on
- * the focused handle move the song one step (keyboard fallback).
+ * the focused handle move the row one step (keyboard fallback).
+ *
+ * Shared core for private playlist rows and live-set rows (identical
+ * look, touch, keyboard and CSS classes): the caller owns what a
+ * move means via onMove(from, to) — persist locally, or sync through
+ * the version-checked reorder RPC. onMove should re-render the list
+ * synchronously (optimistically, for live sets) so keyboard focus
+ * can land on the moved row's new handle. onDragStateChange(active)
+ * lets a live view defer re-renders that would tear the dragged row
+ * out of the DOM mid-drag. Rows are the `.playlist-item` children of
+ * the handle's row's parent, in DOM order.
  */
-export function playlistDragHandle(playlist, index, ctx) {
+export function dragHandle({ index, count, disabled = false, onMove, onDragStateChange } = {}) {
   const dots = h('span', { class: 'drag-dots', 'aria-hidden': 'true' },
     ...Array.from({ length: 6 }, () => h('span', { class: 'drag-dot' })));
   const handle = h('button', {
     type: 'button',
     class: 'btn btn-ghost playlist-drag-handle',
+    disabled: Boolean(disabled),
     'aria-label': 'Hold and drag to reorder',
     title: 'Hold and drag to reorder',
   }, dots);
@@ -1751,6 +1764,7 @@ export function playlistDragHandle(playlist, index, ctx) {
 
   const cleanup = () => {
     if (!drag) return;
+    const wasActive = drag.active;
     if (drag.raf) cancelAnimationFrame(drag.raf);
     document.removeEventListener('keydown', onKey, true);
     for (const row of drag.rows) {
@@ -1761,6 +1775,7 @@ export function playlistDragHandle(playlist, index, ctx) {
     handle.classList.remove('dragging');
     handle.removeAttribute('aria-grabbed');
     drag = null;
+    if (wasActive && onDragStateChange) onDragStateChange(false);
   };
 
   const update = () => {
@@ -1797,6 +1812,7 @@ export function playlistDragHandle(playlist, index, ctx) {
 
   const activate = () => {
     drag.active = true;
+    if (onDragStateChange) onDragStateChange(true);
     drag.row.classList.add('playlist-dragging');
     drag.rows.forEach((row, i) => { if (i !== drag.from) row.classList.add('playlist-shift'); });
     drag.list.classList.add('playlist-dragging-list');
@@ -1816,7 +1832,7 @@ export function playlistDragHandle(playlist, index, ctx) {
   }
 
   handle.addEventListener('pointerdown', (e) => {
-    if (drag || e.isPrimary === false || (e.button !== undefined && e.button !== 0)) return;
+    if (disabled || drag || e.isPrimary === false || (e.button !== undefined && e.button !== 0)) return;
     const row = handle.closest('.playlist-item');
     const list = row && row.parentElement;
     if (!row || !list) return;
@@ -1869,9 +1885,14 @@ export function playlistDragHandle(playlist, index, ctx) {
     if (active) e.preventDefault();
     cleanup();
     if (commit && active && target !== from) {
-      movePlaylistItem(playlist.items, from, target);
-      playlistChanged(ctx); // persist on this device
-      ctx.rerender(); // fresh numbers/order
+      const moved = onMove(from, target) !== false;
+      // The list re-rendered synchronously in onMove; keep focus on
+      // the moved row's handle instead of dropping it to <body>
+      // (or back on this row when the move was refused, e.g. a
+      // live set already saving another change).
+      const handles = document.querySelectorAll('.playlist-drag-handle');
+      const focusAt = moved ? target : from;
+      if (handles[focusAt]) handles[focusAt].focus();
     }
   };
   handle.addEventListener('pointerup', finish(true));
@@ -1879,18 +1900,30 @@ export function playlistDragHandle(playlist, index, ctx) {
   handle.addEventListener('contextmenu', (e) => e.preventDefault());
 
   handle.addEventListener('keydown', (e) => {
-    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    if (disabled || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
     e.preventDefault();
     const to = index + (e.key === 'ArrowUp' ? -1 : 1);
-    if (to < 0 || to >= playlist.items.length) return;
-    movePlaylistItem(playlist.items, index, to);
-    playlistChanged(ctx);
-    ctx.rerender();
+    if (to < 0 || to >= count) return;
+    const moved = onMove(index, to) !== false;
     const handles = document.querySelectorAll('.playlist-drag-handle');
-    if (handles[to]) handles[to].focus();
+    const focusAt = moved ? to : index;
+    if (handles[focusAt]) handles[focusAt].focus();
   });
 
   return handle;
+}
+
+/** Private-playlist drag handle: move + persist on this device. */
+export function playlistDragHandle(playlist, index, ctx) {
+  return dragHandle({
+    index,
+    count: playlist.items.length,
+    onMove: (from, to) => {
+      movePlaylistItem(playlist.items, from, to);
+      playlistChanged(ctx); // persist on this device
+      ctx.rerender(); // fresh numbers/order
+    },
+  });
 }
 
 /** Step a playlist transpose by semitones, wrapped to -6..+6.
@@ -2020,12 +2053,21 @@ export async function addSongToPlaylistDialog(playlist, ctx) {
 }
 
 /**
- * "Add to playlist" from library card / song page — available to everyone,
- * always into this device's own playlists (admin included).
+ * "Add to playlist" from library card / song page — available to
+ * everyone, into this device's own playlists (admin included). When
+ * signed in, app.js also supplies ctx.liveSetPicker and a "Live
+ * Sets" section lists the sets the user is a member of (tap adds
+ * the song for the whole band). Signed out there is no live
+ * section and nothing is fetched. The picker provider (live-set.js,
+ * wired in app.js so this module never imports it) owns the REST
+ * calls, duplicate detection and friendly errors; this dialog only
+ * renders rows and inline status — no toasts.
  */
 export async function addToPlaylistDialog(song, ctx) {
-  const groups = pickerTargets({ local: ctx.localPlaylists || [] });
+  const groups = pickerTargets({ local: ctx.visibleLocalPlaylists || ctx.localPlaylists || [] });
+  const livePicker = ctx.liveSetPicker || null;
   let closeModal = () => {};
+  let modalClosed = false;
 
   const createAndAdd = async () => {
     closeModal(null);
@@ -2094,6 +2136,88 @@ export async function addToPlaylistDialog(song, ctx) {
     );
   }
 
+  if (livePicker) {
+    const liveList = h('div', { class: 'picker-list' },
+      h('p', { class: 'hint picker-empty' }, 'Loading live sets…'));
+    const liveStatus = h('p', {
+      class: 'hint picker-live-status', 'aria-live': 'polite',
+    });
+    let liveSets = null; // null = still loading
+    let addingId = null;
+    const renderLiveSets = () => {
+      if (!liveSets) return;
+      if (!liveSets.length) {
+        liveList.replaceChildren(h('p', { class: 'hint picker-empty' },
+          'No live sets yet — create one from Live Sets in the menu.'));
+        return;
+      }
+      liveList.replaceChildren(...liveSets.map((set) => {
+        const already = Boolean(set.alreadyInSet);
+        const adding = addingId !== null && String(addingId) === String(set.id);
+        return h(
+          'button',
+          {
+            type: 'button',
+            class: 'picker-item',
+            disabled: already || addingId !== null,
+            onclick: async () => {
+              if (already || addingId !== null) return;
+              addingId = set.id;
+              liveStatus.textContent = `Adding to “${set.name}”…`;
+              renderLiveSets();
+              try {
+                await livePicker.add(set, song);
+                if (modalClosed) return;
+                closeModal(null);
+                ctx.rerender();
+              } catch (err) {
+                if (modalClosed) return;
+                addingId = null;
+                if (err?.code === 'already_in_live_set') {
+                  set.alreadyInSet = true;
+                  liveStatus.textContent =
+                    `That song is already in “${set.name}”.`;
+                } else {
+                  liveStatus.textContent = String(err?.message || '') ||
+                    'Could not add to that live set — try again.';
+                }
+                renderLiveSets();
+              }
+            },
+          },
+          h('span', { class: 'picker-item-title', dir: 'auto' }, set.name),
+          h('span', { class: 'hint picker-item-meta' },
+            already
+              ? '✓ Already in set'
+              : adding
+                ? 'Adding…'
+                : `${set.songCount} song${set.songCount === 1 ? '' : 's'}`),
+        );
+      }));
+    };
+    body.append(
+      h(
+        'div',
+        { class: 'picker-group picker-live-group' },
+        h('h3', { class: 'picker-group-title' }, 'Live Sets'),
+        h('p', { class: 'hint picker-group-hint' },
+          'Shared with the band — everyone in the set can edit it'),
+        liveList,
+        liveStatus,
+      ),
+    );
+    livePicker.list(song).then((sets) => {
+      if (modalClosed) return;
+      liveSets = Array.isArray(sets) ? sets : [];
+      renderLiveSets();
+    }).catch(() => {
+      if (modalClosed) return;
+      liveSets = [];
+      liveList.replaceChildren(h('p', { class: 'hint picker-empty' },
+        'Could not load live sets — check your connection and try again.'));
+    });
+  }
+
   await openModal({
     title: 'Add to playlist',
     body,
@@ -2102,4 +2226,5 @@ export async function addToPlaylistDialog(song, ctx) {
       closeModal = close;
     },
   });
+  modalClosed = true;
 }
