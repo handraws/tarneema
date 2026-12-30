@@ -78,11 +78,22 @@ import {
   markSongReady,
 } from './admin-tools.js';
 import { printSong, printPlaylist } from './print.js';
-import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagingHostname, needsDisplayName, validateProfileInput, canSeeSaveStatus, isTransientSaveStatus } from './account.js';
+import { createAccountClient, roleLabel, can as roleCan, resolveConfig, isStagingHostname, needsDisplayName, validateProfileInput, splitDisplayName, canSeeSaveStatus, isTransientSaveStatus } from './account.js';
+import {
+  AVATAR_OUTPUT_SIZE, AVATAR_MIN_ZOOM, AVATAR_MAX_ZOOM,
+  createCropState, moveCrop, zoomCropAt, pinchCrop, resizeCropViewport,
+  cropScale, cropSourceRect, uploadAvatarObject,
+} from './avatar.js';
 import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } from './library-ops.js';
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
 import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker, readLiveSongContext, createLiveSetClient, saveLiveSetKey, updateLiveSongContextTranspose } from './live-set.js';
+import {
+  LIBRARY_POLL_MS, fetchLibraryConditional, checkLibraryHead,
+  headValidatorsEqual, normalizeEtag, isPlausibleLibrary,
+  decideLibraryApply, reapplyPendingOps, isStaleDeploy, diffSong, pollSkipTicks,
+  libraryUpdateNeedsRender,
+} from './library-live.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -119,6 +130,7 @@ let saveError = ''; // last save failure reason; shown in a bar under the
 let loadError = '';
 let editingSongId = null;
 let closeStage = null;
+let stageSongId = null; // song open in Full screen (null for notes/closed)
 let stageReopen = false;
 let autoSaveTimer = null;
 let lastRouteKey = '';
@@ -269,6 +281,7 @@ function goToPlaylistItem(playlist, targetIndex, { stage = false } = {}) {
   if (closeStage) {
     closeStage();
     closeStage = null;
+    stageSongId = null;
   }
   stageReopen = stage;
   location.hash = playlistItemHash(playlist, targetIndex);
@@ -582,6 +595,7 @@ const ctx = {
       songView.key = '';
       if (changed) saveAfterDoneEditing();
       location.hash = '#/review';
+      maybeApplyPendingLibrary();
       return;
     }
     // Re-initialise transpose from the (possibly new) original key /
@@ -592,6 +606,10 @@ const ctx = {
     // now instead of leaving a Save tap (or the autosave debounce)
     // behind. No-change Done (changed === false) saves nothing.
     if (changed) saveAfterDoneEditing();
+    // A library update deferred behind this editor applies now
+    // (blocked again if our own save is in flight; the stale guard
+    // drops it if our edit is newer).
+    maybeApplyPendingLibrary();
   },
   save: () => saveChanges(),
 };
@@ -714,7 +732,9 @@ async function loadAll() {
 
   let fetched = null;
   try {
-    fetched = normalizeLibrary(await fetchJSON('data/library.json'));
+    const initial = await fetchLibraryConditional({ prev: {} });
+    libraryValidators = initial.validators;
+    fetched = normalizeLibrary(initial.data);
     idbSetLibrary(fetched);
   } catch {
     fetched = await idbGetLibrary();
@@ -757,32 +777,225 @@ async function loadAll() {
   if (navigator.onLine && canSave()) syncQueued();
 }
 
-let lastLibraryRefresh = 0;
-/** Pick up edits made on another device: refetch the published
- *  library when returning to the app. Skips while editing, while
- *  unsaved changes wait, or while typing; throttled to 20s. */
-async function refreshLibraryIfChanged() {
-  if (dirty || editingSongId || !navigator.onLine || isModalOpen()) return;
+// --- Live library updates -------------------------------------------------
+// Poll the published library conditionally every 2.5s while visible
+// so an edit saved on another device appears here — open song,
+// playlist/Live Set titles and keys, Full screen — within one poll
+// of the Pages deploy landing, preserving transpose/scroll/view
+// prefs. Never clobbers local work: dirty/queued/saving edits, an
+// open editor draft, a modal, typing or a playlist drag defer the
+// update (stashed, with a status note while editing) and it applies
+// as soon as the way is clear. See js/library-live.js.
+let libraryValidators = {}; // GET { etag, lastModified, textHash }
+let libraryHeadValidators = null; // HEAD baseline (headers only)
+let libraryHeadSupported = true;
+let libraryGetTick = 0; // slower GET cadence if HEAD unsupported
+let pendingLibraryUpdate = null; // fetched library awaiting a clear moment
+let libraryPollInFlight = false;
+let libraryPollFailures = 0;
+let libraryPollSkip = 0;
+let lastOwnSaveAt = 0;
+let ownSaveChecks = null; // saved songs awaiting deploy confirmation
+
+function libraryApplyBlocked() {
   const active = document.activeElement;
-  if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
-  const now = Date.now();
-  if (now - lastLibraryRefresh < 8000) return;
-  lastLibraryRefresh = now;
-  try {
-    const fresh = normalizeLibrary(await fetchJSON('data/library.json'));
-    if (JSON.stringify(fresh) === JSON.stringify(library)) return;
-    library = fresh;
-    idbSetLibrary(fresh);
+  return decideLibraryApply({
+    dirty,
+    saving,
+    pendingOps: pendingOps.length,
+    editing: Boolean(editingSongId),
+    modalOpen: isModalOpen(),
+    typing: Boolean(active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)),
+    dragging: Boolean(document.querySelector('.playlist-dragging')),
+  }) === 'defer';
+}
+
+/**
+ * Swap in a fetched library. Mutates the library object in place
+ * so references already handed out (Live Set ctx) stay current;
+ * re-renders the current route preserving scroll (transpose and
+ * view prefs live outside the library and are untouched); updates
+ * or closes Full screen; notifies Live Set to refresh titles/keys.
+ */
+function applyLibraryUpdate(fresh) {
+  const openId = currentSongId();
+  const openDiff = diffSong(library, fresh, openId);
+  const stageDiff = stageSongId !== null && stageSongId !== undefined
+    ? diffSong(library, fresh, stageSongId)
+    : null;
+  for (const key of Object.keys(library)) {
+    if (!(key in fresh)) delete library[key];
+  }
+  Object.assign(library, fresh);
+  idbSetLibrary(library);
+  window.dispatchEvent(new CustomEvent('tarneema:library-updated'));
+  if (closeStage && stageDiff) {
+    if (stageDiff.deleted) {
+      // Keep the lyrics on screen mid-performance with a banner;
+      // closing Full screen lands on the not-found song page.
+      closeStage.markDeleted?.();
+      setSaveStatus('This song was deleted from the library', 'general');
+    } else if (stageDiff.changed && stageDiff.song) {
+      closeStage.update?.(stageDiff.song);
+    }
+  }
+  if (openDiff.deleted) {
+    setSaveStatus('This song was deleted from the library', 'general');
+  } else if (openDiff.changed) {
+    setSaveStatus('Song updated', 'general');
+  }
+  const route = currentRoute().parts[0] || '';
+  if (libraryUpdateNeedsRender({ route, openSongChanged: openDiff.changed })) {
     const y = window.scrollY;
     render();
     window.scrollTo(0, y);
-  } catch { /* offline/stale is fine; next poll retries */ }
+  }
+}
+
+/** Apply a deferred update if the way is now clear. */
+function maybeApplyPendingLibrary() {
+  if (!pendingLibraryUpdate || libraryApplyBlocked()) return;
+  const fresh = pendingLibraryUpdate;
+  pendingLibraryUpdate = null;
+  if (isStaleDeploy({
+    currentUpdatedAt: library.updatedAt,
+    freshUpdatedAt: fresh.updatedAt,
+    msSinceOwnSave: Date.now() - lastOwnSaveAt,
+    ownSaveChecks,
+    freshLibrary: fresh,
+  })) {
+    // Our own just-saved edit is newer than this copy: drop it;
+    // polling will fetch the deployed version when it lands.
+    return;
+  }
+  ownSaveChecks = null; // confirmed absorbed (or no longer relevant)
+  reapplyPendingOps(fresh, pendingOps);
+  if (JSON.stringify(fresh) === JSON.stringify(library)) return;
+  applyLibraryUpdate(fresh);
+}
+
+async function refreshLibraryIfChanged() {
+  if (!navigator.onLine || libraryPollInFlight) return;
+  if (libraryPollSkip > 0) {
+    libraryPollSkip -= 1;
+    return;
+  }
+  libraryPollInFlight = true;
+  let pendingHeadValidators = null;
+  try {
+    // HEAD-first: headers only in the steady state. GitHub Pages
+    // answers conditional GETs with a full 200 about half the time
+    // (measured), so a GET poll at 2.5s could burn hundreds of
+    // MB/hour; HEAD never carries a body on either host.
+    if (libraryHeadSupported) {
+      let head;
+      try {
+        head = await checkLibraryHead({ prev: libraryHeadValidators });
+      } catch (err) {
+        if (err.status === 405 || err.status === 501) {
+          libraryHeadSupported = false;
+        } else {
+          throw err;
+        }
+      }
+      if (head) {
+        if (!head.changed) {
+          libraryPollFailures = 0;
+          maybeApplyPendingLibrary();
+          return;
+        }
+        // First HEAD after load: if it matches the copy we loaded
+        // (GET ETag, weak/strong normalised), baseline it without
+        // downloading the library again.
+        if (!libraryHeadValidators && libraryValidators.etag &&
+            normalizeEtag(libraryValidators.etag) === head.validators.etag) {
+          libraryHeadValidators = head.validators;
+          libraryPollFailures = 0;
+          maybeApplyPendingLibrary();
+          return;
+        }
+        // Something moved: fall through to the full fetch, and
+        // baseline HEAD only once that fetch succeeds.
+        pendingHeadValidators = head.validators;
+      }
+    } else {
+      // No HEAD support: conditional GET at ~10s cadence instead.
+      libraryGetTick += 1;
+      if (libraryGetTick % 4 !== 1) {
+        maybeApplyPendingLibrary();
+        return;
+      }
+    }
+    const result = await fetchLibraryConditional({
+      prev: libraryValidators,
+    });
+    libraryValidators = result.validators;
+    if (pendingHeadValidators) {
+      libraryHeadValidators = pendingHeadValidators;
+    }
+    libraryPollFailures = 0;
+    if (!result.changed) {
+      maybeApplyPendingLibrary();
+      return;
+    }
+    if (!isPlausibleLibrary(result.data)) {
+      // Captive portal / bad deploy / truncated file: never swap
+      // a sane library for junk. Back off; a fixed deploy has a
+      // new ETag and will be fetched then.
+      throw new Error('implausible library payload');
+    }
+    const fresh = reapplyPendingOps(normalizeLibrary(result.data), pendingOps);
+    if (JSON.stringify(fresh) === JSON.stringify(library)) {
+      ownSaveChecks = null;
+      return;
+    }
+    if (isStaleDeploy({
+      currentUpdatedAt: library.updatedAt,
+      freshUpdatedAt: fresh.updatedAt,
+      msSinceOwnSave: Date.now() - lastOwnSaveAt,
+      ownSaveChecks,
+      freshLibrary: fresh,
+    })) {
+      return; // deploy still serving pre-edit file; keep polling
+    }
+    if (ownSaveChecks?.length &&
+        Date.parse(fresh.updatedAt || '') < Date.parse(library.updatedAt || '')) {
+      // Confirmation window expired without the deploy absorbing
+      // our save: applying the published copy, but say so plainly
+      // rather than silently reverting the local edit.
+      setSaveStatus(
+        'Warning: published library may not include your last save yet',
+        'general');
+    }
+    ownSaveChecks = null;
+    if (libraryApplyBlocked()) {
+      pendingLibraryUpdate = fresh;
+      if (editingSongId) {
+        setSaveStatus(
+          'Library updated elsewhere — it will apply when you finish editing',
+          'general');
+        renderHeader();
+      }
+      return;
+    }
+    pendingLibraryUpdate = null;
+    applyLibraryUpdate(fresh);
+  } catch {
+    // Offline/stale is fine; back off and let a later poll retry.
+    libraryPollFailures += 1;
+    libraryPollSkip = pollSkipTicks(libraryPollFailures);
+  } finally {
+    libraryPollInFlight = false;
+  }
 }
 
 async function reloadLibraryFromSource() {
   try {
     const fetched = normalizeLibrary(await fetchJSON('data/library.json'));
     library = fetched;
+    libraryValidators = {};
+    libraryHeadValidators = null;
+    pendingLibraryUpdate = null;
     idbSetLibrary(fetched);
     dirty = false;
     loadError = '';
@@ -844,6 +1057,24 @@ async function saveChanges() {
       if (replayable.length) {
         const { remaining, error } = await replayOps(replayable, (op, payload) =>
           account.callLibraryOp(op, payload));
+        if (!error) {
+          // Remember what we saved so the live poll can tell a
+          // stale pre-deploy copy from one that absorbed our edit.
+          const checks = replayable.flatMap((entry) => {
+            if ((entry.op === 'edit-song' || entry.op === 'add-song') &&
+                entry.payload?.song) {
+              return [{
+                songId: entry.payload.song.id,
+                songJson: JSON.stringify(entry.payload.song),
+              }];
+            }
+            if (entry.op === 'delete-song') {
+              return [{ songId: entry.payload?.songId, deleted: true }];
+            }
+            return [];
+          });
+          if (checks.length) ownSaveChecks = checks;
+        }
         pendingOps = [...remaining, ...held];
         await saveOpsQueue(pendingOps);
         if (error) {
@@ -873,6 +1104,7 @@ async function saveChanges() {
       await clearOpsQueue();
       await clearQueue();
       dirty = saveAgain;
+      lastOwnSaveAt = Date.now();
       idbSetLibrary(library);
       saveError = '';
       setSaveStatus(`Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
@@ -898,6 +1130,7 @@ async function saveChanges() {
   } finally {
     saving = false;
     render();
+    maybeApplyPendingLibrary();
     if (saveAgain) {
       saveAgain = false;
       if (dirty) void saveChanges();
@@ -1037,50 +1270,115 @@ async function signInDialog() {
 }
 
 
-/** Centre-crop + resize a chosen picture to a 256px JPEG blob. */
-async function resizeAvatar(file) {
-  const bitmap = await createImageBitmap(file);
-  const side = Math.min(bitmap.width, bitmap.height);
+/**
+ * Decode a chosen picture honouring EXIF orientation, so a portrait
+ * phone photo is not sideways in the crop or the saved avatar.
+ * createImageBitmap with imageOrientation:'from-image' is the
+ * primary path; browsers that reject the options bag (older Safari)
+ * fall back to an <img> (which applies EXIF orientation itself),
+ * then to a plain bitmap as a last resort. Oversized images are downscaled to a 2048px
+ * longest side where supported, so a 50MP photo cannot exhaust
+ * phone memory while cropping. Returns { source, width, height,
+ * close() } — close() releases the bitmap / object URL.
+ */
+async function decodeAvatarImage(file) {
+  const finishBitmap = async (bitmap) => {
+    const longest = Math.max(bitmap.width, bitmap.height);
+    if (longest > 2048) {
+      try {
+        const ratio = 2048 / longest;
+        const smaller = await createImageBitmap(bitmap, {
+          resizeWidth: Math.max(1, Math.round(bitmap.width * ratio)),
+          resizeHeight: Math.max(1, Math.round(bitmap.height * ratio)),
+          resizeQuality: 'high',
+        });
+        if (smaller.width < bitmap.width || smaller.height < bitmap.height) {
+          bitmap.close?.();
+          bitmap = smaller;
+        } else {
+          smaller.close?.();
+        }
+      } catch { /* keep the full-size bitmap */ }
+    }
+    return {
+      source: bitmap,
+      width: bitmap.width,
+      height: bitmap.height,
+      close: () => bitmap.close?.(),
+    };
+  };
+  if (typeof createImageBitmap === 'function') {
+    try {
+      return await finishBitmap(
+        await createImageBitmap(file, { imageOrientation: 'from-image' }));
+    } catch { /* options bag rejected — try the <img> path next */ }
+  }
+  // <img> applies EXIF orientation itself in modern browsers, so it
+  // beats a plain createImageBitmap (which may ignore EXIF on
+  // Safari and would frame/save the photo sideways).
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    if (!img.naturalWidth || !img.naturalHeight) throw new Error('decode');
+    return {
+      source: img,
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+      close: () => URL.revokeObjectURL(url),
+    };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    if (typeof createImageBitmap === 'function') {
+      return finishBitmap(await createImageBitmap(file));
+    }
+    throw err;
+  }
+}
+
+/** Render the chosen crop square to a 256px JPEG blob. */
+function encodeAvatarCrop(decoded, state) {
+  const rect = cropSourceRect(state);
   const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 256;
-  canvas.getContext('2d').drawImage(bitmap,
-    (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side,
-    0, 0, 256, 256);
-  bitmap.close?.();
+  canvas.width = canvas.height = AVATAR_OUTPUT_SIZE;
+  const ctx = canvas.getContext('2d');
+  // JPEG has no transparency: transparent PNGs land on white,
+  // not the canvas default black.
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, AVATAR_OUTPUT_SIZE, AVATAR_OUTPUT_SIZE);
+  ctx.drawImage(decoded.source,
+    rect.x, rect.y, rect.size, rect.size,
+    0, 0, AVATAR_OUTPUT_SIZE, AVATAR_OUTPUT_SIZE);
   return new Promise((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('encode'))),
-      'image/jpeg', 0.85));
+    canvas.toBlob((b) => {
+      canvas.width = canvas.height = 0; // release backing store
+      if (b) resolve(b); else reject(new Error('encode'));
+    }, 'image/jpeg', 0.85));
 }
 
 /** Upload to avatars/<user-id>/avatar.jpg; returns its public URL. */
 async function uploadAvatar(account, userId, blob) {
   const token = await account.accessToken();
-  const path = `${encodeURIComponent(userId)}/avatar.jpg`;
-  const res = await fetch(
-    `${account.supabaseUrl}/storage/v1/object/avatars/${path}`,
-    {
-      method: 'POST',
-      headers: {
-        apikey: account.anonKey,
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'image/jpeg',
-        'x-upsert': 'true',
-      },
-      body: blob,
-    });
-  if (!res.ok) throw new Error(`photo upload failed (${res.status})`);
-  return `${account.supabaseUrl}/storage/v1/object/public/avatars/${path}` +
-    `?v=${Date.now()}`;
+  return uploadAvatarObject({
+    supabaseUrl: account.supabaseUrl,
+    anonKey: account.anonKey,
+    accessToken: token,
+    userId,
+    blob,
+  });
 }
 
 /**
- * Profile dialog: display name (required — the band sees it in Live
- * Set presence/member lists) + optional uploaded photo, with the
- * initial-letter avatar as fallback/preview. Two entries:
+ * Profile dialog: first + last name (both compulsory — the band
+ * sees the full name in Live Set presence/member lists; stored
+ * joined in display_name, no schema change) + optional uploaded
+ * photo with an inline circular crop step, initial-letter avatar
+ * as fallback/preview. Two entries:
  * - sidebar Account -> Profile (dismissible, Cancel), and
- * - required prompt on sign-in/session restore when the profile has
- *   no name yet (non-dismissible: no Escape/backdrop/Cancel; Save or
- *   Sign out are the only ways out).
+ * - required prompt on sign-in/session restore when the profile is
+ *   missing a first or last name (non-dismissible: no Escape/
+ *   backdrop/Cancel; Save or Sign out are the only ways out).
  * One dialog at a time, bound to the account that opened it: the
  * account-change handler closes it on sign-out/account switch, and
  * save re-checks the account before and after the PATCH, so it can
@@ -1092,21 +1390,38 @@ async function profileDialog({ required = false } = {}) {
   if (!userId) return null; // guests never see this
   const { user, profile } = account.state;
   const email = profile?.email || user?.email || '';
-  const nameInput = h('input', {
+  // Existing display_name splits first word / rest; a legacy
+  // one-word name pre-fills first name only and the required
+  // prompt (needsDisplayName) brings the user here to add the rest.
+  const existingName = splitDisplayName(
+    profile?.display_name
+      || user?.user_metadata?.full_name || user?.user_metadata?.name || '');
+  const firstNameInput = h('input', {
     class: 'field-input', type: 'text', dir: 'auto', required: true,
-    autocomplete: 'name', maxlength: '100',
-    value: profile?.display_name
-      || user?.user_metadata?.full_name || user?.user_metadata?.name || '',
-    placeholder: 'Your name (shown to the band)',
-    'aria-label': 'Display name (required)',
+    autocomplete: 'given-name', enterkeyhint: 'next', maxlength: '100',
+    value: existingName.firstName,
+    placeholder: 'First name',
+    'aria-label': 'First name (required)',
+  });
+  const lastNameInput = h('input', {
+    class: 'field-input', type: 'text', dir: 'auto', required: true,
+    autocomplete: 'family-name', enterkeyhint: 'done', maxlength: '100',
+    value: existingName.lastName,
+    placeholder: 'Last name',
+    'aria-label': 'Last name (required)',
+  });
+  const statusEl = h('p', {
+    class: 'form-error account-status', role: 'alert', 'aria-live': 'polite',
   });
   // Photo: upload/take picture only (no URL field — nobody has one).
-  // Resized/compressed client-side, stored in the avatars bucket at
-  // <user-id>/avatar.jpg; avatar_url holds its public URL. No photo
-  // -> first-letter initial everywhere.
+  // Cropped by the user, resized/compressed client-side, stored in
+  // the avatars bucket at <user-id>/avatar.jpg; avatar_url holds
+  // its public URL. No photo -> first+last initials everywhere.
   let avatarUrl = profile?.avatar_url || '';
   let pendingPhoto = null; // Blob awaiting upload on Save
+  let pendingPreviewUrl = null; // object URL for pendingPhoto
   let removePhoto = false;
+  let crop = null; // { decoded, state } while the crop step is open
   const photoInput = h('input', {
     type: 'file', accept: 'image/*', class: 'visually-hidden',
     'aria-label': 'Upload or take a profile picture',
@@ -1114,12 +1429,13 @@ async function profileDialog({ required = false } = {}) {
   const preview = h('span', { class: 'profile-dialog-preview' });
   const renderPreview = () => {
     preview.replaceChildren(avatarEl({
-      display_name: nameInput.value,
+      display_name: `${firstNameInput.value} ${lastNameInput.value}`.trim(),
       email,
       avatar_url: removePhoto ? '' : avatarUrl,
     }, 'live-avatar live-avatar-large'));
   };
-  nameInput.addEventListener('input', renderPreview);
+  firstNameInput.addEventListener('input', renderPreview);
+  lastNameInput.addEventListener('input', renderPreview);
   const photoBtn = h('button', {
     type: 'button', class: 'btn btn-ghost',
     onclick: () => photoInput.click(),
@@ -1128,44 +1444,234 @@ async function profileDialog({ required = false } = {}) {
     type: 'button', class: 'btn btn-ghost',
     onclick: () => {
       pendingPhoto = null; removePhoto = true; avatarUrl = '';
+      if (pendingPreviewUrl) URL.revokeObjectURL(pendingPreviewUrl);
+      pendingPreviewUrl = null;
       removeBtn.hidden = true; photoBtn.textContent = 'Upload / take picture';
       renderPreview();
     },
   }, 'Remove photo');
   removeBtn.hidden = !avatarUrl;
+
+  // --- Inline crop step -------------------------------------------------
+  // Square stage, circular mask (dimmed outside the circle is what
+  // gets cut), drag to position, pinch or slider to zoom. The
+  // preview canvas draws the same decoded bitmap the 256px output
+  // is rendered from, so EXIF orientation cannot differ between
+  // what the user frames and what gets saved.
+  const cropCanvas = h('canvas', {
+    class: 'avatar-crop-canvas', width: 512, height: 512,
+    'aria-hidden': 'true',
+  });
+  const cropStage = h('div', {
+    class: 'avatar-crop-stage', tabindex: '0',
+    'aria-label': 'Crop your photo: drag to position, pinch or use ' +
+      'the zoom slider to zoom. Arrow keys move, plus and minus zoom.',
+  }, cropCanvas, h('div', { class: 'avatar-crop-mask', 'aria-hidden': 'true' }));
+  const zoomSlider = h('input', {
+    class: 'avatar-crop-zoom', type: 'range',
+    min: String(AVATAR_MIN_ZOOM), max: String(AVATAR_MAX_ZOOM),
+    step: '0.01', value: String(AVATAR_MIN_ZOOM),
+    'aria-label': 'Zoom',
+  });
+  const cropUseBtn = h('button', {
+    type: 'button', class: 'btn btn-primary',
+    onclick: () => { void closeCrop(true); },
+  }, 'Use photo');
+  const cropCancelBtn = h('button', {
+    type: 'button', class: 'btn btn-ghost',
+    onclick: () => { void closeCrop(false); },
+  }, 'Cancel crop');
+  const cropBox = h('div', { class: 'avatar-crop' },
+    h('p', { class: 'hint avatar-crop-hint' },
+      'Drag to position your photo in the circle. Pinch or use the ' +
+      'slider to zoom.'),
+    cropStage,
+    h('label', { class: 'avatar-crop-zoom-row' },
+      h('span', { class: 'field-label' }, 'Zoom'), zoomSlider),
+    h('div', { class: 'avatar-crop-actions' }, cropCancelBtn, cropUseBtn),
+  );
+  cropBox.hidden = true;
+
+  const renderCrop = () => {
+    if (!crop) return;
+    const { decoded, state } = crop;
+    const ctx = cropCanvas.getContext('2d');
+    const factor = cropCanvas.width / state.viewport;
+    const scale = cropScale(state) * factor;
+    ctx.fillStyle = '#111111';
+    ctx.fillRect(0, 0, cropCanvas.width, cropCanvas.height);
+    ctx.drawImage(decoded.source,
+      state.offsetX * factor, state.offsetY * factor,
+      decoded.width * scale, decoded.height * scale);
+    zoomSlider.value = String(state.zoom);
+  };
+  const setCropState = (state) => {
+    if (!crop) return;
+    crop.state = state;
+    renderCrop();
+  };
+  async function openCrop(file) {
+    const decoded = await decodeAvatarImage(file);
+    cropBox.hidden = false;
+    // Measure after unhiding so the viewport matches the real
+    // rendered stage width on this phone/tablet.
+    const viewport = cropStage.clientWidth || 260;
+    crop = {
+      decoded,
+      state: createCropState(decoded.width, decoded.height, viewport),
+    };
+    photoBtn.disabled = true;
+    removeBtn.disabled = true;
+    statusEl.textContent = '';
+    renderCrop();
+    cropStage.focus();
+  }
+  async function closeCrop(confirm) {
+    if (!crop) return;
+    const { decoded, state } = crop;
+    cropUseBtn.disabled = true;
+    cropCancelBtn.disabled = true;
+    try {
+      if (confirm) {
+        const blob = await encodeAvatarCrop(decoded, state);
+        if (pendingPreviewUrl) URL.revokeObjectURL(pendingPreviewUrl);
+        pendingPhoto = blob;
+        pendingPreviewUrl = URL.createObjectURL(blob);
+        removePhoto = false;
+        avatarUrl = pendingPreviewUrl;
+        removeBtn.hidden = false;
+        photoBtn.textContent = 'Change photo';
+        renderPreview();
+      }
+      // Cancel keeps the previous pending/existing photo untouched.
+    } catch {
+      statusEl.textContent = 'That picture could not be read — try another.';
+    } finally {
+      decoded.close();
+      crop = null;
+      cropBox.hidden = true;
+      photoBtn.disabled = false;
+      removeBtn.disabled = false;
+      cropUseBtn.disabled = false;
+      cropCancelBtn.disabled = false;
+    }
+  }
+  // Pointer drag + pinch. Positions are stage-relative; the map
+  // holds every active pointer so 2 -> 1 finger transitions do not
+  // jump (the remaining finger's last position is already stored).
+  const cropPointers = new Map();
+  const stagePoint = (e) => {
+    const rect = cropStage.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  };
+  cropStage.addEventListener('pointerdown', (e) => {
+    if (!crop) return;
+    e.preventDefault();
+    try { cropStage.setPointerCapture(e.pointerId); } catch { /* noop */ }
+    cropPointers.set(e.pointerId, stagePoint(e));
+  });
+  cropStage.addEventListener('pointermove', (e) => {
+    if (!crop || !cropPointers.has(e.pointerId)) return;
+    e.preventDefault();
+    const before = [...cropPointers.values()];
+    cropPointers.set(e.pointerId, stagePoint(e));
+    const after = [...cropPointers.values()];
+    if (after.length === 1) {
+      setCropState(moveCrop(crop.state,
+        after[0].x - before[0].x, after[0].y - before[0].y));
+    } else if (after.length >= 2) {
+      const dist = ([a, b]) => Math.hypot(a.x - b.x, a.y - b.y);
+      const mid = ([a, b]) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+      const prevMid = mid(before);
+      const nextMid = mid(after);
+      setCropState(pinchCrop(crop.state,
+        dist(before), dist(after), nextMid.x, nextMid.y,
+        nextMid.x - prevMid.x, nextMid.y - prevMid.y));
+    }
+  });
+  const endCropPointer = (e) => { cropPointers.delete(e.pointerId); };
+  cropStage.addEventListener('pointerup', endCropPointer);
+  cropStage.addEventListener('pointercancel', endCropPointer);
+  cropStage.addEventListener('lostpointercapture', endCropPointer);
+  cropStage.addEventListener('wheel', (e) => {
+    if (!crop) return;
+    e.preventDefault();
+    const point = stagePoint(e);
+    setCropState(zoomCropAt(crop.state,
+      crop.state.zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1), point.x, point.y));
+  }, { passive: false });
+  cropStage.addEventListener('keydown', (e) => {
+    if (!crop) return;
+    const step = e.shiftKey ? 1 : 10;
+    const moves = {
+      ArrowLeft: [-step, 0], ArrowRight: [step, 0],
+      ArrowUp: [0, -step], ArrowDown: [0, step],
+    };
+    if (moves[e.key]) {
+      e.preventDefault();
+      setCropState(moveCrop(crop.state, ...moves[e.key]));
+    } else if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      setCropState(zoomCropAt(crop.state, crop.state.zoom * 1.15));
+    } else if (e.key === '-' || e.key === '_') {
+      e.preventDefault();
+      setCropState(zoomCropAt(crop.state, crop.state.zoom / 1.15));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      void closeCrop(true);
+    }
+  });
+  zoomSlider.addEventListener('input', () => {
+    if (!crop) return;
+    setCropState(zoomCropAt(crop.state, Number(zoomSlider.value)));
+  });
+  // Escape cancels the crop, not the whole dialog (the modal's own
+  // Escape handler is capture-phase on document; beat it here).
+  const onCropEscape = (e) => {
+    if (crop && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      void closeCrop(false);
+    }
+  };
+  document.addEventListener('keydown', onCropEscape, true);
+  const onCropResize = () => {
+    if (!crop) return;
+    const viewport = cropStage.clientWidth;
+    if (viewport && Math.abs(viewport - crop.state.viewport) > 1) {
+      setCropState(resizeCropViewport(crop.state, viewport));
+    }
+  };
+  window.addEventListener('resize', onCropResize);
+
   photoInput.addEventListener('change', async () => {
     const file = photoInput.files?.[0];
     photoInput.value = '';
-    if (!file) return;
+    if (!file || crop) return;
     try {
-      pendingPhoto = await resizeAvatar(file);
-      removePhoto = false;
-      avatarUrl = URL.createObjectURL(pendingPhoto);
-      removeBtn.hidden = false;
-      photoBtn.textContent = 'Change photo';
-      renderPreview();
+      await openCrop(file);
     } catch {
       statusEl.textContent = 'That picture could not be read — try another.';
     }
   });
   renderPreview();
-  const statusEl = h('p', {
-    class: 'form-error account-status', role: 'alert', 'aria-live': 'polite',
-  });
   const body = h('div', { class: 'profile-dialog' },
     h('p', { class: 'modal-message' },
       required
-        ? 'Add your name so the band knows who is who in Live Set. ' +
-          'A photo is optional — without one, your initials are shown.'
-        : 'Your name and photo are shown to the band in Live Set. ' +
-          'Without a photo, your initials are shown.'),
+        ? 'Add your first and last name so the band knows who is who ' +
+          'in Live Set. A photo is optional — without one, your ' +
+          'initials are shown.'
+        : 'Your full name and photo are shown to the band in Live ' +
+          'Set. Without a photo, your initials are shown.'),
     h('div', { class: 'profile-dialog-row' },
       preview,
       h('div', { class: 'profile-dialog-fields' },
-        field('Name (required)', nameInput),
+        field('First name (required)', firstNameInput),
+        field('Last name (required)', lastNameInput),
         h('div', { class: 'profile-photo-actions' }, photoBtn, removeBtn, photoInput),
       ),
     ),
+    cropBox,
     statusEl,
   );
   let busy = false;
@@ -1173,10 +1679,17 @@ async function profileDialog({ required = false } = {}) {
     account.userId() && String(account.userId()) === userId;
   const save = async (close) => {
     if (busy) return false;
-    const check = validateProfileInput({ displayName: nameInput.value });
+    if (crop) {
+      statusEl.textContent = 'Use or cancel the photo crop first.';
+      cropUseBtn.focus();
+      return false;
+    }
+    const check = validateProfileInput({
+      firstName: firstNameInput.value, lastName: lastNameInput.value,
+    });
     if (!check.ok) {
       statusEl.textContent = check.message;
-      nameInput.focus();
+      (check.field === 'lastName' ? lastNameInput : firstNameInput).focus();
       return false;
     }
     if (!accountStillMine()) return false;
@@ -1240,7 +1753,7 @@ async function profileDialog({ required = false } = {}) {
     }
     return false;
   };
-  for (const input of [nameInput]) {
+  for (const input of [firstNameInput, lastNameInput]) {
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -1268,10 +1781,20 @@ async function profileDialog({ required = false } = {}) {
         if (profileDialogState?.userId === userId) {
           profileDialogState.close = close;
         }
+        // Legacy one-word name: land straight in the empty last
+        // name field (openModal focuses the first input after
+        // onOpen, so defer past it).
+        if (existingName.firstName && !existingName.lastName) {
+          requestAnimationFrame(() => lastNameInput.focus());
+        }
       },
     });
   } finally {
     if (profileDialogState?.userId === userId) profileDialogState = null;
+    document.removeEventListener('keydown', onCropEscape, true);
+    window.removeEventListener('resize', onCropResize);
+    if (crop) { crop.decoded.close(); crop = null; }
+    if (pendingPreviewUrl) URL.revokeObjectURL(pendingPreviewUrl);
   }
   // Closed because the account changed under it: the new account may
   // itself need the required prompt (the onChange call was skipped
@@ -1284,7 +1807,7 @@ async function profileDialog({ required = false } = {}) {
 /**
  * Required-name prompt gate, called on every account change
  * (sign-in and session restore alike). needsDisplayName() is the
- * whole policy: signed-in + loaded profile + blank name. Deferred
+ * whole policy: signed-in + loaded profile + missing first/last name. Deferred
  * while another modal is open (the sign-in dialog is still up when
  * its verify adopts the session) and re-checked from scratch when
  * the timer fires, so an account switch in between prompts — or
@@ -2191,7 +2714,7 @@ function songViewEl(id, params) {
     ? liveIndex + 1 : -1;
   const goLive = (target, stage = false) => {
     if (!liveSongCtx || target < 0) return;
-    if (closeStage) { closeStage(); closeStage = null; }
+    if (closeStage) { closeStage(); closeStage = null; stageSongId = null; }
     stageReopen = stage;
     const entry = liveSongCtx.items[target];
     location.hash = `#/song/${encodeURIComponent(entry.songId)}?ls=${encodeURIComponent(liveSetId)}&i=${target}&t=${normalizeTranspose(entry.transpose)}`;
@@ -2203,8 +2726,10 @@ function songViewEl(id, params) {
   applyViewPrefs(songContainer);
 
   const openStageHere = () => {
+    stageSongId = id;
     closeStage = openStage({
       song,
+      onClose: () => { closeStage = null; stageSongId = null; },
       transpose: songView.transpose,
       prefs,
       onPrefsChange: (partial) => updatePrefs(partial),
@@ -2503,8 +3028,10 @@ function noteViewEl(params) {
   const prevIndex = adjacentPlaylistItemIndex(playlist.items, index, -1);
   const nextIndex = adjacentPlaylistItemIndex(playlist.items, index, 1);
   const openStageHere = () => {
+    stageSongId = null;
     closeStage = openStage({
       note: item,
+      onClose: () => { closeStage = null; stageSongId = null; },
       prefs,
       onPrefsChange: (partial) => updatePrefs(partial),
       playlist: {
@@ -3080,6 +3607,9 @@ window.addEventListener('hashchange', async () => {
   songView.key = '';
   render();
   maybeReloadForUpdate();
+  // Editor session may have just ended (discard/navigation):
+  // a deferred library update applies now.
+  maybeApplyPendingLibrary();
 });
 window.addEventListener('online', () => { refreshLibraryIfChanged();
   renderHeader();
@@ -3087,6 +3617,10 @@ window.addEventListener('online', () => { refreshLibraryIfChanged();
   playlistSync?.poke();
 });
 window.addEventListener('offline', renderHeader);
+window.addEventListener('pageshow', () => {
+  maybeApplyPendingLibrary();
+  refreshLibraryIfChanged();
+});
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && sidebarOpen) {
     sidebarOpen = false;
@@ -3098,6 +3632,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 let maybeReloadForUpdate = () => {};
+let checkForAppUpdate = () => {};
 
 // Closing/reloading the tab with an unsaved editor draft (including a
 // brand-new song not yet committed) asks first — the draft exists only
@@ -3174,6 +3709,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
         });
       });
       const checkForUpdate = () => reg.update().catch(() => {});
+      checkForAppUpdate = checkForUpdate;
       checkForUpdate();
       // Returning to the tab is when a stale UI is most noticeable:
       // check again whenever it becomes visible / regains focus.
@@ -3185,35 +3721,32 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
         }
       });
       window.addEventListener('focus', () => { checkForUpdate(); refreshLibraryIfChanged(); });
-      // Instant updates while the app stays open: poll playlists +
-      // library every 10s when visible/online (guards inside skip
-      // editing/modal/typing), app-version check every 60s.
-      let pollTicks = 0;
-      setInterval(() => {
-        if (document.visibilityState !== 'visible' || !navigator.onLine) return;
-        pollTicks += 1;
-        playlistSync?.poke();
-        refreshLibraryIfChanged();
-        if (pollTicks % 6 === 0) checkForUpdate();
-      }, 10000);
     })
     .catch(() => {
       /* offline support is progressive enhancement */
     });
-  navigator.serviceWorker.addEventListener('message', async (event) => {
+  navigator.serviceWorker.addEventListener('message', (event) => {
     if (!event.data || event.data.type !== 'library-updated') return;
-    if (dirty || editingSongId) return;
-    const active = document.activeElement;
-    if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
-    try {
-      const fresh = normalizeLibrary(await fetchJSON('data/library.json'));
-      library = fresh;
-      idbSetLibrary(fresh);
-      render();
-    } catch {
-      /* keep current copy */
-    }
+    // Same conditional fetch + apply/defer path as the poll: the
+    // worker saw a newer library, our validators are stale, so the
+    // check returns the new copy (or defers behind editor/modal).
+    refreshLibraryIfChanged();
   });
 }
+
+// Instant updates while the app stays open, independent of the
+// service worker: conditional library poll every 2.5s while
+// visible/online (304 in the steady state), playlist sync poke
+// every ~10s, app-version check every ~60s. Deferred updates
+// (editor/modal/typing/drag) apply on the first clear tick.
+let pollTicks = 0;
+setInterval(() => {
+  if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+  pollTicks += 1;
+  maybeApplyPendingLibrary();
+  refreshLibraryIfChanged();
+  if (pollTicks % 4 === 0) playlistSync?.poke();
+  if (pollTicks % 24 === 0) checkForAppUpdate();
+}, LIBRARY_POLL_MS);
 
 loadAll();

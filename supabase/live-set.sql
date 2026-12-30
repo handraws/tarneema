@@ -668,10 +668,25 @@ on conflict (id) do update
   set public = true, file_size_limit = 1048576,
       allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp'];
 
--- No select policy: a public bucket serves known public URLs
--- without RLS, while a select policy would let anyone LIST the
--- bucket and enumerate every member's photo/UUID.
+-- A public bucket serves known public URLs without RLS. There is
+-- deliberately no public/anon select policy: that would let anyone
+-- LIST the bucket and enumerate every member's photo/UUID.
+--
+-- But an authenticated own-object SELECT policy is REQUIRED: an
+-- upsert upload (x-upsert: true) runs as INSERT ... ON CONFLICT
+-- ... RETURNING *, and Supabase additionally requires SELECT (and
+-- UPDATE when overwriting) or the upload fails RLS even though the
+-- insert/update policies are correct — that was the avatar upload
+-- bug. Scoped to the exact own object, it still cannot list or
+-- read anyone else's avatar: a list call only ever sees your own
+-- avatar.jpg row. (Delete needs SELECT too, so this also fixes
+-- removing your own photo.) Standalone reapply: avatar-fix.sql.
 drop policy if exists avatars_public_read on storage.objects;
+drop policy if exists avatars_own_select on storage.objects;
+create policy avatars_own_select on storage.objects
+  for select to authenticated
+  using (bucket_id = 'avatars'
+    and name = auth.uid()::text || '/avatar.jpg');
 drop policy if exists avatars_own_insert on storage.objects;
 create policy avatars_own_insert on storage.objects
   for insert to authenticated
@@ -681,7 +696,7 @@ drop policy if exists avatars_own_update on storage.objects;
 create policy avatars_own_update on storage.objects
   for update to authenticated
   using (bucket_id = 'avatars'
-    and (storage.foldername(name))[1] = auth.uid()::text)
+    and name = auth.uid()::text || '/avatar.jpg')
   with check (bucket_id = 'avatars'
     and name = auth.uid()::text || '/avatar.jpg');
 drop policy if exists avatars_own_delete on storage.objects;

@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 
 // Shared playlists + playlist Realtime were rolled back 2026-12-27 and
 // stay rolled back. Instant updates for playlists/library are
-// polling-only (v70): every 10s while visible, poke playlist sync +
-// refresh library.
+// polling-only: conditional library poll every 2.5s while visible
+// (ETag/304, js/library-live.js), playlist sync poke every ~10s.
 //
 // Narrow exception (Live Set): js/live-set.js may use Supabase
 // Realtime for the live_sets table only (version bump -> full
@@ -17,11 +17,12 @@ const liveSet = readFileSync(new URL('../js/live-set.js', import.meta.url), 'utf
 const playlistSync = readFileSync(
   new URL('../js/playlist-sync.js', import.meta.url), 'utf8');
 
-test('instant updates: 10s polling, no playlist realtime wiring', () => {
+test('instant updates: 2.5s conditional polling, no playlist realtime wiring', () => {
   assert.match(app, /setInterval\(/);
-  assert.match(app, /\}, 10000\);/);
+  assert.match(app, /\}, LIBRARY_POLL_MS\);/);
   assert.match(app, /playlistSync\?\.poke\(\)/);
   assert.match(app, /refreshLibraryIfChanged\(\)/);
+  assert.match(app, /fetchLibraryConditional\(/);
   // No shared-playlist resurrection anywhere in the shell.
   for (const src of [app, sw, liveSet, playlistSync]) {
     assert.doesNotMatch(src, /createRealtime|realtime\.js|playlist_members|playlist_invites/);

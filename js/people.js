@@ -16,7 +16,7 @@
 // No toasts — inline status lines only.
 
 import { h, confirmDialog, openModal, field, overflowMenu } from './ui.js';
-import { roleLabel } from './account.js';
+import { roleLabel, splitDisplayName, validateProfileInput } from './account.js';
 import { avatarEl } from './live-set.js';
 
 
@@ -100,10 +100,18 @@ export function personMenuState(person, currentUserId) {
   };
 }
 
+/**
+ * Rename via the set_display_name RPC. First and last name are both
+ * compulsory (same rule as the profile dialog); accepts either
+ * { firstName, lastName } or a full-name string (split first/rest,
+ * so a one-word string is rejected). Stored joined in display_name.
+ */
 export async function setPersonName(account, userId, rawName) {
-  const name = String(rawName || '').trim();
-  if (!name) throw new Error('Enter a name.');
-  if (name.length > 100) throw new Error('That name is too long (100 characters max).');
+  const checked = typeof rawName === 'string'
+    ? validateProfileInput({ displayName: rawName })
+    : validateProfileInput(rawName || {});
+  if (!checked.ok) throw new Error(checked.message);
+  const name = checked.displayName;
   await account.rest('/rest/v1/rpc/set_display_name', {
     method: 'POST', body: { target_id: userId, new_name: name },
   });
@@ -300,29 +308,58 @@ export function peopleView(ctx) {
   }
 
   async function changeName(person) {
-    const input = h('input', {
+    // First + last name, both compulsory — same split/join rule as
+    // the profile dialog. A legacy one-word name pre-fills first
+    // name only, so the admin must add the last name to save.
+    const existing = splitDisplayName(person.displayName || '');
+    const firstInput = h('input', {
       class: 'field-input', type: 'text', dir: 'auto', maxlength: 100,
-      value: person.displayName || '', 'aria-label': `Name for ${label(person)}`,
+      autocomplete: 'given-name', required: true,
+      value: existing.firstName,
+      'aria-label': `First name for ${label(person)}`,
+    });
+    const lastInput = h('input', {
+      class: 'field-input', type: 'text', dir: 'auto', maxlength: 100,
+      autocomplete: 'family-name', required: true,
+      value: existing.lastName,
+      'aria-label': `Last name for ${label(person)}`,
     });
     const errorEl = h('p', { class: 'hint people-dialog-error', 'aria-live': 'polite' });
     await openModal({
       title: 'Change name',
+      onOpen: () => {
+        if (existing.firstName && !existing.lastName) {
+          requestAnimationFrame(() => lastInput.focus());
+        }
+      },
       body: h('div', { class: 'people-dialog' },
         h('p', { class: 'modal-message' },
-          'This is the name the band sees for this person.'),
-        field('Name', input),
+          'This is the full name the band sees for this person. ' +
+          'First and last name are both required.'),
+        field('First name (required)', firstInput),
+        field('Last name (required)', lastInput),
         errorEl),
       actions: [
         { label: 'Cancel', kind: 'ghost', onClick: (close) => close(null) },
         {
           label: 'Save name', kind: 'primary',
           onClick: async (close) => {
-            const name = input.value.trim();
-            if (!name) { errorEl.textContent = 'Enter a name.'; return false; }
-            if (name === (person.displayName || '')) { close(null); return; }
+            const checked = validateProfileInput({
+              firstName: firstInput.value, lastName: lastInput.value,
+            });
+            if (!checked.ok) {
+              errorEl.textContent = checked.message;
+              (checked.field === 'lastName' ? lastInput : firstInput).focus();
+              return false;
+            }
+            if (checked.displayName === (person.displayName || '')) {
+              close(null); return;
+            }
             try {
               statusEl.textContent = 'Saving name…';
-              person.displayName = await setPersonName(ctx.account, person.id, name);
+              person.displayName = await setPersonName(ctx.account, person.id, {
+                firstName: checked.firstName, lastName: checked.lastName,
+              });
               statusEl.textContent = `Name changed to ${person.displayName}.`;
               renderList();
               close(true);

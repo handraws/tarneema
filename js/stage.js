@@ -82,10 +82,12 @@ export function fitZoomSearch(measure, min = MIN_ZOOM, max = MAX_ZOOM) {
  * openStage({ song | note, transpose, prefs, onPrefsChange, onTranspose,
  *             playlist: { hasPrev, hasNext, onPrev, onNext } | null })
  * A playlist note opens as a text-only stage (no transpose/Fit/zoom).
- * Returns a close() function. Only one stage overlay at a time.
+ * Returns a close() function with close.update(newSong) for live
+ * edits. Only one stage overlay at a time.
  */
 export function openStage(opts) {
-  const { song, note, prefs, onPrefsChange, onTranspose, playlist } = opts;
+  const { note, prefs, onPrefsChange, onTranspose, playlist, onClose } = opts;
+  let song = opts.song; // replaceable via close.update() on live edits
   const isNote = !!note;
   let transpose = normalizeTranspose(opts.transpose);
   let zoom = clampZoom(prefs.stageZoom || 100);
@@ -165,7 +167,10 @@ export function openStage(opts) {
         )
       : null,
   );
-  const overlay = h('div', { class: 'stage-overlay', role: 'dialog', 'aria-label': isNote ? 'Full screen: Note' : `Full screen: ${song.title || ''}` }, topBar, scroll, bottomBar);
+  const deletedBanner = h('div', {
+    class: 'stage-deleted-banner', role: 'alert', hidden: true,
+  }, 'This song was deleted from the library — lyrics kept until you close Full screen.');
+  const overlay = h('div', { class: 'stage-overlay', role: 'dialog', 'aria-label': isNote ? 'Full screen: Note' : `Full screen: ${song.title || ''}` }, topBar, deletedBanner, scroll, bottomBar);
   root.append(overlay);
   document.body.classList.add('stage-open');
 
@@ -441,7 +446,38 @@ export function openStage(opts) {
     releaseWakeLock();
     overlay.remove();
     document.body.classList.remove('stage-open');
+    if (onClose) onClose();
   }
+
+  /**
+   * Live song edit landed while Full screen is open: swap the song
+   * in place, preserving transpose, zoom/Fit, bars-hidden and
+   * scroll position. The caller closes the stage instead when the
+   * song was deleted. No-op for notes / after close.
+   */
+  close.update = (newSong) => {
+    if (closed || isNote || !newSong) return;
+    const scrollTop = scroll.scrollTop;
+    const scrollLeft = scroll.scrollLeft;
+    song = newSong;
+    titleEl.textContent = song.title || '';
+    titleEl.dir = songDirection(song);
+    overlay.setAttribute('aria-label', `Full screen: ${song.title || ''}`);
+    lastFit = null; // content changed: Fit must re-measure
+    renderContent();
+    if (fitActive) {
+      fitWholeSong({ force: true });
+    } else {
+      scroll.scrollTop = scrollTop;
+      scroll.scrollLeft = scrollLeft;
+    }
+  };
+
+  /** Song deleted remotely: banner, but keep lyrics readable. */
+  close.markDeleted = () => {
+    if (closed || isNote) return;
+    deletedBanner.hidden = false;
+  };
 
   renderContent();
   // Auto-fit on entry (Andrew's request): every Full screen open —

@@ -689,10 +689,13 @@ test('10 picker: capped hint, normalised key chip hidden when empty', () => {
 // 11 + additional 1/3/4/5. SW, prefs, README, search clear, aria, layout
 // ---------------------------------------------------------------------------
 
-test('11 SW: library-updated implemented, no-store shell/navigation', () => {
+test('11 SW: conditional library poll support, no-store shell/navigation', () => {
   const sw = read('sw.js');
   assert.match(sw, /CACHE_VERSION = 'v\d+'/);
-  assert.match(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
+  // No broadcast refetch trigger: pages poll HEAD themselves, a
+  // worker broadcast would double-download the 2.2 MB library.
+  assert.doesNotMatch(sw, /postMessage\(\{ type: 'library-updated' \}\)/);
+  assert.match(sw, /response\.status === 304\) return response;/);
   assert.match(sw, /fetch\(request, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /new Request\(url, \{ cache: 'no-store' \}\)/);
   assert.match(sw, /SKIP_WAITING/);
@@ -931,7 +934,8 @@ test('Done editing auto-saves: changed/delete/add sync, no-change does not', () 
   assert.match(app, /Offline — edits queued, will sync/);
   // Failure: status shown, dirty never cleared in the catch, header
   // Save remains available for retry while dirty and not editing.
-  const catchBlock = app.slice(app.indexOf('} catch (err) {'), app.indexOf('} finally {'));
+  const saveFn = app.slice(app.indexOf('async function saveChanges()'));
+  const catchBlock = saveFn.slice(saveFn.indexOf('} catch (err) {'), saveFn.indexOf('} finally {'));
   assert.match(catchBlock, /opErrorMessage\(err\)/);
   assert.doesNotMatch(catchBlock, /dirty = false/);
   assert.match(app, /canSave\(\) && dirty && !editingSongId/);

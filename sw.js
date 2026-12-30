@@ -9,9 +9,10 @@
 // - data/library.json + config.json: network-first — online devices
 //   always see the latest saved library (song edits from other
 //   devices; playlists are per-device and never in this file),
-//   falling back to the cached copy offline. When a background fetch
-//   finds library.json changed, open pages are told via a
-//   'library-updated' message so they can swap it in live.
+//   falling back to the cached copy offline. Pages poll library.json
+//   conditionally every 2.5s while visible (ETag/304, see
+//   js/library-live.js); a 304 passes straight through. HEAD polls
+//   bypass the worker entirely (only GET is intercepted).
 // - Navigations: network-first (no-store), cached shell offline.
 // - Cross-origin (Supabase) requests are never intercepted.
 // - A waiting worker can be told to take over immediately with a
@@ -19,7 +20,7 @@
 //   an update finishes installing); install also skipWaiting()s, and
 //   activate claims clients, so updates apply without a manual reload.
 
-const CACHE_VERSION = 'v91';
+const CACHE_VERSION = 'v94';
 const CACHE = `tarneema-${CACHE_VERSION}`;
 
 const SHELL = [
@@ -39,7 +40,9 @@ const SHELL = [
   'js/admin-tools.js',
   'js/print.js',
   'js/account.js',
+  'js/avatar.js',
   'js/library-ops.js',
+  'js/library-live.js',
   'js/people.js',
   'js/playlist-sync.js',
   'js/live-set.js',
@@ -109,34 +112,22 @@ function isDataRequest(url) {
   return isLibraryRequest(url) || url.pathname.endsWith('/config.json') || url.pathname.endsWith('/data/duplicates.json');
 }
 
-async function notifyLibraryUpdated() {
-  const clients = await self.clients.matchAll({
-    type: 'window',
-    includeUncontrolled: true,
-  });
-  for (const client of clients) {
-    client.postMessage({ type: 'library-updated' });
-  }
-}
-
 async function networkFirst(request, { watchLibrary = false } = {}) {
   const cache = await caches.open(CACHE);
   try {
     const response = await fetch(request, { cache: 'no-store' });
+    // Conditional library poll (If-None-Match): a 304 is the answer
+    // the page needs — pass it through instead of masking it with
+    // the cached 200 copy (which would look like a full download
+    // every 2.5s poll).
+    if (response && response.status === 304) return response;
     if (response && response.ok) {
       if (watchLibrary) {
-        // Compare with the cached copy before replacing it: only a
-        // real change notifies pages (and the refetch that follows a
-        // notification then finds identical content, so no loop).
-        const [cached, freshText] = await Promise.all([
-          cache.match(request, { ignoreSearch: true }),
-          response.clone().text(),
-        ]);
-        const cachedText = cached ? await cached.text() : null;
+        // Cache the fresh copy for offline. Pages own change
+        // detection (2.5s HEAD poll in js/library-live.js); the
+        // worker deliberately does not broadcast a refetch trigger,
+        // which would double-download the 2.2 MB library.
         await cache.put(request, response.clone());
-        if (cachedText !== null && cachedText !== freshText) {
-          await notifyLibraryUpdated();
-        }
       } else {
         await cache.put(request, response.clone());
       }
