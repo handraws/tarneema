@@ -161,19 +161,45 @@ export function ownSaveConfirmed(freshLibrary, checks) {
  * Returns 'apply' | 'defer'.
  */
 export function decideLibraryApply({
-  dirty = false,
   saving = false,
-  pendingOps = 0,
   editing = false,
   modalOpen = false,
   typing = false,
   dragging = false,
 } = {}) {
-  if (dirty || saving || pendingOps > 0 || editing ||
-      modalOpen || typing || dragging) {
+  // dirty/pendingOps deliberately do NOT defer: a failed/queued save
+  // (e.g. staging dummy token 401) must not freeze live updates
+  // forever. Queued ops are re-applied on top of the fresh library
+  // (reapplyPendingOps) so local edits stay visible and queued.
+  if (saving || editing || modalOpen || typing || dragging) {
     return 'defer';
   }
   return 'apply';
+}
+
+/** Re-apply queued local ops onto a fresh library (in place). */
+export function reapplyPendingOps(library, ops = []) {
+  if (!library || !Array.isArray(library.songs)) return library;
+  for (const entry of ops || []) {
+    const payload = entry?.payload || {};
+    if ((entry.op === 'edit-song' || entry.op === 'add-song') && payload.song?.id !== undefined) {
+      const i = library.songs.findIndex((x) => String(x.id) === String(payload.song.id));
+      const copy = JSON.parse(JSON.stringify(payload.song));
+      if (i >= 0) library.songs[i] = copy; else library.songs.push(copy);
+    } else if (entry.op === 'delete-song' && payload.songId !== undefined) {
+      library.songs = library.songs.filter((x) => String(x.id) !== String(payload.songId));
+    } else if (entry.op === 'mark-ready' && payload.songId !== undefined) {
+      const song = library.songs.find((x) => String(x.id) === String(payload.songId));
+      if (song) { song.status = 'ready'; song.reviewReasons = []; }
+    } else if (entry.op === 'review-tick' && payload.songId !== undefined) {
+      const song = library.songs.find((x) => String(x.id) === String(payload.songId));
+      if (song && Array.isArray(song.reviewReasons) && payload.reason) {
+        song.reviewReasons = song.reviewReasons.filter((r) => r !== payload.reason);
+        if (!song.reviewReasons.length) song.status = 'ready';
+      }
+    }
+  }
+  return library;
 }
 
 /**

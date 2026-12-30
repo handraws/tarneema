@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   LIBRARY_POLL_MS, fetchLibraryConditional, checkLibraryHead,
   headValidatorsEqual, normalizeEtag, isPlausibleLibrary,
-  ownSaveConfirmed, decideLibraryApply, isStaleDeploy, diffSong,
+  ownSaveConfirmed, decideLibraryApply, reapplyPendingOps, isStaleDeploy, diffSong,
   hashLibraryText, pollSkipTicks, libraryUpdateNeedsRender,
 } from '../js/library-live.js';
 
@@ -167,7 +167,7 @@ test('render gating: unrelated edit does not rebuild open song', () => {
 test('decide apply: never clobber local work, editor, modal, typing, drag', () => {
   assert.equal(decideLibraryApply({}), 'apply');
   for (const blocked of [
-    { dirty: true }, { saving: true }, { pendingOps: 1 },
+    { saving: true },
     { editing: true }, { modalOpen: true }, { typing: true },
     { dragging: true },
   ]) {
@@ -245,4 +245,12 @@ test('wiring: 2.5s visible poll, defer/notify, stage update, SW 304', () => {
   assert.match(liveSet, /addEventListener\('tarneema:library-updated', onLibraryUpdated\)/);
   assert.match(sw, /response\.status === 304\) return response;/);
   assert.match(sw, /'js\/library-live\.js'/);
+});
+
+test('dirty/queued save does not freeze live updates; ops re-apply on top', () => {
+  assert.equal(decideLibraryApply({ dirty: true, pendingOps: 2 }), 'apply');
+  const fresh = { songs: [{ id: 1, title: 'TEST — live edit proof' }, { id: 2, title: 'Old' }] };
+  reapplyPendingOps(fresh, [{ op: 'edit-song', payload: { song: { id: 2, title: 'My queued edit' } } }]);
+  assert.equal(fresh.songs[0].title, 'TEST — live edit proof');
+  assert.equal(fresh.songs[1].title, 'My queued edit');
 });

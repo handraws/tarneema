@@ -91,7 +91,7 @@ import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLi
 import {
   LIBRARY_POLL_MS, fetchLibraryConditional, checkLibraryHead,
   headValidatorsEqual, normalizeEtag, isPlausibleLibrary,
-  decideLibraryApply, isStaleDeploy, diffSong, pollSkipTicks,
+  decideLibraryApply, reapplyPendingOps, isStaleDeploy, diffSong, pollSkipTicks,
   libraryUpdateNeedsRender,
 } from './library-live.js';
 
@@ -869,6 +869,7 @@ function maybeApplyPendingLibrary() {
     return;
   }
   ownSaveChecks = null; // confirmed absorbed (or no longer relevant)
+  reapplyPendingOps(fresh, pendingOps);
   if (JSON.stringify(fresh) === JSON.stringify(library)) return;
   applyLibraryUpdate(fresh);
 }
@@ -943,7 +944,7 @@ async function refreshLibraryIfChanged() {
       // new ETag and will be fetched then.
       throw new Error('implausible library payload');
     }
-    const fresh = normalizeLibrary(result.data);
+    const fresh = reapplyPendingOps(normalizeLibrary(result.data), pendingOps);
     if (JSON.stringify(fresh) === JSON.stringify(library)) {
       ownSaveChecks = null;
       return;
