@@ -2495,6 +2495,15 @@ export function liveSetDetailView(ctx, setId) {
     });
   }
 
+  // A song edit landed in the library (app.js conditional poll):
+  // titles/keys in this set come from ctx.library, which app.js
+  // mutated in place — just re-render the items. No view
+  // recreation, so presence/realtime are untouched.
+  function onLibraryUpdated() {
+    if (wrap.isConnected && snapshot && !gone && !dragging) renderItems();
+  }
+  window.addEventListener('tarneema:library-updated', onLibraryUpdated);
+
   refetch();
 
   // Leaving the view: stop every timer, drop the visibility
@@ -2506,6 +2515,7 @@ export function liveSetDetailView(ctx, setId) {
   function cleanupView() {
     if (cleanedUp) return;
     cleanedUp = true;
+    window.removeEventListener('tarneema:library-updated', onLibraryUpdated);
     clearInterval(pollTimer);
     clearInterval(cleanupTimer);
     clearTimeout(refetchTimer);

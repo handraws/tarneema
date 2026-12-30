@@ -88,6 +88,12 @@ import { makeOp, normalizeOpsQueue, replayOps, opErrorMessage, canPerformOp } fr
 import { peopleView, activityView } from './people.js';
 import { createPlaylistSync, syncStatusLabel } from './playlist-sync.js';
 import { liveSetsView, liveSetDetailView, purgeLiveSetCaches, avatarEl, createLiveSetPicker, readLiveSongContext, createLiveSetClient, saveLiveSetKey, updateLiveSongContextTranspose } from './live-set.js';
+import {
+  LIBRARY_POLL_MS, fetchLibraryConditional, checkLibraryHead,
+  headValidatorsEqual, normalizeEtag, isPlausibleLibrary,
+  decideLibraryApply, isStaleDeploy, diffSong, pollSkipTicks,
+  libraryUpdateNeedsRender,
+} from './library-live.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -124,6 +130,7 @@ let saveError = ''; // last save failure reason; shown in a bar under the
 let loadError = '';
 let editingSongId = null;
 let closeStage = null;
+let stageSongId = null; // song open in Full screen (null for notes/closed)
 let stageReopen = false;
 let autoSaveTimer = null;
 let lastRouteKey = '';
@@ -274,6 +281,7 @@ function goToPlaylistItem(playlist, targetIndex, { stage = false } = {}) {
   if (closeStage) {
     closeStage();
     closeStage = null;
+    stageSongId = null;
   }
   stageReopen = stage;
   location.hash = playlistItemHash(playlist, targetIndex);
@@ -587,6 +595,7 @@ const ctx = {
       songView.key = '';
       if (changed) saveAfterDoneEditing();
       location.hash = '#/review';
+      maybeApplyPendingLibrary();
       return;
     }
     // Re-initialise transpose from the (possibly new) original key /
@@ -597,6 +606,10 @@ const ctx = {
     // now instead of leaving a Save tap (or the autosave debounce)
     // behind. No-change Done (changed === false) saves nothing.
     if (changed) saveAfterDoneEditing();
+    // A library update deferred behind this editor applies now
+    // (blocked again if our own save is in flight; the stale guard
+    // drops it if our edit is newer).
+    maybeApplyPendingLibrary();
   },
   save: () => saveChanges(),
 };
@@ -719,7 +732,9 @@ async function loadAll() {
 
   let fetched = null;
   try {
-    fetched = normalizeLibrary(await fetchJSON('data/library.json'));
+    const initial = await fetchLibraryConditional({ prev: {} });
+    libraryValidators = initial.validators;
+    fetched = normalizeLibrary(initial.data);
     idbSetLibrary(fetched);
   } catch {
     fetched = await idbGetLibrary();
@@ -762,32 +777,224 @@ async function loadAll() {
   if (navigator.onLine && canSave()) syncQueued();
 }
 
-let lastLibraryRefresh = 0;
-/** Pick up edits made on another device: refetch the published
- *  library when returning to the app. Skips while editing, while
- *  unsaved changes wait, or while typing; throttled to 20s. */
-async function refreshLibraryIfChanged() {
-  if (dirty || editingSongId || !navigator.onLine || isModalOpen()) return;
+// --- Live library updates -------------------------------------------------
+// Poll the published library conditionally every 2.5s while visible
+// so an edit saved on another device appears here — open song,
+// playlist/Live Set titles and keys, Full screen — within one poll
+// of the Pages deploy landing, preserving transpose/scroll/view
+// prefs. Never clobbers local work: dirty/queued/saving edits, an
+// open editor draft, a modal, typing or a playlist drag defer the
+// update (stashed, with a status note while editing) and it applies
+// as soon as the way is clear. See js/library-live.js.
+let libraryValidators = {}; // GET { etag, lastModified, textHash }
+let libraryHeadValidators = null; // HEAD baseline (headers only)
+let libraryHeadSupported = true;
+let libraryGetTick = 0; // slower GET cadence if HEAD unsupported
+let pendingLibraryUpdate = null; // fetched library awaiting a clear moment
+let libraryPollInFlight = false;
+let libraryPollFailures = 0;
+let libraryPollSkip = 0;
+let lastOwnSaveAt = 0;
+let ownSaveChecks = null; // saved songs awaiting deploy confirmation
+
+function libraryApplyBlocked() {
   const active = document.activeElement;
-  if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
-  const now = Date.now();
-  if (now - lastLibraryRefresh < 8000) return;
-  lastLibraryRefresh = now;
-  try {
-    const fresh = normalizeLibrary(await fetchJSON('data/library.json'));
-    if (JSON.stringify(fresh) === JSON.stringify(library)) return;
-    library = fresh;
-    idbSetLibrary(fresh);
+  return decideLibraryApply({
+    dirty,
+    saving,
+    pendingOps: pendingOps.length,
+    editing: Boolean(editingSongId),
+    modalOpen: isModalOpen(),
+    typing: Boolean(active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)),
+    dragging: Boolean(document.querySelector('.playlist-dragging')),
+  }) === 'defer';
+}
+
+/**
+ * Swap in a fetched library. Mutates the library object in place
+ * so references already handed out (Live Set ctx) stay current;
+ * re-renders the current route preserving scroll (transpose and
+ * view prefs live outside the library and are untouched); updates
+ * or closes Full screen; notifies Live Set to refresh titles/keys.
+ */
+function applyLibraryUpdate(fresh) {
+  const openId = currentSongId();
+  const openDiff = diffSong(library, fresh, openId);
+  const stageDiff = stageSongId !== null && stageSongId !== undefined
+    ? diffSong(library, fresh, stageSongId)
+    : null;
+  for (const key of Object.keys(library)) {
+    if (!(key in fresh)) delete library[key];
+  }
+  Object.assign(library, fresh);
+  idbSetLibrary(library);
+  window.dispatchEvent(new CustomEvent('tarneema:library-updated'));
+  if (closeStage && stageDiff) {
+    if (stageDiff.deleted) {
+      // Keep the lyrics on screen mid-performance with a banner;
+      // closing Full screen lands on the not-found song page.
+      closeStage.markDeleted?.();
+      setSaveStatus('This song was deleted from the library', 'general');
+    } else if (stageDiff.changed && stageDiff.song) {
+      closeStage.update?.(stageDiff.song);
+    }
+  }
+  if (openDiff.deleted) {
+    setSaveStatus('This song was deleted from the library', 'general');
+  } else if (openDiff.changed) {
+    setSaveStatus('Song updated', 'general');
+  }
+  const route = currentRoute().parts[0] || '';
+  if (libraryUpdateNeedsRender({ route, openSongChanged: openDiff.changed })) {
     const y = window.scrollY;
     render();
     window.scrollTo(0, y);
-  } catch { /* offline/stale is fine; next poll retries */ }
+  }
+}
+
+/** Apply a deferred update if the way is now clear. */
+function maybeApplyPendingLibrary() {
+  if (!pendingLibraryUpdate || libraryApplyBlocked()) return;
+  const fresh = pendingLibraryUpdate;
+  pendingLibraryUpdate = null;
+  if (isStaleDeploy({
+    currentUpdatedAt: library.updatedAt,
+    freshUpdatedAt: fresh.updatedAt,
+    msSinceOwnSave: Date.now() - lastOwnSaveAt,
+    ownSaveChecks,
+    freshLibrary: fresh,
+  })) {
+    // Our own just-saved edit is newer than this copy: drop it;
+    // polling will fetch the deployed version when it lands.
+    return;
+  }
+  ownSaveChecks = null; // confirmed absorbed (or no longer relevant)
+  if (JSON.stringify(fresh) === JSON.stringify(library)) return;
+  applyLibraryUpdate(fresh);
+}
+
+async function refreshLibraryIfChanged() {
+  if (!navigator.onLine || libraryPollInFlight) return;
+  if (libraryPollSkip > 0) {
+    libraryPollSkip -= 1;
+    return;
+  }
+  libraryPollInFlight = true;
+  let pendingHeadValidators = null;
+  try {
+    // HEAD-first: headers only in the steady state. GitHub Pages
+    // answers conditional GETs with a full 200 about half the time
+    // (measured), so a GET poll at 2.5s could burn hundreds of
+    // MB/hour; HEAD never carries a body on either host.
+    if (libraryHeadSupported) {
+      let head;
+      try {
+        head = await checkLibraryHead({ prev: libraryHeadValidators });
+      } catch (err) {
+        if (err.status === 405 || err.status === 501) {
+          libraryHeadSupported = false;
+        } else {
+          throw err;
+        }
+      }
+      if (head) {
+        if (!head.changed) {
+          libraryPollFailures = 0;
+          maybeApplyPendingLibrary();
+          return;
+        }
+        // First HEAD after load: if it matches the copy we loaded
+        // (GET ETag, weak/strong normalised), baseline it without
+        // downloading the library again.
+        if (!libraryHeadValidators && libraryValidators.etag &&
+            normalizeEtag(libraryValidators.etag) === head.validators.etag) {
+          libraryHeadValidators = head.validators;
+          libraryPollFailures = 0;
+          maybeApplyPendingLibrary();
+          return;
+        }
+        // Something moved: fall through to the full fetch, and
+        // baseline HEAD only once that fetch succeeds.
+        pendingHeadValidators = head.validators;
+      }
+    } else {
+      // No HEAD support: conditional GET at ~10s cadence instead.
+      libraryGetTick += 1;
+      if (libraryGetTick % 4 !== 1) {
+        maybeApplyPendingLibrary();
+        return;
+      }
+    }
+    const result = await fetchLibraryConditional({
+      prev: libraryValidators,
+    });
+    libraryValidators = result.validators;
+    if (pendingHeadValidators) {
+      libraryHeadValidators = pendingHeadValidators;
+    }
+    libraryPollFailures = 0;
+    if (!result.changed) {
+      maybeApplyPendingLibrary();
+      return;
+    }
+    if (!isPlausibleLibrary(result.data)) {
+      // Captive portal / bad deploy / truncated file: never swap
+      // a sane library for junk. Back off; a fixed deploy has a
+      // new ETag and will be fetched then.
+      throw new Error('implausible library payload');
+    }
+    const fresh = normalizeLibrary(result.data);
+    if (JSON.stringify(fresh) === JSON.stringify(library)) {
+      ownSaveChecks = null;
+      return;
+    }
+    if (isStaleDeploy({
+      currentUpdatedAt: library.updatedAt,
+      freshUpdatedAt: fresh.updatedAt,
+      msSinceOwnSave: Date.now() - lastOwnSaveAt,
+      ownSaveChecks,
+      freshLibrary: fresh,
+    })) {
+      return; // deploy still serving pre-edit file; keep polling
+    }
+    if (ownSaveChecks?.length &&
+        Date.parse(fresh.updatedAt || '') < Date.parse(library.updatedAt || '')) {
+      // Confirmation window expired without the deploy absorbing
+      // our save: applying the published copy, but say so plainly
+      // rather than silently reverting the local edit.
+      setSaveStatus(
+        'Warning: published library may not include your last save yet',
+        'general');
+    }
+    ownSaveChecks = null;
+    if (libraryApplyBlocked()) {
+      pendingLibraryUpdate = fresh;
+      if (editingSongId) {
+        setSaveStatus(
+          'Library updated elsewhere — it will apply when you finish editing',
+          'general');
+        renderHeader();
+      }
+      return;
+    }
+    pendingLibraryUpdate = null;
+    applyLibraryUpdate(fresh);
+  } catch {
+    // Offline/stale is fine; back off and let a later poll retry.
+    libraryPollFailures += 1;
+    libraryPollSkip = pollSkipTicks(libraryPollFailures);
+  } finally {
+    libraryPollInFlight = false;
+  }
 }
 
 async function reloadLibraryFromSource() {
   try {
     const fetched = normalizeLibrary(await fetchJSON('data/library.json'));
     library = fetched;
+    libraryValidators = {};
+    libraryHeadValidators = null;
+    pendingLibraryUpdate = null;
     idbSetLibrary(fetched);
     dirty = false;
     loadError = '';
@@ -849,6 +1056,24 @@ async function saveChanges() {
       if (replayable.length) {
         const { remaining, error } = await replayOps(replayable, (op, payload) =>
           account.callLibraryOp(op, payload));
+        if (!error) {
+          // Remember what we saved so the live poll can tell a
+          // stale pre-deploy copy from one that absorbed our edit.
+          const checks = replayable.flatMap((entry) => {
+            if ((entry.op === 'edit-song' || entry.op === 'add-song') &&
+                entry.payload?.song) {
+              return [{
+                songId: entry.payload.song.id,
+                songJson: JSON.stringify(entry.payload.song),
+              }];
+            }
+            if (entry.op === 'delete-song') {
+              return [{ songId: entry.payload?.songId, deleted: true }];
+            }
+            return [];
+          });
+          if (checks.length) ownSaveChecks = checks;
+        }
         pendingOps = [...remaining, ...held];
         await saveOpsQueue(pendingOps);
         if (error) {
@@ -878,6 +1103,7 @@ async function saveChanges() {
       await clearOpsQueue();
       await clearQueue();
       dirty = saveAgain;
+      lastOwnSaveAt = Date.now();
       idbSetLibrary(library);
       saveError = '';
       setSaveStatus(`Saved ✓ ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
@@ -903,6 +1129,7 @@ async function saveChanges() {
   } finally {
     saving = false;
     render();
+    maybeApplyPendingLibrary();
     if (saveAgain) {
       saveAgain = false;
       if (dirty) void saveChanges();
@@ -2486,7 +2713,7 @@ function songViewEl(id, params) {
     ? liveIndex + 1 : -1;
   const goLive = (target, stage = false) => {
     if (!liveSongCtx || target < 0) return;
-    if (closeStage) { closeStage(); closeStage = null; }
+    if (closeStage) { closeStage(); closeStage = null; stageSongId = null; }
     stageReopen = stage;
     const entry = liveSongCtx.items[target];
     location.hash = `#/song/${encodeURIComponent(entry.songId)}?ls=${encodeURIComponent(liveSetId)}&i=${target}&t=${normalizeTranspose(entry.transpose)}`;
@@ -2498,8 +2725,10 @@ function songViewEl(id, params) {
   applyViewPrefs(songContainer);
 
   const openStageHere = () => {
+    stageSongId = id;
     closeStage = openStage({
       song,
+      onClose: () => { closeStage = null; stageSongId = null; },
       transpose: songView.transpose,
       prefs,
       onPrefsChange: (partial) => updatePrefs(partial),
@@ -2798,8 +3027,10 @@ function noteViewEl(params) {
   const prevIndex = adjacentPlaylistItemIndex(playlist.items, index, -1);
   const nextIndex = adjacentPlaylistItemIndex(playlist.items, index, 1);
   const openStageHere = () => {
+    stageSongId = null;
     closeStage = openStage({
       note: item,
+      onClose: () => { closeStage = null; stageSongId = null; },
       prefs,
       onPrefsChange: (partial) => updatePrefs(partial),
       playlist: {
@@ -3375,6 +3606,9 @@ window.addEventListener('hashchange', async () => {
   songView.key = '';
   render();
   maybeReloadForUpdate();
+  // Editor session may have just ended (discard/navigation):
+  // a deferred library update applies now.
+  maybeApplyPendingLibrary();
 });
 window.addEventListener('online', () => { refreshLibraryIfChanged();
   renderHeader();
@@ -3382,6 +3616,10 @@ window.addEventListener('online', () => { refreshLibraryIfChanged();
   playlistSync?.poke();
 });
 window.addEventListener('offline', renderHeader);
+window.addEventListener('pageshow', () => {
+  maybeApplyPendingLibrary();
+  refreshLibraryIfChanged();
+});
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && sidebarOpen) {
     sidebarOpen = false;
@@ -3393,6 +3631,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 let maybeReloadForUpdate = () => {};
+let checkForAppUpdate = () => {};
 
 // Closing/reloading the tab with an unsaved editor draft (including a
 // brand-new song not yet committed) asks first — the draft exists only
@@ -3469,6 +3708,7 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
         });
       });
       const checkForUpdate = () => reg.update().catch(() => {});
+      checkForAppUpdate = checkForUpdate;
       checkForUpdate();
       // Returning to the tab is when a stale UI is most noticeable:
       // check again whenever it becomes visible / regains focus.
@@ -3480,35 +3720,32 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
         }
       });
       window.addEventListener('focus', () => { checkForUpdate(); refreshLibraryIfChanged(); });
-      // Instant updates while the app stays open: poll playlists +
-      // library every 10s when visible/online (guards inside skip
-      // editing/modal/typing), app-version check every 60s.
-      let pollTicks = 0;
-      setInterval(() => {
-        if (document.visibilityState !== 'visible' || !navigator.onLine) return;
-        pollTicks += 1;
-        playlistSync?.poke();
-        refreshLibraryIfChanged();
-        if (pollTicks % 6 === 0) checkForUpdate();
-      }, 10000);
     })
     .catch(() => {
       /* offline support is progressive enhancement */
     });
-  navigator.serviceWorker.addEventListener('message', async (event) => {
+  navigator.serviceWorker.addEventListener('message', (event) => {
     if (!event.data || event.data.type !== 'library-updated') return;
-    if (dirty || editingSongId) return;
-    const active = document.activeElement;
-    if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
-    try {
-      const fresh = normalizeLibrary(await fetchJSON('data/library.json'));
-      library = fresh;
-      idbSetLibrary(fresh);
-      render();
-    } catch {
-      /* keep current copy */
-    }
+    // Same conditional fetch + apply/defer path as the poll: the
+    // worker saw a newer library, our validators are stale, so the
+    // check returns the new copy (or defers behind editor/modal).
+    refreshLibraryIfChanged();
   });
 }
+
+// Instant updates while the app stays open, independent of the
+// service worker: conditional library poll every 2.5s while
+// visible/online (304 in the steady state), playlist sync poke
+// every ~10s, app-version check every ~60s. Deferred updates
+// (editor/modal/typing/drag) apply on the first clear tick.
+let pollTicks = 0;
+setInterval(() => {
+  if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+  pollTicks += 1;
+  maybeApplyPendingLibrary();
+  refreshLibraryIfChanged();
+  if (pollTicks % 4 === 0) playlistSync?.poke();
+  if (pollTicks % 24 === 0) checkForAppUpdate();
+}, LIBRARY_POLL_MS);
 
 loadAll();

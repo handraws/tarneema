@@ -296,7 +296,7 @@ test('sql: own-only SELECT policy in live-set.sql and avatar-fix.sql', () => {
   assert.match(fix, /STAGING first/);
 });
 
-test('wiring: crop UI, EXIF decode, SW v92 precaches avatar.js', () => {
+test('wiring: crop UI, EXIF decode, SW v93 precaches avatar.js', () => {
   const app = read('js/app.js');
   const sw = read('sw.js');
   const css = read('css/app.css');
@@ -311,7 +311,7 @@ test('wiring: crop UI, EXIF decode, SW v92 precaches avatar.js', () => {
   assert.match(app, /encodeAvatarCrop/);
   assert.match(app, /uploadAvatarObject\(/);
   assert.doesNotMatch(app, /x-upsert/); // lives in avatar.js now
-  assert.match(sw, /CACHE_VERSION = 'v92'/);
+  assert.match(sw, /CACHE_VERSION = 'v93'/);
   assert.match(sw, /'js\/avatar\.js'/);
   assert.match(css, /\.avatar-crop-stage\{[^}]*touch-action:none/);
   assert.match(css, /\.avatar-crop-mask\{[^}]*border-radius:50%/);

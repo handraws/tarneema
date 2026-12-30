@@ -1624,3 +1624,6 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 .avatar-crop-actions .btn{min-height:44px}
 .profile-photo-actions .btn{min-height:44px}
 .profile-photo-actions .btn:disabled{opacity:.5}
+
+.stage-deleted-banner{padding:.5rem .8rem;background:var(--danger-bg);color:var(--danger);font-weight:650;text-align:center}
+.stage-deleted-banner[hidden]{display:none}

@@ -124,7 +124,7 @@ export const canAdd = (role) => can(role, 'addSong');
 export const canSeeSaveStatus = (role) => can(role, 'addSong');
 /** One-off confirmations expire; waiting/error states persist. */
 export const isTransientSaveStatus = (text) =>
-  /^(Saved ✓|Queued changes discarded)/.test(text || '');
+  /^(Saved ✓|Queued changes discarded|Song updated|This song was deleted)/.test(text || '');
 export const canEdit = (role) => can(role, 'editSong');
 export const isAdminRole = (role) => can(role, 'manageRoles');
 
