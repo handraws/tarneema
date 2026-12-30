@@ -279,3 +279,200 @@ test('duplicate/malformed local items cannot block sync (desktop regression)', a
   assert.equal(new Set(rows.map((r) => r.id)).size, 2);
   assert.deepEqual(rows.map((r) => r.position), [0, 1]);
 });
+
+// --- 403 RLS owner-mismatch regression (desktop, 31 Dec 2026) ---
+const OTHER_UUID = '99999999-9999-4999-8999-999999999999';
+const rlsError = (table) => Object.assign(
+  new Error(`new row violates row-level security policy for table "${table}"`),
+  { status: 403, code: '42501' });
+
+function seededDevice(server, localPlaylists, syncState, restWrap) {
+  let local = structuredClone(localPlaylists);
+  const storage = memoryStorage();
+  storage.setItem('tarneema.playlistSync.v1', JSON.stringify(syncState));
+  const sync = createPlaylistSync({
+    account: {
+      state: { status: 'signed-in', user: { id: 'user-1' } },
+      userId: () => 'user-1',
+      rest: restWrap ? (p, o) => restWrap(server, p, o) : server.rest,
+    },
+    storage,
+    getLocal: () => local,
+    setLocal: async (playlists) => { local = structuredClone(playlists); },
+    isOnline: () => true,
+    now: () => Date.parse('2026-12-31T00:31:00Z'),
+    uuidFn,
+    debounceMs: 1,
+  });
+  return { sync, storage, get local() { return local; } };
+}
+
+/** Owner-filtered pull + RLS on upserting another account's row. */
+function rlsRest(server, pathname, opts = {}) {
+  const [table, query = ''] = pathname.replace('/rest/v1/', '').split('?');
+  const params = new URLSearchParams(query);
+  if ((opts.method || 'GET') === 'GET' && table === 'playlists') {
+    const owner = params.get('owner_id')?.replace('eq.', '');
+    return Promise.resolve([...server.playlists.values()]
+      .filter((r) => !owner || r.owner_id === owner).map((r) => ({ ...r })));
+  }
+  if (opts.method === 'POST' && table === 'playlists') {
+    for (const row of opts.body) {
+      const existing = server.playlists.get(row.id);
+      if (existing && existing.owner_id !== row.owner_id) throw rlsError('playlists');
+    }
+  }
+  if (opts.method === 'POST' && table === 'playlist_items') {
+    for (const row of opts.body) {
+      const existing = server.items.get(row.id);
+      const parent = server.playlists.get(row.playlist_id);
+      if (existing && existing.playlist_id !== row.playlist_id) throw rlsError('playlist_items');
+      if (parent && parent.owner_id !== 'user-1') throw rlsError('playlist_items');
+    }
+  }
+  return server.rest(pathname, opts);
+}
+
+test('403 owner mismatch remaps to a fresh uuid, items preserved, other row untouched', async () => {
+  const server = fakeServer();
+  server.playlists.set(OTHER_UUID, {
+    id: OTHER_UUID, owner_id: 'user-2', name: 'Theirs', deleted_at: null,
+    updated_at: '2026-12-27T00:00:00Z',
+  });
+  const mine = {
+    id: `local-${OTHER_UUID}`, name: 'Sunday',
+    items: [
+      { songId: 10, transpose: 2 },
+      { type: 'note', id: '88888888-8888-4888-8888-888888888888', text: 'Prayer' },
+      { songId: 20, transpose: -1 },
+    ],
+  };
+  // Stale mirror: mapped to THIS account, but the uuid is user-2's row.
+  const dev = seededDevice(server, [mine], {
+    map: { [mine.id]: { uuid: OTHER_UUID, userId: 'user-1' } },
+    itemMap: {}, base: {}, localTimes: { [OTHER_UUID]: 1 }, pending: true,
+  }, rlsRest);
+  const res = await dev.sync.syncNow();
+  assert.equal(res.ok, true, JSON.stringify(res.error || {}));
+  assert.equal(dev.sync.status, 'synced');
+  // Other account's row untouched, never deleted.
+  assert.equal(server.playlists.get(OTHER_UUID).owner_id, 'user-2');
+  assert.equal(server.playlists.get(OTHER_UUID).deleted_at, null);
+  // A new playlist owned by user-1 carries the local items.
+  const owned = [...server.playlists.values()].filter((r) => r.owner_id === 'user-1');
+  assert.equal(owned.length, 1);
+  assert.notEqual(owned[0].id, OTHER_UUID);
+  const items = [...server.items.values()]
+    .filter((r) => r.playlist_id === owned[0].id && !r.deleted_at)
+    .sort((a, b) => a.position - b.position);
+  assert.deepEqual(items.map((r) => r.song_id ?? r.note), ['10', 'Prayer', '20']);
+  // Note item id regenerated, not the carried-over uuid.
+  assert.ok(!items.some((r) => r.id === '88888888-8888-4888-8888-888888888888'));
+  // Local copy preserved, mapping now points at the new uuid.
+  assert.equal(dev.local.length, 1);
+  assert.equal(playlistContentKey(dev.local[0]), playlistContentKey(mine));
+  const saved = JSON.parse(dev.storage.getItem('tarneema.playlistSync.v1'));
+  assert.equal(saved.map[mine.id].uuid, owned[0].id);
+  // Second sync is a clean no-op: no duplicate playlist.
+  assert.equal((await dev.sync.syncNow()).ok, true);
+  assert.equal([...server.playlists.values()].filter((r) => r.owner_id === 'user-1').length, 1);
+});
+
+test('playlist tagged to another account is skipped, never uploaded or deleted', async () => {
+  const server = fakeServer();
+  const theirs = { id: 'local-ccc', name: 'LCAC', items: [{ songId: 5, transpose: 0 }] };
+  const dev = seededDevice(server, [theirs], {
+    map: { 'local-ccc': { uuid: OTHER_UUID, userId: 'user-2' } },
+    itemMap: {}, base: {}, localTimes: {}, pending: false,
+  }, rlsRest);
+  assert.equal((await dev.sync.syncNow()).ok, true);
+  assert.equal(server.playlists.size, 0, 'nothing uploaded to user-1');
+  assert.equal(dev.local.length, 1, 'local copy preserved');
+  assert.equal(dev.sync.isVisible('local-ccc'), false, 'hidden from user-1');
+});
+
+test('item uuid collision regenerates item ids under the same playlist', async () => {
+  const server = fakeServer();
+  const noteUuid = '77777777-7777-4777-8777-777777777777';
+  server.playlists.set(OTHER_UUID, {
+    id: OTHER_UUID, owner_id: 'user-2', name: 'Theirs', deleted_at: null,
+    updated_at: '2026-12-27T00:00:00Z',
+  });
+  server.items.set(noteUuid, {
+    id: noteUuid, playlist_id: OTHER_UUID, position: 0, kind: 'note',
+    song_id: null, transpose_offset: 0, note: 'theirs', deleted_at: null,
+  });
+  const mine = {
+    id: 'local-ddd', name: 'Mine',
+    items: [{ type: 'note', id: noteUuid, text: 'Prayer' }, { songId: 3, transpose: 0 }],
+  };
+  const dev = seededDevice(server, [mine], {
+    map: {}, itemMap: {}, base: {}, localTimes: {}, pending: true,
+  }, rlsRest);
+  assert.equal((await dev.sync.syncNow()).ok, true);
+  const owned = [...server.playlists.values()].filter((r) => r.owner_id === 'user-1');
+  assert.equal(owned.length, 1);
+  const items = [...server.items.values()]
+    .filter((r) => r.playlist_id === owned[0].id && !r.deleted_at);
+  assert.equal(items.length, 2);
+  assert.ok(!items.some((r) => r.id === noteUuid));
+  assert.equal(server.items.get(noteUuid).note, 'theirs', 'other item untouched');
+});
+
+test('non-RLS push error does not remap or delete the local playlist', async () => {
+  const server = fakeServer();
+  const mine = { id: 'local-eee', name: 'Mine', items: [{ songId: 3, transpose: 0 }] };
+  const dev = seededDevice(server, [mine], {
+    map: { 'local-eee': { uuid: OTHER_UUID, userId: 'user-1' } },
+    itemMap: {}, base: {}, localTimes: {}, pending: true,
+  }, (srv, pathname, opts = {}) => {
+    if (opts.method === 'POST' && pathname.startsWith('/rest/v1/playlists')) {
+      throw Object.assign(new Error('boom'), { status: 500, code: 'XX000' });
+    }
+    return rlsRest(srv, pathname, opts);
+  });
+  const res = await dev.sync.syncNow();
+  assert.equal(res.ok, false);
+  assert.equal(dev.local.length, 1);
+  const saved = JSON.parse(dev.storage.getItem('tarneema.playlistSync.v1'));
+  assert.equal(saved.map['local-eee'].uuid, OTHER_UUID, 'mapping unchanged on 500');
+});
+
+test('duplicate local playlists claiming one uuid keep both identities', async () => {
+  const server = fakeServer();
+  const a = { id: 'local-f1', name: 'A', items: [{ songId: 1, transpose: 0 }] };
+  const b = { id: 'local-f2', name: 'B', items: [{ songId: 2, transpose: 0 }] };
+  const shared = '66666666-6666-4666-8666-666666666666';
+  const dev = seededDevice(server, [a, b], {
+    map: {
+      'local-f1': { uuid: shared, userId: 'user-1' },
+      'local-f2': { uuid: shared, userId: 'user-1' },
+    },
+    itemMap: {}, base: {}, localTimes: {}, pending: true,
+  }, rlsRest);
+  assert.equal((await dev.sync.syncNow()).ok, true);
+  assert.equal(dev.local.length, 2);
+  assert.deepEqual(dev.local.map((p) => p.name).sort(), ['A', 'B']);
+  assert.equal([...server.playlists.values()].filter((r) => r.owner_id === 'user-1').length, 2);
+});
+
+test('RLS after playlist row written does not remap into a duplicate', async () => {
+  const server = fakeServer();
+  const mine = { id: 'local-g1', name: 'Mine', items: [{ songId: 3, transpose: 0 }] };
+  const dev = seededDevice(server, [mine], {
+    map: { 'local-g1': { uuid: '55555555-5555-4555-8555-555555555555', userId: 'user-1' } },
+    itemMap: {}, base: {}, localTimes: {}, pending: true,
+  }, (srv, pathname, opts = {}) => {
+    // Items keep failing RLS even after id regeneration.
+    if (opts.method === 'POST' && pathname.startsWith('/rest/v1/playlist_items')) {
+      throw rlsError('playlist_items');
+    }
+    return rlsRest(srv, pathname, opts);
+  });
+  const res = await dev.sync.syncNow();
+  assert.equal(res.ok, false);
+  assert.equal(dev.local.length, 1, 'local preserved');
+  assert.equal(server.playlists.size, 1, 'no remapped duplicate playlist');
+  const saved = JSON.parse(dev.storage.getItem('tarneema.playlistSync.v1'));
+  assert.equal(saved.map['local-g1'].uuid, '55555555-5555-4555-8555-555555555555');
+});
