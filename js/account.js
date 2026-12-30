@@ -148,38 +148,89 @@ export function sessionFresh(session, nowSeconds = Date.now() / 1000) {
 }
 
 /**
- * True only when a signed-in user's loaded profile has no display
- * name yet — the one case app.js must prompt for a name (the band
- * sees names/avatars in Live Set presence and member lists).
- * Guests/disabled never prompt, and neither does 'unavailable' or a
- * missing profile row: the name is simply unknown then, and
- * prompting could trap the user behind a save that cannot land
- * (offline, or no profile row to PATCH). Existing users with a
- * name (even with surrounding spaces trimmed) are never prompted.
+ * Split a stored display_name into first/last name. Storage stays a
+ * single display_name column (the full name the band sees); the
+ * profile form edits it as two compulsory fields. First word is the
+ * first name, everything after it is the last name ("Mary Jane
+ * Watson" -> Mary / Jane Watson), so existing multi-word names
+ * round-trip unchanged. A one-word name has no last name yet.
+ */
+// Bidi controls / BOM / zero-width space have no place in a name
+// and can make the displayed full name render misleadingly.
+// (ZWNJ/ZWJ are kept: they are meaningful in Arabic-script names.)
+const NAME_JUNK_RE = /[\u200B\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+const cleanNamePart = (value) =>
+  String(value || '').replace(NAME_JUNK_RE, '').trim().replace(/\s+/g, ' ');
+
+export function splitDisplayName(displayName) {
+  const parts = cleanNamePart(displayName).split(/\s+/).filter(Boolean);
+  return {
+    firstName: parts[0] || '',
+    lastName: parts.slice(1).join(' '),
+  };
+}
+
+/** Join first/last into the stored/displayed full name. */
+export function joinDisplayName(firstName, lastName) {
+  return [firstName, lastName]
+    .map(cleanNamePart)
+    .filter(Boolean)
+    .join(' ');
+}
+
+/**
+ * True only when a signed-in user's loaded profile is missing a
+ * first OR last name — the one case app.js must prompt (the band
+ * sees full names/avatars in Live Set presence and member lists).
+ * This includes legacy one-word names: those users are prompted to
+ * add their last name. Guests/disabled never prompt, and neither
+ * does 'unavailable' or a missing profile row: the name is simply
+ * unknown then, and prompting could trap the user behind a save
+ * that cannot land (offline, or no profile row to PATCH).
  */
 export function needsDisplayName(state) {
-  return Boolean(
-    state &&
-      state.status === 'signed-in' &&
-      state.profile &&
-      !String(state.profile.display_name || '').trim(),
-  );
+  if (!state || state.status !== 'signed-in' || !state.profile) {
+    return false;
+  }
+  const { firstName, lastName } = splitDisplayName(state.profile.display_name);
+  return !firstName || !lastName;
 }
 
 /**
  * Profile form validation (sidebar Profile dialog + the required
- * name prompt share it): name is required; avatarUrl is the public
- * URL of an uploaded photo (mirrors the avatar_url check
- * constraint in supabase/live-set.sql). Returns the trimmed values
- * to save, or a friendly message.
+ * name prompt share it): first and last name are both compulsory;
+ * avatarUrl is the public URL of an uploaded photo (mirrors the
+ * avatar_url check constraint in supabase/live-set.sql). Accepts
+ * either { firstName, lastName } or a legacy { displayName } (split
+ * first/rest — a one-word displayName fails for missing last name).
+ * Returns the trimmed values to save (displayName is the joined
+ * full name for the display_name column), or a friendly message
+ * with `field` naming the input to focus.
  */
-export function validateProfileInput({ displayName, avatarUrl } = {}) {
-  const name = String(displayName || '').trim();
-  if (!name) {
-    return { ok: false, message: 'Enter your name — the band will see it.' };
+export function validateProfileInput({ firstName, lastName, displayName, avatarUrl } = {}) {
+  let first = cleanNamePart(firstName);
+  let last = cleanNamePart(lastName);
+  if (!first && !last && displayName !== undefined) {
+    ({ firstName: first, lastName: last } = splitDisplayName(displayName));
   }
+  if (!first) {
+    return {
+      ok: false, field: 'firstName',
+      message: 'Enter your first name — the band will see it.',
+    };
+  }
+  if (!last) {
+    return {
+      ok: false, field: 'lastName',
+      message: 'Enter your last name — the band will see your full name.',
+    };
+  }
+  const name = joinDisplayName(first, last);
   if (name.length > 100) {
-    return { ok: false, message: 'That name is too long (100 characters max).' };
+    return {
+      ok: false, field: 'lastName',
+      message: 'That name is too long (100 characters max).',
+    };
   }
   const avatar = String(avatarUrl || '').trim();
   if (avatar && !(/^https?:\/\/\S+$/.test(avatar) && avatar.length <= 2048)) {
@@ -188,7 +239,10 @@ export function validateProfileInput({ displayName, avatarUrl } = {}) {
       message: 'That photo could not be saved.',
     };
   }
-  return { ok: true, displayName: name, avatarUrl: avatar };
+  return {
+    ok: true, firstName: first, lastName: last,
+    displayName: name, avatarUrl: avatar,
+  };
 }
 
 export function parseStoredSession(raw) {

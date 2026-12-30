@@ -48,10 +48,11 @@ const editor = read('../js/editor.js');
 test('initials: name words, email fallback, placeholder', () => {
   assert.equal(initials('Andrew Thomas'), 'AT');
   assert.equal(initials('Mariam'), 'M');
-  assert.equal(initials('  sara   jane  doe '), 'SJ');
+  assert.equal(initials('  sara   jane  doe '), 'SD'); // first + last
   assert.equal(initials('', 'band@example.com'), 'B');
   assert.equal(initials(null, null), '?');
   assert.equal(initials('ترنيمة'), 'ت');
+  assert.equal(initials('مريم حداد'), 'م\u200Cح'); // no ligation
 });
 
 test('sortItems: position order, stable tiebreak, no mutation', () => {
@@ -294,7 +295,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v86', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v92', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -306,7 +307,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v86', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v91'/);
+  assert.match(sw, /CACHE_VERSION = 'v92'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -602,6 +603,7 @@ test('sql: one song per set + avatar bucket own-folder write', () => {
   assert.match(sql, /live_set_items_set_song_key/);
   assert.match(sql, /insert into storage\.buckets/);
   assert.match(sql, /avatars_own_insert/);
+  assert.match(sql, /avatars_own_select/);
   assert.match(liveSet, /disabled: count > 0/);
   assert.match(liveSet, /Already in set/);
   assert.match(liveSet, /presence join denied/);

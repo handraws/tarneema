@@ -59,17 +59,26 @@ test('email validation normalises and rejects junk', () => {
   }
 });
 
-test('set name: RPC only, validation', async () => {
+test('set name: RPC only, first + last both compulsory', async () => {
   const calls = [];
   const account = fake((path, opts) => { calls.push([path, opts]); return null; });
-  assert.equal(await setPersonName(account, '2', '  Mary  '), 'Mary');
+  assert.equal(await setPersonName(account, '2',
+    { firstName: ' Mary ', lastName: ' Jane Watson ' }), 'Mary Jane Watson');
   assert.match(calls[0][0], /rpc\/set_display_name/);
-  assert.deepEqual(calls[0][1].body, { target_id: '2', new_name: 'Mary' });
+  assert.deepEqual(calls[0][1].body, { target_id: '2', new_name: 'Mary Jane Watson' });
   assert.equal(calls.length, 1);
-  await assert.rejects(setPersonName(account, '2', '   '), /Enter a name/);
-  await assert.rejects(setPersonName(account, '2', 'x'.repeat(101)), /too long/);
+  // Full-name string splits first/rest; one word is rejected.
+  assert.equal(await setPersonName(account, '2', '  Mary Watson '), 'Mary Watson');
+  await assert.rejects(setPersonName(account, '2', 'Mary'), /last name/);
+  await assert.rejects(setPersonName(account, '2', '   '), /first name/);
+  await assert.rejects(
+    setPersonName(account, '2', { firstName: 'Mary', lastName: '' }), /last name/);
+  await assert.rejects(
+    setPersonName(account, '2', { firstName: '', lastName: 'Watson' }), /first name/);
+  await assert.rejects(setPersonName(account, '2',
+    { firstName: 'x'.repeat(60), lastName: 'y'.repeat(60) }), /too long/);
   const denied = fake(() => { const e = new Error('Admin accounts are protected'); e.status = 400; throw e; });
-  await assert.rejects(setPersonName(denied, '3', 'X'), /protected/);
+  await assert.rejects(setPersonName(denied, '3', 'X Y'), /protected/);
 });
 
 test('delete/email go through callOp; missing function is a clear error', async () => {
@@ -107,6 +116,9 @@ test('people wiring: menu, dialogs, callOp, protections in source', () => {
   for (const label of ['Change access level', 'Change name', 'Change email', 'Delete user']) {
     assert.match(people, new RegExp(label));
   }
+  assert.match(people, /field\('First name \(required\)', firstInput\)/);
+  assert.match(people, /field\('Last name \(required\)', lastInput\)/);
+  assert.match(people, /splitDisplayName\(person\.displayName/);
   assert.match(people, /overflowMenu\(/);
   assert.match(people, /Type DELETE to confirm/);
   assert.match(people, /sign in with the new email/);

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   accountsEnabled, can, canAdd, canEdit, isAdminRole, normalizeRole,
   roleLabel, sessionFresh, parseStoredSession, createAccountClient,
-  needsDisplayName, validateProfileInput,
+  needsDisplayName, validateProfileInput, splitDisplayName, joinDisplayName,
 } from '../js/account.js';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -201,16 +201,19 @@ test('email code: wrong/expired + bad input friendly, no session', async () => {
 // Profile: required name prompt policy + form validation + wiring
 // ---------------------------------------------------------------------------
 
-test('needsDisplayName: only signed-in with a loaded, nameless profile', () => {
+test('needsDisplayName: signed-in profile missing first or last name', () => {
   const signedIn = (profile) => ({ status: 'signed-in', user: { id: 'u1' }, profile });
-  // The prompt cases: profile loaded, name missing/blank.
+  // The prompt cases: profile loaded, name missing/blank/one-word.
   assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: null })), true);
   assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: '' })), true);
   assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: '   ' })), true);
   assert.equal(needsDisplayName(signedIn({ id: 'u1' })), true);
-  // Existing users with a name are never prompted.
-  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: 'Andrew' })), false);
-  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: ' Andrew ' })), false);
+  // Legacy one-word name: prompted to add a last name.
+  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: 'Andrew' })), true);
+  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: ' Andrew ' })), true);
+  // Full name present: never prompted.
+  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: 'Andrew Thomas' })), false);
+  assert.equal(needsDisplayName(signedIn({ id: 'u1', display_name: 'Mary Jane Watson' })), false);
   // Guests/disabled never; unavailable or missing profile = unknown,
   // never prompt (a save might not be able to land).
   assert.equal(needsDisplayName({ status: 'guest', user: null, profile: null }), false);
@@ -221,23 +224,63 @@ test('needsDisplayName: only signed-in with a loaded, nameless profile', () => {
   assert.equal(needsDisplayName(undefined), false);
 });
 
-test('validateProfileInput: name required, photo optional http(s)', () => {
+test('split/join display name: first word + rest, round-trips', () => {
+  assert.deepEqual(splitDisplayName('Andrew Thomas'),
+    { firstName: 'Andrew', lastName: 'Thomas' });
+  assert.deepEqual(splitDisplayName('Mary Jane Watson'),
+    { firstName: 'Mary', lastName: 'Jane Watson' });
+  assert.deepEqual(splitDisplayName('  Sara   Jane  Doe '),
+    { firstName: 'Sara', lastName: 'Jane Doe' });
+  assert.deepEqual(splitDisplayName('Andrew'),
+    { firstName: 'Andrew', lastName: '' });
+  assert.deepEqual(splitDisplayName(''), { firstName: '', lastName: '' });
+  assert.deepEqual(splitDisplayName(null), { firstName: '', lastName: '' });
+  assert.equal(joinDisplayName(' Mary ', ' Jane  Watson '), 'Mary Jane Watson');
+  assert.equal(joinDisplayName('Andrew', ''), 'Andrew');
+  // Hyphenated / Arabic names survive intact.
+  assert.deepEqual(splitDisplayName('Mary-Jane Al-Sayed'),
+    { firstName: 'Mary-Jane', lastName: 'Al-Sayed' });
+  assert.equal(joinDisplayName('مريم', 'حداد'), 'مريم حداد');
+});
+
+test('validateProfileInput: first + last compulsory, photo optional http(s)', () => {
   assert.deepEqual(
-    validateProfileInput({ displayName: ' Andrew ', avatarUrl: '' }),
-    { ok: true, displayName: 'Andrew', avatarUrl: '' });
+    validateProfileInput({ firstName: ' Andrew ', lastName: ' Thomas ', avatarUrl: '' }),
+    { ok: true, firstName: 'Andrew', lastName: 'Thomas',
+      displayName: 'Andrew Thomas', avatarUrl: '' });
   assert.deepEqual(
-    validateProfileInput({ displayName: 'Sara', avatarUrl: ' https://x/y.png ' }),
-    { ok: true, displayName: 'Sara', avatarUrl: 'https://x/y.png' });
-  assert.equal(validateProfileInput({ displayName: '', avatarUrl: '' }).ok, false);
-  assert.equal(validateProfileInput({ displayName: '   ' }).ok, false);
+    validateProfileInput({ firstName: 'Sara', lastName: 'Jane Doe', avatarUrl: ' https://x/y.png ' }),
+    { ok: true, firstName: 'Sara', lastName: 'Jane Doe',
+      displayName: 'Sara Jane Doe', avatarUrl: 'https://x/y.png' });
+  // Legacy displayName input splits first/rest.
+  assert.equal(validateProfileInput({ displayName: 'Andrew Thomas' }).displayName,
+    'Andrew Thomas');
+  // Either part missing fails, tagged with the field to focus.
+  const noFirst = validateProfileInput({ firstName: '', lastName: 'Thomas' });
+  assert.equal(noFirst.ok, false);
+  assert.equal(noFirst.field, 'firstName');
+  assert.match(noFirst.message, /first name/);
+  const noLast = validateProfileInput({ firstName: 'Andrew', lastName: '  ' });
+  assert.equal(noLast.ok, false);
+  assert.equal(noLast.field, 'lastName');
+  assert.match(noLast.message, /last name/);
+  assert.equal(validateProfileInput({ displayName: 'Andrew' }).field, 'lastName');
   assert.equal(validateProfileInput({}).ok, false);
   assert.equal(validateProfileInput().ok, false);
-  assert.match(validateProfileInput({ displayName: '' }).message, /Enter your name/);
-  assert.equal(validateProfileInput({ displayName: 'x'.repeat(101) }).ok, false);
-  assert.equal(validateProfileInput({ displayName: 'x'.repeat(100) }).ok, true);
+  // Bidi/zero-width junk cannot smuggle a fake name past validation.
+  assert.equal(validateProfileInput({ firstName: '\u202E', lastName: 'Thomas' }).ok, false);
+  assert.equal(
+    validateProfileInput({ firstName: 'An\u200Bdrew', lastName: 'Thomas' }).displayName,
+    'Andrew Thomas');
+  // Joined length cap (existing display_name constraint).
+  assert.equal(validateProfileInput(
+    { firstName: 'x'.repeat(60), lastName: 'y'.repeat(60) }).ok, false);
+  assert.equal(validateProfileInput(
+    { firstName: 'x'.repeat(49), lastName: 'y'.repeat(50) }).ok, true);
   for (const bad of ['javascript:alert(1)', 'data:image/png;base64,x',
     'ftp://x/y.png', 'example.com/y.png', 'https://x/y z.png']) {
-    const res = validateProfileInput({ displayName: 'Sara', avatarUrl: bad });
+    const res = validateProfileInput(
+      { firstName: 'Sara', lastName: 'Doe', avatarUrl: bad });
     assert.equal(res.ok, false, bad);
     assert.match(res.message, /photo/);
   }
@@ -263,7 +306,11 @@ test('profile wiring: sidebar Profile, required prompt, no modal loops', () => {
   assert.match(dialog, /\{ label: 'Sign out', kind: 'ghost', onClick: signOut \}/);
   assert.match(dialog, /\{ label: 'Cancel', kind: 'ghost'/);
   assert.match(dialog, /validateProfileInput\(\{/);
-  assert.match(dialog, /field\('Name \(required\)', nameInput\)/);
+  assert.match(dialog, /field\('First name \(required\)', firstNameInput\)/);
+  assert.match(dialog, /field\('Last name \(required\)', lastNameInput\)/);
+  assert.match(dialog, /autocomplete: 'given-name'/);
+  assert.match(dialog, /autocomplete: 'family-name'/);
+  assert.match(dialog, /splitDisplayName\(/);
   assert.match(dialog, /Upload \/ take picture/);
   assert.doesNotMatch(dialog, /Photo URL/);
   // Save patches only the opener's own profile row, re-checks the

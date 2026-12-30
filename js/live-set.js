@@ -49,17 +49,40 @@ import { dragHandle, playlistNoteIcon } from './editor.js';
 // Pure helpers (unit-tested in tests/live-set.test.mjs)
 // ---------------------------------------------------------------------------
 
-/** Avatar initials from a display name, else email, else '?'. */
+/**
+ * Avatar initials: first-name + last-name initials from the full
+ * display name ("Sara Jane Doe" -> SD), else email, else '?'.
+ * A legacy one-word name gives one initial until its owner adds a
+ * last name via the required profile prompt.
+ */
+function firstGrapheme(text) {
+  const clean = String(text || '');
+  if (!clean) return '';
+  try {
+    if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+      const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+      for (const part of segmenter.segment(clean)) return part.segment;
+    }
+  } catch { /* fall through to code point */ }
+  return [...clean][0] || '';
+}
+
 export function initials(name, email) {
   const clean = String(name || '').trim();
   if (clean) {
     const parts = clean.split(/\s+/).filter(Boolean);
-    const letters = parts.slice(0, 2).map((p) => [...p][0] || '');
-    const out = letters.join('').toUpperCase();
+    const picked = parts.length > 1
+      ? [parts[0], parts[parts.length - 1]]
+      : parts;
+    const letters = picked.map((p) => firstGrapheme(p));
+    // Adjacent Arabic initials can visually ligate into one glyph;
+    // a zero-width non-joiner keeps them as two initials.
+    const joiner = letters.some((l) => /[\u0600-\u06FF]/.test(l)) ? '\u200C' : '';
+    const out = letters.join(joiner).toUpperCase();
     if (out) return out;
   }
   const mail = String(email || '').trim();
-  if (mail) return [...mail][0].toUpperCase();
+  if (mail) return firstGrapheme(mail).toUpperCase();
   return '?';
 }
 
