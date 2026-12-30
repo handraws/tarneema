@@ -437,3 +437,42 @@ test('non-RLS push error does not remap or delete the local playlist', async () 
   const saved = JSON.parse(dev.storage.getItem('tarneema.playlistSync.v1'));
   assert.equal(saved.map['local-eee'].uuid, OTHER_UUID, 'mapping unchanged on 500');
 });
+
+test('duplicate local playlists claiming one uuid keep both identities', async () => {
+  const server = fakeServer();
+  const a = { id: 'local-f1', name: 'A', items: [{ songId: 1, transpose: 0 }] };
+  const b = { id: 'local-f2', name: 'B', items: [{ songId: 2, transpose: 0 }] };
+  const shared = '66666666-6666-4666-8666-666666666666';
+  const dev = seededDevice(server, [a, b], {
+    map: {
+      'local-f1': { uuid: shared, userId: 'user-1' },
+      'local-f2': { uuid: shared, userId: 'user-1' },
+    },
+    itemMap: {}, base: {}, localTimes: {}, pending: true,
+  }, rlsRest);
+  assert.equal((await dev.sync.syncNow()).ok, true);
+  assert.equal(dev.local.length, 2);
+  assert.deepEqual(dev.local.map((p) => p.name).sort(), ['A', 'B']);
+  assert.equal([...server.playlists.values()].filter((r) => r.owner_id === 'user-1').length, 2);
+});
+
+test('RLS after playlist row written does not remap into a duplicate', async () => {
+  const server = fakeServer();
+  const mine = { id: 'local-g1', name: 'Mine', items: [{ songId: 3, transpose: 0 }] };
+  const dev = seededDevice(server, [mine], {
+    map: { 'local-g1': { uuid: '55555555-5555-4555-8555-555555555555', userId: 'user-1' } },
+    itemMap: {}, base: {}, localTimes: {}, pending: true,
+  }, (srv, pathname, opts = {}) => {
+    // Items keep failing RLS even after id regeneration.
+    if (opts.method === 'POST' && pathname.startsWith('/rest/v1/playlist_items')) {
+      throw rlsError('playlist_items');
+    }
+    return rlsRest(srv, pathname, opts);
+  });
+  const res = await dev.sync.syncNow();
+  assert.equal(res.ok, false);
+  assert.equal(dev.local.length, 1, 'local preserved');
+  assert.equal(server.playlists.size, 1, 'no remapped duplicate playlist');
+  const saved = JSON.parse(dev.storage.getItem('tarneema.playlistSync.v1'));
+  assert.equal(saved.map['local-g1'].uuid, '55555555-5555-4555-8555-555555555555');
+});

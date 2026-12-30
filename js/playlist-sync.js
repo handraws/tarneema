@@ -256,6 +256,7 @@ export function createPlaylistSync(deps) {
       headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: [{ id: uuid, owner_id: uid, name: String(playlist.name ?? '').trim() || 'Untitled playlist', deleted_at: null }],
     });
+    try {
     let { rows, itemMap } = localPlaylistToItemRows(
       playlist, uuid, state.itemMap[uuid], uuidFn, opts);
     state.itemMap[uuid] = itemMap;
@@ -292,6 +293,12 @@ export function createPlaylistSync(deps) {
       headers: { Prefer: 'return=minimal' },
       body: { deleted_at: new Date(now()).toISOString() },
     });
+    } catch (err) {
+      // Playlist row is already ours: remapping now would duplicate
+      // it. Surface the error instead of remapping in the caller.
+      err.afterPlaylistUpsert = true;
+      throw err;
+    }
   }
 
   async function pushDelete(uuid) {
@@ -397,8 +404,15 @@ export function createPlaylistSync(deps) {
       const otherAccountLocal = [];
       for (const playlist of local) {
         const entry = state.map[playlist.id];
-        if (entry?.userId === uid) localByUuid.set(entry.uuid, playlist);
-        else otherAccountLocal.push(playlist);
+        if (entry?.userId === uid) {
+          if (localByUuid.has(entry.uuid)) {
+            // Two local playlists claiming one server identity:
+            // keep both, give the later one its own uuid.
+            entry.uuid = uuidFn();
+            state.localTimes[entry.uuid] = now();
+          }
+          localByUuid.set(entry.uuid, playlist);
+        } else otherAccountLocal.push(playlist);
       }
       const uuids = new Set([
         ...localByUuid.keys(),
@@ -492,14 +506,15 @@ export function createPlaylistSync(deps) {
         try {
           await pushPlaylist(uid, playlist, uuid);
         } catch (err) {
-          if (!isPlaylistRlsError(err)) throw err;
+          if (!isPlaylistRlsError(err) || err.afterPlaylistUpsert) throw err;
+          const entry = state.map[playlist.id];
+          if (entry?.userId !== uid || entry.uuid !== uuid) throw err;
           // Owner mismatch: this uuid is another account's row.
           // Remap the local playlist to a fresh uuid owned by the
           // current account, preserving its items, and push again.
           // The other account's row and the local copy both stay.
           const newUuid = uuidFn();
-          const entry = state.map[playlist.id];
-          if (entry?.userId === uid && entry.uuid === uuid) entry.uuid = newUuid;
+          entry.uuid = newUuid;
           if (resultByUuid.has(uuid)) {
             resultByUuid.set(newUuid, resultByUuid.get(uuid));
             resultByUuid.delete(uuid);
