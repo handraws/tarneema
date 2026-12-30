@@ -443,7 +443,11 @@ async function commitLibrary(
   sha: string,
   message: string,
 ): Promise<string> {
-  library.updatedAt = new Date().toISOString();
+  // Strictly monotonic: broadcast stale guards + canonical
+  // confirmation compare libraryUpdatedAt, so same-ms commits must
+  // still order. updatedAt inside the committed file is the version.
+  const prevMs = Date.parse(String(library.updatedAt ?? "")) || 0;
+  library.updatedAt = new Date(Math.max(Date.now(), prevMs + 1)).toISOString();
   const res = await fetch(contentsUrl(), {
     method: "PUT",
     headers: { ...ghHeaders(), "Content-Type": "application/json" },
@@ -464,6 +468,87 @@ async function commitLibrary(
     throw err;
   }
   return String(data?.commit?.sha ?? "");
+}
+
+
+// ---------------------------------------------------------------------------
+// Instant song-edit broadcast (Supabase Realtime, server-only publish)
+// After a successful GitHub commit, broadcast the committed song on
+// the PRIVATE topic library:songs so signed-in devices apply it in
+// ~1s instead of waiting for the Pages deploy + poll (~45s). Clients
+// have SELECT-only realtime.messages RLS (supabase/song-broadcast.sql)
+// and no INSERT policy, so nobody can spoof song content; only this
+// function's secret key can publish. Best-effort: a broadcast failure
+// never fails the save — polling remains canonical reconciliation.
+// ---------------------------------------------------------------------------
+
+const SONG_BROADCAST_TOPIC = "library:songs";
+const SONG_BROADCAST_MAX_BYTES = 131072;
+
+function songBroadcastPayload(
+  op: string, applied: Json, library: Json, commitSha: string,
+): Json {
+  const base: Json = {
+    v: 1,
+    eventId: crypto.randomUUID(),
+    commitSha,
+    libraryUpdatedAt: String(library.updatedAt ?? ""),
+    issuedAt: new Date().toISOString(),
+  };
+  const songId = applied.songId;
+  const song = songId === null || songId === undefined
+    ? null
+    : songsOf(library).find((x) => sameId(x.id, songId)) ?? null;
+  const opMap: Record<string, string> = {
+    "add-song": "add", "edit-song": "edit", "review-tick": "review",
+    "mark-ready": "review", "delete-song": "delete",
+  };
+  // Audit revert of a single song broadcasts as that song's new state
+  // (or its deletion); bulk ops fall through to refresh.
+  let kind = opMap[op] ?? null;
+  if (op === "audit-revert" && songId !== null && songId !== undefined) {
+    kind = song ? "edit" : "delete";
+  }
+  if (!kind || (kind !== "delete" && !song)) {
+    return { ...base, op: "refresh" };
+  }
+  const payload: Json = { ...base, op: kind, songId };
+  if (kind === "delete") payload.deleted = true;
+  else payload.song = song;
+  if (new TextEncoder().encode(JSON.stringify(payload)).length >
+      SONG_BROADCAST_MAX_BYTES) {
+    return { ...base, op: "refresh" };
+  }
+  return payload;
+}
+
+async function broadcastSongUpdate(payload: Json): Promise<boolean> {
+  if (!SUPABASE_URL || !SERVICE_KEY) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(`${SUPABASE_URL}/realtime/v1/api/broadcast`, {
+      method: "POST",
+      headers: { ...serviceHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        messages: [{
+          topic: SONG_BROADCAST_TOPIC,
+          event: "song-updated",
+          payload,
+          private: true,
+        }],
+      }),
+      signal: controller.signal,
+    });
+    const ok = res.status === 200 || res.status === 202;
+    if (!ok) console.error(`song broadcast failed: HTTP ${res.status}`);
+    return ok;
+  } catch (err) {
+    console.error(`song broadcast failed: ${err instanceof Error ? err.message : err}`);
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,6 +1337,8 @@ Deno.serve(async (req: Request) => {
         `Tarneema: ${op}${title ? ` «${title}»` : ""} by ${caller.email || caller.id} (${caller.role})`;
       try {
         const commitSha = await commitLibrary(library, sha, message);
+        const broadcastPayload = songBroadcastPayload(op, applied, library, commitSha);
+        const broadcastSent = await broadcastSongUpdate(broadcastPayload);
         const auditOk = await writeAudit({
           actor_id: caller.id, role_at_time: caller.role, action: op,
           song_id: applied.songId ? String(applied.songId) : null,
@@ -1259,7 +1346,9 @@ Deno.serve(async (req: Request) => {
           before: applied.before ?? null, after: applied.after ?? null,
         });
         return reply(req, 200, {
-          ok: true, op, commitSha,
+          ok: true, op, commitSha, broadcastSent,
+          libraryUpdatedAt: String(library.updatedAt ?? ""),
+          broadcastEventId: String(broadcastPayload.eventId ?? ""),
           ...(auditOk ? {} : { auditWarning: true }),
           ...((applied.result as Json) ?? {}),
         });

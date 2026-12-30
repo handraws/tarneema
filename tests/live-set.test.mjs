@@ -295,7 +295,7 @@ test('account: minimal realtime getters, avatar-safe profile fetch', () => {
   assert.match(account, /select=id,email,display_name,role`/);
 });
 
-test('app: signed-in sidebar entry, routes, isolated ctx, sw v94', () => {
+test('app: signed-in sidebar entry, routes, isolated ctx, sw v95', () => {
   assert.match(app, /from '\.\/live-set\.js'/);
   assert.match(app, /navItem\('#\/live', 'Live Set', section === 'live'\)/);
   assert.match(app, /parts\[0\] === 'live' && isSignedIn\(\)/);
@@ -307,7 +307,7 @@ test('app: signed-in sidebar entry, routes, isolated ctx, sw v94', () => {
   assert.match(liveCtx, /navigate/);
   assert.match(liveCtx, /openSong/);
   assert.doesNotMatch(liveCtx, /playlist/i);
-  assert.match(sw, /CACHE_VERSION = 'v94'/);
+  assert.match(sw, /CACHE_VERSION = 'v95'/);
   assert.match(sw, /js\/live-set\.js/);
 });
 
@@ -1362,7 +1362,9 @@ test('QA blockers: SQL has no stray end, people block synced, emails admin-only'
   const sql = readFileSync(new URL('../supabase/live-set.sql', import.meta.url), 'utf8');
   const people = readFileSync(new URL('../supabase/people.sql', import.meta.url), 'utf8');
   assert.doesNotMatch(sql, /end \$\$;\nend \$\$;/);
-  assert.ok(sql.endsWith(people), 'appended people block must match people.sql');
+  assert.ok(sql.includes(people), 'appended people block must match people.sql');
+  const broadcast = readFileSync(new URL('../supabase/song-broadcast.sql', import.meta.url), 'utf8');
+  assert.ok(sql.endsWith(broadcast), 'appended song-broadcast block must match song-broadcast.sql');
   assert.match(sql, /case when public\.is_admin\(\) or p\.id = auth\.uid\(\)\s+then p\.email else null end/);
 });
 test('QA blockers: draft discarded on account change; routing is crash-safe', () => {

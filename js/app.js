@@ -94,6 +94,10 @@ import {
   decideLibraryApply, reapplyPendingOps, isStaleDeploy, diffSong, pollSkipTicks,
   libraryUpdateNeedsRender,
 } from './library-live.js';
+import {
+  connectSongBroadcast, validateSongBroadcast, overlaySongEvent,
+  reconcileProvisionals, isStaleSongEvent, PROVISIONAL_TIMEOUT_MS,
+} from './song-broadcast.js';
 
 // ---------------------------------------------------------------------------
 // State
@@ -670,6 +674,10 @@ async function loadAll() {
       const nextUserId = account.userId() ? String(account.userId()) : null;
       const prevUserId = lastAccountUserId;
       lastAccountUserId = nextUserId;
+      if (prevUserId !== nextUserId) {
+        clearSongBroadcastState({ revert: Boolean(prevUserId) });
+      }
+      restartSongBroadcast();
       // Live Set offline-cache privacy, BEFORE any re-render so the
       // next view cannot read the previous account's copy:
       // - sign-out or account change (prev user -> null/other):
@@ -773,7 +781,9 @@ async function loadAll() {
     saveError = 'Unsaved changes from an older version cannot be published — Discard to reload the published library.';
     setSaveStatus(saveError);
   }
+  noteCanonicalLibrary(fetched || library);
   render();
+  restartSongBroadcast();
   if (navigator.onLine && canSave()) syncQueued();
 }
 
@@ -797,6 +807,18 @@ let libraryPollSkip = 0;
 let lastOwnSaveAt = 0;
 let ownSaveChecks = null; // saved songs awaiting deploy confirmation
 
+// Instant song broadcasts: provisional overlays awaiting canonical
+// confirmation from the poll. canonicalLibraryMs is the updatedAt of
+// the last confirmed published library; entries newer than it are
+// provisional and revert if Pages never confirms them.
+let canonicalLibraryMs = 0;
+const provisionalSongs = new Map(); // songId -> {event, canonicalSong, timer}
+const deferredSongEvents = new Map(); // songId -> event (editor/modal/…)
+const seenBroadcastIds = new Set();
+const lastBroadcastBySongMs = new Map();
+let closeSongBroadcast = null;
+let songBroadcastUserId = null;
+
 function libraryApplyBlocked() {
   const active = document.activeElement;
   return decideLibraryApply({
@@ -808,6 +830,151 @@ function libraryApplyBlocked() {
     typing: Boolean(active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)),
     dragging: Boolean(document.querySelector('.playlist-dragging')),
   }) === 'defer';
+}
+
+function noteCanonicalLibrary(libraryLike) {
+  const ms = Date.parse(libraryLike?.updatedAt || '') || 0;
+  if (ms > canonicalLibraryMs && !provisionalSongs.size) canonicalLibraryMs = ms;
+  else if (ms > canonicalLibraryMs &&
+      [...provisionalSongs.values()].every((e) => e.event.libraryUpdatedAtMs <= ms)) {
+    canonicalLibraryMs = ms;
+  }
+}
+
+function expireProvisional(songId) {
+  const entry = provisionalSongs.get(String(songId));
+  if (!entry) return;
+  if (libraryApplyBlocked()) {
+    entry.timer = setTimeout(() => expireProvisional(songId), 5000);
+    return;
+  }
+  provisionalSongs.delete(String(songId));
+  // Revert to the canonical song captured before the overlay (or
+  // remove a provisional add). Queued local ops re-apply on top.
+  const fresh = JSON.parse(JSON.stringify(library));
+  const i = fresh.songs.findIndex((x) => String(x.id) === String(songId));
+  if (entry.canonicalSong) {
+    if (i >= 0) fresh.songs[i] = entry.canonicalSong;
+    else fresh.songs.push(entry.canonicalSong);
+  } else if (i >= 0) fresh.songs.splice(i, 1);
+  fresh.updatedAt = canonicalLibraryMs
+    ? new Date(canonicalLibraryMs).toISOString() : fresh.updatedAt;
+  reapplyPendingOps(fresh, pendingOps);
+  if (JSON.stringify(fresh) !== JSON.stringify(library)) applyLibraryUpdate(fresh);
+}
+
+function applyProvisionalSongEvent(event) {
+  const key = String(event.songId);
+  const existing = provisionalSongs.get(key);
+  if (existing) clearTimeout(existing.timer);
+  const canonicalSong = existing
+    ? existing.canonicalSong
+    : (() => {
+        const cur = library.songs.find((x) => String(x.id) === key);
+        return cur ? JSON.parse(JSON.stringify(cur)) : null;
+      })();
+  const entry = { event, canonicalSong, timer: null };
+  entry.timer = setTimeout(() => expireProvisional(key), PROVISIONAL_TIMEOUT_MS);
+  provisionalSongs.set(key, entry);
+  lastBroadcastBySongMs.set(key, event.libraryUpdatedAtMs);
+  const fresh = reapplyPendingOps(overlaySongEvent(library, event), pendingOps);
+  if (JSON.stringify(fresh) !== JSON.stringify(library)) applyLibraryUpdate(fresh);
+}
+
+function handleSongBroadcast(raw) {
+  const event = validateSongBroadcast(raw);
+  if (!event) return;
+  if (event.op === 'refresh') { void refreshLibraryIfChanged(); return; }
+  if (isStaleSongEvent(event, {
+    canonicalMs: canonicalLibraryMs,
+    seenEventIds: seenBroadcastIds,
+    lastBySongMs: lastBroadcastBySongMs,
+  })) return;
+  seenBroadcastIds.add(event.eventId);
+  if (seenBroadcastIds.size > 200) {
+    seenBroadcastIds.delete(seenBroadcastIds.values().next().value);
+  }
+  if (libraryApplyBlocked()) {
+    deferredSongEvents.set(String(event.songId), event);
+    if (editingSongId) {
+      setSaveStatus(
+        'Library updated elsewhere — it will apply when you finish editing',
+        'general');
+      renderHeader();
+    }
+    return;
+  }
+  applyProvisionalSongEvent(event);
+}
+
+function maybeApplyDeferredSongEvents() {
+  if (!deferredSongEvents.size || libraryApplyBlocked()) return;
+  const events = [...deferredSongEvents.values()]
+    .sort((a, b) => a.libraryUpdatedAtMs - b.libraryUpdatedAtMs);
+  deferredSongEvents.clear();
+  for (const event of events) {
+    if (!isStaleSongEvent(event, {
+      canonicalMs: canonicalLibraryMs, lastBySongMs: lastBroadcastBySongMs,
+    })) applyProvisionalSongEvent(event);
+  }
+}
+
+/** Reconcile provisionals against a canonical library; returns the
+ *  library to apply (canonical + still-unconfirmed overlays). */
+function reconcileWithProvisionals(fresh) {
+  if (!provisionalSongs.size) { noteCanonicalLibrary(fresh); return fresh; }
+  const timers = new Map([...provisionalSongs].map(([k, e]) => [k, e.timer]));
+  const { library: reconciled, confirmed, canonicalMs } =
+    reconcileProvisionals(fresh, provisionalSongs);
+  for (const key of confirmed) clearTimeout(timers.get(key));
+  if (canonicalMs > canonicalLibraryMs &&
+      [...provisionalSongs.values()].every(
+        (e) => e.event.libraryUpdatedAtMs <= canonicalMs)) {
+    canonicalLibraryMs = canonicalMs;
+  }
+  // Deferred events the canonical copy already includes are moot.
+  for (const [key, event] of [...deferredSongEvents]) {
+    if (event.libraryUpdatedAtMs <= canonicalMs) deferredSongEvents.delete(key);
+  }
+  return reconciled;
+}
+
+function clearSongBroadcastState({ revert = false } = {}) {
+  deferredSongEvents.clear();
+  seenBroadcastIds.clear();
+  lastBroadcastBySongMs.clear();
+  const entries = [...provisionalSongs.entries()];
+  provisionalSongs.clear();
+  for (const [, entry] of entries) clearTimeout(entry.timer);
+  if (revert && entries.length) {
+    const fresh = JSON.parse(JSON.stringify(library));
+    for (const [key, entry] of entries) {
+      const i = fresh.songs.findIndex((x) => String(x.id) === key);
+      if (entry.canonicalSong) {
+        if (i >= 0) fresh.songs[i] = entry.canonicalSong;
+        else fresh.songs.push(entry.canonicalSong);
+      } else if (i >= 0) fresh.songs.splice(i, 1);
+    }
+    fresh.updatedAt = canonicalLibraryMs
+      ? new Date(canonicalLibraryMs).toISOString() : fresh.updatedAt;
+    reapplyPendingOps(fresh, pendingOps);
+    if (JSON.stringify(fresh) !== JSON.stringify(library)) {
+      applyLibraryUpdate(fresh);
+    }
+  }
+}
+
+function restartSongBroadcast() {
+  const userId = account?.userId() ? String(account.userId()) : null;
+  if (userId === songBroadcastUserId && closeSongBroadcast) return;
+  if (closeSongBroadcast) closeSongBroadcast();
+  closeSongBroadcast = null;
+  songBroadcastUserId = userId;
+  if (!userId || !account?.enabled) return;
+  closeSongBroadcast = connectSongBroadcast(account, {
+    onEvent: handleSongBroadcast,
+    onStatus: () => {},
+  });
 }
 
 /**
@@ -854,8 +1021,9 @@ function applyLibraryUpdate(fresh) {
 
 /** Apply a deferred update if the way is now clear. */
 function maybeApplyPendingLibrary() {
+  maybeApplyDeferredSongEvents();
   if (!pendingLibraryUpdate || libraryApplyBlocked()) return;
-  const fresh = pendingLibraryUpdate;
+  const fresh = reconcileWithProvisionals(pendingLibraryUpdate);
   pendingLibraryUpdate = null;
   if (isStaleDeploy({
     currentUpdatedAt: library.updatedAt,
@@ -944,7 +1112,8 @@ async function refreshLibraryIfChanged() {
       // new ETag and will be fetched then.
       throw new Error('implausible library payload');
     }
-    const fresh = reapplyPendingOps(normalizeLibrary(result.data), pendingOps);
+    const fresh = reapplyPendingOps(
+      reconcileWithProvisionals(normalizeLibrary(result.data)), pendingOps);
     if (JSON.stringify(fresh) === JSON.stringify(library)) {
       ownSaveChecks = null;
       return;
