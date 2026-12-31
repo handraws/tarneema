@@ -35,11 +35,13 @@ async function restProfiles(account) {
 }
 
 export async function loadPeople(account) {
-  const [profiles, audit] = await Promise.all([
+  const [profiles, audit, details] = await Promise.all([
     restProfiles(account),
     account.rest('/rest/v1/audit_log?select=actor_id,action,created_at&order=created_at.desc&limit=1000')
       .catch(() => []),
+    account.rest('/rest/v1/rpc/people_admin_details', { method:'POST', body:{} }).catch(() => []),
   ]);
+  const detailById = new Map((details||[]).map(r=>[String(r.id),r]));
   const counts = new Map();
   for (const row of audit || []) {
     if (!row.actor_id) continue;
@@ -56,7 +58,10 @@ export async function loadPeople(account) {
     role: row.role,
     avatarUrl: row.avatar_url || null,
     joinedAt: row.created_at,
-    lastActiveAt: counts.get(row.id)?.last || row.updated_at,
+    lastActiveAt: [counts.get(row.id)?.last, detailById.get(String(row.id))?.last_seen_at, row.updated_at].filter(Boolean).sort().at(-1),
+    lastLoginAt: detailById.get(String(row.id))?.last_login_at || null,
+    lastSeenAt: detailById.get(String(row.id))?.last_seen_at || null,
+    isOnline: !!detailById.get(String(row.id))?.last_seen_at && Date.now()-Date.parse(detailById.get(String(row.id)).last_seen_at) < 75000,
     songsAdded: counts.get(row.id)?.added || 0,
     songsEdited: counts.get(row.id)?.edited || 0,
   }));
@@ -477,6 +482,21 @@ export function peopleView(ctx) {
     try { await fn(person); } finally { busy = false; }
   };
 
+  const showProfile = (person) => openModal({
+    title: label(person),
+    body: h('div', { class:'people-profile-popup' },
+      avatarEl({display_name:person.displayName,email:person.email,avatar_url:person.avatarUrl}, `live-avatar live-avatar-large people-avatar${person.isOnline?' people-online':''}`),
+      h('dl',{class:'people-profile-fields'},
+        h('dt',{},'Full name'),h('dd',{},label(person)),
+        h('dt',{},'Email'),h('dd',{dir:'ltr'},person.email||'—'),
+        h('dt',{},'Access'),h('dd',{},roleLabel(person.role)),
+        h('dt',{},'Date joined'),h('dd',{},fmtDateTime(person.joinedAt)),
+        h('dt',{},'Last login'),h('dd',{},fmtDateTime(person.lastLoginAt)),
+        h('dt',{},'Last active'),h('dd',{},fmtDateTime(person.lastActiveAt)),
+        h('dt',{},'Songs added'),h('dd',{},String(person.songsAdded||0)),
+        h('dt',{},'Songs edited'),h('dd',{},String(person.songsEdited||0)))),
+    actions:[{label:'Close',kind:'primary',onClick:(close)=>close(true)}],
+  });
   const renderList = () => {
     const shown = filterPeople(people, {
       query: searchInput.value, access: accessSelect.value, sort: sortSelect.value,
@@ -528,18 +548,10 @@ export function peopleView(ctx) {
         },
       ], { ariaLabel: `Options for ${label(person)}` });
       return h('div', { class: 'song-card people-card' },
-        avatarEl({ display_name: person.displayName, email: person.email, avatar_url: person.avatarUrl }, 'live-avatar people-avatar'),
-        h('span', { class: 'song-card-main people-main' },
-          h('span', { class: 'people-name-row' },
-            h('span', { class: 'song-card-title people-name', dir: 'auto' }, label(person)),
-            h('span', { class: 'people-role' }, roleLabel(person.role)),
-            menu.isSelf ? h('span', { class: 'people-you' }, 'you') : null),
-          person.displayName && person.email
-            ? h('span', { class: 'people-email', dir: 'ltr', title: person.email }, person.email)
-            : null,
-          h('span', { class: 'people-meta' },
-            `Joined ${fmtDate(person.joinedAt)} · Last active ${fmtDate(person.lastActiveAt)} · ` +
-            `${person.songsAdded || 0} added · ${person.songsEdited || 0} edited`)),
+        avatarEl({ display_name: person.displayName, email: person.email, avatar_url: person.avatarUrl }, `live-avatar people-avatar${person.isOnline?' people-online':''}`),
+        h('button', { type:'button', class:'people-profile-open', onclick:()=>showProfile(person), 'aria-label':`View profile for ${label(person)}` },
+          h('span', { class: 'song-card-title people-name', dir: 'auto' }, label(person)),
+          h('span', { class: 'people-meta' }, `Last active ${fmtDateTime(person.lastActiveAt)}`)),
         actions,
       );
     }));
