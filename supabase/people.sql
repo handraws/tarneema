@@ -192,3 +192,32 @@ $$;
 -- role/name changes always audit-log through the RPCs.
 revoke update on public.profiles from authenticated;
 grant update (display_name, avatar_url) on public.profiles to authenticated;
+
+
+-- App presence + admin-only last-login details.
+create table if not exists public.app_presence (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  last_seen_at timestamptz not null default now()
+);
+alter table public.app_presence enable row level security;
+revoke all on public.app_presence from anon, authenticated;
+create or replace function public.touch_presence() returns void
+language plpgsql security definer set search_path=public as $$
+begin
+  if auth.uid() is null then raise exception 'Sign in first'; end if;
+  insert into public.app_presence(user_id,last_seen_at) values(auth.uid(),now())
+  on conflict(user_id) do update set last_seen_at=now();
+end $$;
+revoke all on function public.touch_presence() from public, anon;
+grant execute on function public.touch_presence() to authenticated;
+create or replace function public.people_admin_details()
+returns table(id uuid,last_login_at timestamptz,last_seen_at timestamptz)
+language plpgsql security definer set search_path=public as $$
+begin
+  if not public.is_admin() then raise exception 'Only an admin can view people details'; end if;
+  return query select p.id,u.last_sign_in_at,a.last_seen_at
+    from public.profiles p join auth.users u on u.id=p.id
+    left join public.app_presence a on a.user_id=p.id;
+end $$;
+revoke all on function public.people_admin_details() from public, anon;
+grant execute on function public.people_admin_details() to authenticated;

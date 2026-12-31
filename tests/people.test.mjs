@@ -134,7 +134,7 @@ test('people card: no inline role select/pill, clean layout classes', () => {
   const people = fs.readFileSync(new URL('../js/people.js', import.meta.url), 'utf8');
   const css = fs.readFileSync(new URL('../css/app.css', import.meta.url), 'utf8');
   assert.doesNotMatch(people, /people-role-select/);
-  assert.match(people, /people-email/);
+  assert.match(people, /people-profile-fields/);
   assert.match(people, /people-meta/);
   assert.match(css, /\.people-email \{[^}]*text-overflow: ellipsis/);
   assert.match(css, /\.people-card \{[^}]*flex-wrap: nowrap/);
@@ -152,4 +152,11 @@ test('people filters: access, search, sorts', async () => {
   assert.deepEqual(filterPeople(rows, { sort: 'active-desc' }).map(r => r.displayName), ['Zed', 'Bob', 'Amy']);
   assert.deepEqual(filterPeople(rows, { sort: 'name-asc' }).map(r => r.displayName), ['Amy', 'Bob', 'Zed']);
   assert.deepEqual(filterPeople(rows, { query: 'a@x' }).map(r => r.displayName), ['Amy']);
+});
+test('people popup/list/presence wiring', () => {
+  const people = fs.readFileSync(new URL('../js/people.js', import.meta.url), 'utf8');
+  const sql = fs.readFileSync(new URL('../supabase/people.sql', import.meta.url), 'utf8');
+  assert.match(people, /people-profile-open/); assert.match(people, /Last login/);
+  assert.match(people, /people_online|people-online/); assert.match(sql, /people_admin_details/);
+  assert.match(sql, /touch_presence/); assert.match(sql, /is_admin\(\)/);
 });

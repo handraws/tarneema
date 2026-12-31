@@ -23,8 +23,10 @@ export function reviewQueueSongs(songs) {
  * index -1 / song null / position 0 when the queue is empty. position is
  * the 1-based "3 of 12" number.
  */
-export function reviewQueueState(songs, currentId) {
-  const queue = reviewQueueSongs(songs);
+export function reviewQueueState(songs, currentId, skippedIds = []) {
+  const all = reviewQueueSongs(songs);
+  const skipped = new Set((skippedIds||[]).map(String));
+  const queue = [...all.filter(x=>!skipped.has(String(x.id))), ...all.filter(x=>skipped.has(String(x.id)))];
   if (!queue.length) return { queue, index: -1, song: null, total: 0, position: 0 };
   const found = queue.findIndex((song) => String(song.id) === String(currentId));
   const index = found === -1 ? 0 : found;
@@ -51,8 +53,8 @@ export function nextReviewIndex(queue, currentId, direction) {
  * next id BEFORE ticking off the last reason or marking ready — once a
  * song leaves the queue there is no position to advance from.
  */
-export function advanceReviewQueue(songs, currentId, direction) {
-  const queue = reviewQueueSongs(songs);
+export function advanceReviewQueue(songs, currentId, direction, skippedIds = []) {
+  const queue = reviewQueueState(songs, currentId, skippedIds).queue;
   const index = nextReviewIndex(queue, currentId, direction);
   return index === -1 ? null : queue[index].id;
 }

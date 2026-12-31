@@ -1453,3 +1453,10 @@ test('40 playlist page: Share/Print are icon buttons next to Add note, no overfl
   }
   assert.match(read('sw.js'), /CACHE_VERSION = 'v\d+'/);
 });
+test('review skip to back + edit id type', async () => {
+  const admin = await import('../js/admin-tools.js');
+  const songs=[1,2,3].map(id=>({id,status:'needs-review'}));
+  assert.deepEqual(admin.reviewQueueState(songs,2,[1]).queue.map(s=>s.id),[2,3,1]);
+  const app=fs.readFileSync(new URL('../js/app.js',import.meta.url),'utf8');
+  assert.match(app,/sameId\(editingSongId, id\)/); assert.match(app,/reviewSkippedIds/);
+});

@@ -251,11 +251,29 @@ export function createPlaylistSync(deps) {
   }
 
   async function pushPlaylist(uid, playlist, uuid, opts = {}) {
-    await deps.account.rest('/rest/v1/playlists?on_conflict=id', {
+    // Insert-only first: merge-duplicates upsert against another
+    // account's row can fail RLS on the conflict-update path before
+    // remap logic ever sees a clean signal (v98 desktop persistence).
+    // ignore-duplicates returns no row when the uuid already exists;
+    // if our owner-filtered pull did not contain it, it is not ours.
+    const inserted = await deps.account.rest('/rest/v1/playlists?on_conflict=id', {
       method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
       body: [{ id: uuid, owner_id: uid, name: String(playlist.name ?? '').trim() || 'Untitled playlist', deleted_at: null }],
     });
+    if (!Array.isArray(inserted) || !inserted.length) {
+      const own = opts.knownRemote ? [1] : await deps.account.rest(
+        `/rest/v1/playlists?id=eq.${uuid}&owner_id=eq.${uid}&select=id`).catch(() => []);
+      if (!Array.isArray(own) || !own.length) {
+        const err = new Error('new row violates row-level security policy for table "playlists"');
+        err.status = 403; err.code = '42501'; err.ownerMismatch = true;
+        throw err;
+      }
+      await deps.account.rest(`/rest/v1/playlists?id=eq.${uuid}&owner_id=eq.${uid}`, {
+        method: 'PATCH', headers: { Prefer: 'return=minimal' },
+        body: { name: String(playlist.name ?? '').trim() || 'Untitled playlist', deleted_at: null },
+      });
+    }
     try {
     let { rows, itemMap } = localPlaylistToItemRows(
       playlist, uuid, state.itemMap[uuid], uuidFn, opts);
@@ -452,7 +470,7 @@ export function createPlaylistSync(deps) {
           continue;
         }
         if (!remotePl) {
-          pushes.push([localPl, uuid]); // new here (or remote row missing)
+          pushes.push([localPl, uuid, false]); // new here (or remote row missing)
           resultByUuid.set(uuid, localPl);
           continue;
         }
@@ -465,13 +483,13 @@ export function createPlaylistSync(deps) {
           // and no synced base: remote is the account truth unless
           // this device changed it after mapping (localTimes set).
           if ((state.localTimes[uuid] || 0) > Date.parse(remoteRow.updated_at || 0)) {
-            pushes.push([localPl, uuid]);
+            pushes.push([localPl, uuid, true]);
             resultByUuid.set(uuid, localPl);
           } else {
             resultByUuid.set(uuid, { ...remotePl, id: localPl.id });
           }
         } else if (localChanged && !remoteChanged) {
-          pushes.push([localPl, uuid]);
+          pushes.push([localPl, uuid, true]);
           resultByUuid.set(uuid, localPl);
         } else if (remoteChanged && !localChanged) {
           resultByUuid.set(uuid, { ...remotePl, id: localPl.id });
@@ -480,7 +498,7 @@ export function createPlaylistSync(deps) {
           const localAt = state.localTimes[uuid] || 0;
           const remoteAt = Date.parse(remoteRow.updated_at || 0) || 0;
           if (localAt > remoteAt) {
-            pushes.push([localPl, uuid]);
+            pushes.push([localPl, uuid, true]);
             resultByUuid.set(uuid, localPl);
           } else {
             resultByUuid.set(uuid, { ...remotePl, id: localPl.id });
@@ -502,13 +520,14 @@ export function createPlaylistSync(deps) {
         delete state.itemMap[uuid];
       }
       for (let i = 0; i < pushes.length; i += 1) {
-        const [playlist, uuid] = pushes[i];
+        const [playlist, uuid, knownRemote] = pushes[i];
         try {
-          await pushPlaylist(uid, playlist, uuid);
+          await pushPlaylist(uid, playlist, uuid, { knownRemote });
         } catch (err) {
-          if (!isPlaylistRlsError(err) || err.afterPlaylistUpsert) throw err;
-          const entry = state.map[playlist.id];
-          if (entry?.userId !== uid || entry.uuid !== uuid) throw err;
+          if (!isPlaylistRlsError(err) || (err.afterPlaylistUpsert && !err.ownerMismatch)) throw err;
+          let entry = state.map[playlist.id];
+          if (entry?.userId !== uid || entry.uuid !== uuid) entry = Object.values(state.map).find((e) => e?.userId === uid && e.uuid === uuid);
+          if (!entry) throw err;
           // Owner mismatch: this uuid is another account's row.
           // Remap the local playlist to a fresh uuid owned by the
           // current account, preserving its items, and push again.
@@ -525,7 +544,7 @@ export function createPlaylistSync(deps) {
             delete state.localTimes[uuid];
           }
           delete state.itemMap[uuid];
-          pushes[i] = [playlist, newUuid];
+          pushes[i] = [playlist, newUuid, false];
           saveState();
           await pushPlaylist(uid, playlist, newUuid, { forceNewItemIds: true });
         }

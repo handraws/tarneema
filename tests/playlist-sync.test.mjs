@@ -45,10 +45,12 @@ function fakeServer() {
         return [...items.values()].map((r) => ({ ...r }));
       }
       if (method === 'POST' && table === 'playlists') {
+        const inserted=[];
         for (const row of body) {
-          playlists.set(row.id, { ...playlists.get(row.id), ...row, updated_at: stamp() });
+          if (playlists.has(row.id)) continue;
+          const r={...row,updated_at:stamp()}; playlists.set(row.id,r); inserted.push({...r});
         }
-        return null;
+        return inserted;
       }
       if (method === 'POST' && table === 'playlist_items') {
         for (const row of body) {
@@ -317,10 +319,7 @@ function rlsRest(server, pathname, opts = {}) {
       .filter((r) => !owner || r.owner_id === owner).map((r) => ({ ...r })));
   }
   if (opts.method === 'POST' && table === 'playlists') {
-    for (const row of opts.body) {
-      const existing = server.playlists.get(row.id);
-      if (existing && existing.owner_id !== row.owner_id) throw rlsError('playlists');
-    }
+    if (opts.body.some(row=>server.playlists.has(row.id))) return Promise.resolve([]);
   }
   if (opts.method === 'POST' && table === 'playlist_items') {
     for (const row of opts.body) {

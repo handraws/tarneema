@@ -164,6 +164,7 @@ let localPlaylists = []; // My playlists — local mirror; syncs to the
 let playlistSync = null; // created once config + account client exist
 let reviewCurrentId = null; // song shown in the admin review queue
 let reviewReturn = false; // Done editing from the queue returns to it
+let reviewSkippedIds = []; // Skip sends song to back of queue (session order)
 let pendingOps = []; // role-based ops queued for the Edge Function
 let account = null; // Supabase account client; null until config loads,
                     // disabled (no UI, no network) unless config.json
@@ -717,7 +718,7 @@ async function loadAll() {
         // (Queued ops themselves stay on-device; syncQueued below
         // regenerates an accurate status for the new account.)
         setSaveStatus(''); saveError = ''; resetSaveRetry();
-        editingSongId = null; reviewCurrentId = null; reviewReturn = false;
+        editingSongId = null; reviewCurrentId = null; reviewReturn = false; reviewSkippedIds = [];
         // The draft itself too: a new account must never inherit
         // (or commit) the previous person's unsaved edits, and a
         // pending new-song draft must not render for them.
@@ -2973,7 +2974,7 @@ function songViewEl(id, params) {
     // playlist playing key, then the original key.
     songView.transpose = parseTranspose(rawT, item ? item.transpose : liveItem ? liveItem.transpose : 0);
   }
-  const editing = editingSongId === id &&
+  const editing = sameId(editingSongId, id) &&
     (canEditSongs() || (canAddSongs() && pendingNewSong() && sameId(pendingNewSong().id, id)));
   const dir = songDirection(song);
 
@@ -3536,7 +3537,7 @@ function playlistView(id) {
 
 function reviewQueueView() {
   const wrap = h('div', { class: 'view review-queue-view' });
-  const state = reviewQueueState(library.songs, reviewCurrentId);
+  const state = reviewQueueState(library.songs, reviewCurrentId, reviewSkippedIds);
   if (!state.song) {
     reviewCurrentId = null;
     wrap.append(
@@ -3557,8 +3558,8 @@ function reviewQueueView() {
   };
   // Capture where to land BEFORE a tick/mark-ready removes this song
   // from the queue (afterwards there is no position to advance from).
-  const nextId = advanceReviewQueue(library.songs, song.id, 1);
-  const prevId = advanceReviewQueue(library.songs, song.id, -1);
+  const nextId = advanceReviewQueue(library.songs, song.id, 1, reviewSkippedIds);
+  const prevId = advanceReviewQueue(library.songs, song.id, -1, reviewSkippedIds);
   const goNextAfterResolve = () => { reviewCurrentId = nextId ?? prevId ?? null; };
 
   wrap.append(
@@ -3622,7 +3623,7 @@ function reviewQueueView() {
       }, '✓ Mark ready'),
       h('button', {
         type: 'button', class: 'btn', disabled: nextId === null,
-        onclick: () => { reviewCurrentId = nextId; render(); },
+        onclick: () => { reviewSkippedIds = [...reviewSkippedIds.filter(x=>String(x)!==String(song.id)), song.id]; reviewCurrentId = nextId ?? song.id; render(); },
       }, 'Skip ›'),
     ),
   );
@@ -4025,6 +4026,7 @@ setInterval(() => {
   maybeApplyPendingLibrary();
   refreshLibraryIfChanged();
   if (pollTicks % 4 === 0) playlistSync?.poke();
+  if (pollTicks % 12 === 1 && account?.userId()) account.rest('/rest/v1/rpc/touch_presence',{method:'POST',body:{}}).catch(()=>{});
   if (pollTicks % 24 === 0) checkForAppUpdate();
 }, LIBRARY_POLL_MS);
 

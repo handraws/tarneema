@@ -1627,3 +1627,10 @@ html[data-theme="light"] .btn-primary { color: #ffffff; }
 
 .stage-deleted-banner{padding:.5rem .8rem;background:var(--danger-bg);color:var(--danger);font-weight:650;text-align:center}
 .stage-deleted-banner[hidden]{display:none}
+
+.people-online { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #22c55e; }
+.people-profile-open { flex:1; min-width:0; text-align:left; background:none; border:0; color:inherit; padding:.35rem 0; cursor:pointer; }
+.people-profile-popup { display:flex; flex-direction:column; align-items:center; gap:1rem; }
+.people-profile-fields { display:grid; grid-template-columns:auto 1fr; gap:.45rem 1rem; width:100%; }
+.people-profile-fields dt { color:var(--muted); font-weight:650; }
+.people-profile-fields dd { margin:0; overflow-wrap:anywhere; }

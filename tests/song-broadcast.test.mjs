@@ -105,5 +105,5 @@ test('wiring: server-only publish, private receive, poll reconcile', () => {
   assert.match(sql, /for select to authenticated/);
   assert.doesNotMatch(sql, /for insert/i);
   assert.match(sw, /'js\/song-broadcast\.js'/);
-  assert.match(sw, /CACHE_VERSION = 'v98'/);
+  assert.match(sw, /CACHE_VERSION = 'v99'/);
 });

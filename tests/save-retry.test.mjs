@@ -121,5 +121,5 @@ test('wiring: online and visibility return retry a network-queued save', () => {
 });
 
 test('sw bumped for the shell change', () => {
-  assert.match(read('sw.js'), /CACHE_VERSION = 'v98'/);
+  assert.match(read('sw.js'), /CACHE_VERSION = 'v99'/);
 });
